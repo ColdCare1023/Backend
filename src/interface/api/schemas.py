@@ -588,6 +588,8 @@ class DispositivoResponse(BaseModel):
     fecha_instalacion: date | None = None
     instalado_por: UUID | None = None
     observaciones_instalacion: str | None = None
+    # HU-51 esc. 2: quién instaló físicamente el sensor (None si no consta).
+    responsable_instalacion: str | None = None
     # HU-52: responsable registrado (destinatario del correo de excursión).
     responsable_nombre: str | None = None
     responsable_email: str | None = None
@@ -761,6 +763,10 @@ class InstalacionDispositivoRequest(_PeticionEstricta):
     ubicacion: str | None = Field(default=None, max_length=200)
     fecha_instalacion: date | None = None
     observaciones: str | None = Field(default=None, max_length=2000)
+    # HU-51 esc. 2: responsable físico de la instalación (texto libre, puede
+    # no tener cuenta). Opcional: si falta, se conserva el valor previo y
+    # `instalado_por` sigue siendo el usuario autenticado.
+    responsable_instalacion: str | None = Field(default=None, max_length=120)
 
 
 class ResponsableDispositivoRequest(_PeticionEstricta):

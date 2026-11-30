@@ -1,4 +1,5 @@
-"""HU-22 esc. 1: estados de calidad por sensor en cada lectura.
+"""HU-22 esc. 1: estados de calidad por sensor en cada lectura; HU-51 esc. 2:
+responsable de la instalación del equipo.
 
 Los estados que declara el nodo (contrato v1: ds18b20_status, sht31_status,
 mc38_status; contrato interno: estado_temperatura_interna,
@@ -10,6 +11,10 @@ Se fijan al INSERTAR: `thermal_readings` es evidencia de solo anexado (0018).
 En PostgreSQL el trigger compara la fila completa salvo `timestamp_estimado`,
 así que las columnas nuevas quedan protegidas sin tocarlo. En SQLite el
 trigger enumera las columnas fijas: se recrea con estas incluidas (como 0046).
+
+`devices.responsable_instalacion` (texto libre, hasta 120): quien instaló
+físicamente el sensor, que puede no tener cuenta. `instalado_por` sigue siendo
+el usuario que registró la instalación. NULL en los equipos existentes.
 
 Nulas y sin DEFAULT: las filas anteriores no declararon estados (NULL = no
 consta), y `ADD COLUMN` no reescribe la tabla en PostgreSQL. `lock_timeout`
@@ -67,6 +72,7 @@ def upgrade() -> None:
         op.execute(f"SET LOCAL lock_timeout = '{LOCK_TIMEOUT}'")
     for columna in _ESTADOS_SENSOR:
         op.add_column("thermal_readings", sa.Column(columna, sa.String(length=20), nullable=True))
+    op.add_column("devices", sa.Column("responsable_instalacion", sa.String(length=120), nullable=True))
     if _dialecto() == "sqlite":
         _trigger_sqlite(f"{_COLUMNAS_FIJAS_LECTURAS}, {', '.join(_ESTADOS_SENSOR)}")
     else:
@@ -79,6 +85,7 @@ def downgrade() -> None:
         _trigger_sqlite(_COLUMNAS_FIJAS_LECTURAS)
     else:
         op.execute(f"SET LOCAL lock_timeout = '{LOCK_TIMEOUT}'")
+    op.drop_column("devices", "responsable_instalacion")
     for columna in reversed(_ESTADOS_SENSOR):
         op.drop_column("thermal_readings", columna)
     if _dialecto() == "postgresql":

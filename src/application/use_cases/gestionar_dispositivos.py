@@ -372,7 +372,11 @@ class ActualizarUbicacionYMetadatosInstalacionUseCase:
     `campos_enviados` (semántica PATCH): si se indica, los campos que no
     figuran conservan su valor actual — omitir `ubicacion` ya no la borra. Un
     `None` enviado explícitamente sí la borra. Sin `campos_enviados` se
-    reemplazan los tres (comportamiento anterior, para otros llamadores)."""
+    reemplazan los tres (comportamiento anterior, para otros llamadores).
+
+    HU-51 esc. 2: `responsable_instalacion` es quien instaló físicamente el
+    sensor (texto libre); `instalado_por` sigue siendo el actor que registra.
+    Si no se envía (o el llamador no lo conoce) se conserva el valor previo."""
 
     def __init__(
         self, device_repository: IDeviceRepository, registrar_hash: RegistrarHashEncadenadoUseCase
@@ -388,6 +392,7 @@ class ActualizarUbicacionYMetadatosInstalacionUseCase:
         instalado_por: UUID,
         observaciones: str | None,
         campos_enviados: set[str] | frozenset[str] | None = None,
+        responsable_instalacion: str | None = None,
     ) -> dict:
         anterior = await self._device_repository.obtener(device_id)
         if anterior is None:
@@ -399,9 +404,12 @@ class ActualizarUbicacionYMetadatosInstalacionUseCase:
                 fecha_instalacion = anterior.get("fecha_instalacion")
             if "observaciones" not in campos_enviados:
                 observaciones = anterior.get("observaciones_instalacion")
+        if campos_enviados is None or "responsable_instalacion" not in campos_enviados:
+            responsable_instalacion = anterior.get("responsable_instalacion")
 
         actualizado = await self._device_repository.actualizar_ubicacion_y_metadata(
-            device_id, ubicacion, fecha_instalacion, instalado_por, observaciones
+            device_id, ubicacion, fecha_instalacion, instalado_por, observaciones,
+            responsable_instalacion=responsable_instalacion,
         )
 
         if anterior["ubicacion"] != ubicacion:
@@ -416,6 +424,7 @@ class ActualizarUbicacionYMetadatosInstalacionUseCase:
         for campo, nuevo in (
             ("fecha_instalacion", fecha_instalacion.isoformat() if fecha_instalacion else None),
             ("observaciones_instalacion", observaciones),
+            ("responsable_instalacion", responsable_instalacion),
         ):
             previo = anterior.get(campo)
             previo = previo.isoformat() if hasattr(previo, "isoformat") else previo
@@ -433,6 +442,7 @@ class ActualizarUbicacionYMetadatosInstalacionUseCase:
                 "fecha_instalacion": fecha_instalacion.isoformat() if fecha_instalacion else None,
                 "instalado_por": str(instalado_por),
                 "observaciones": observaciones,
+                "responsable_instalacion": responsable_instalacion,
             },
             device_id=device_id,
             usuario_id=instalado_por,

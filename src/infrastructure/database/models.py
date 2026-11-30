@@ -107,6 +107,10 @@ class DeviceModel(Base):
         Uuid(as_uuid=True), ForeignKey("users.id"), nullable=True
     )
     observaciones_instalacion: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # HU-51 esc. 2 (migración 0047): responsable físico de la instalación, en
+    # texto libre (puede no tener cuenta). `instalado_por` sigue siendo el
+    # usuario que lo registró. NULL si no se consignó.
+    responsable_instalacion: Mapped[str | None] = mapped_column(String(120), nullable=True)
 
     # HU-52: responsable registrado del dispositivo — destinatario real del
     # correo de excursión crítica, en vez de un único destinatario global fijo

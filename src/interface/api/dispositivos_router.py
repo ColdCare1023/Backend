@@ -1136,6 +1136,7 @@ async def actualizar_instalacion(
             device_id, body.ubicacion, body.fecha_instalacion, admin.id, body.observaciones,
             # PATCH: lo que el cliente no envía se conserva (exclude_unset).
             campos_enviados=set(body.model_dump(exclude_unset=True)),
+            responsable_instalacion=body.responsable_instalacion,
         )
     except RecursoNoEncontradoError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
@@ -1146,7 +1147,10 @@ async def actualizar_instalacion(
         usuario_id=admin.id,
         accion="ACTUALIZAR_INSTALACION_DISPOSITIVO",
         recurso=f"dispositivos/{device_id}/instalacion",
-        detalle={"ubicacion": dispositivo["ubicacion"]},
+        detalle={
+            "ubicacion": dispositivo["ubicacion"],
+            "responsable_instalacion": dispositivo.get("responsable_instalacion"),
+        },
         ip_origen=request.client.host if request.client else None,
         device_id=device_id,
     )

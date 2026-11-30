@@ -280,4 +280,6 @@ def test_estados_de_sensor_se_fijan_al_insertar_y_no_se_reescriben(base_temporal
     for columna in estados.split(", "):
         with pytest.raises(sqlite3.IntegrityError):
             conexion.execute(f"UPDATE thermal_readings SET {columna} = 'ok' WHERE id = ?", (nueva,))
+    # HU-51 esc. 2: responsable de la instalación, NULL en los equipos existentes.
+    assert conexion.execute("SELECT responsable_instalacion FROM devices WHERE id = 'D-0047'").fetchone() == (None,)
     conexion.close()

@@ -105,6 +105,7 @@ class IDeviceRepository(ABC):
         fecha_instalacion: date | None,
         instalado_por: UUID | None,
         observaciones: str | None,
+        responsable_instalacion: str | None = None,
     ) -> dict: ...
 
     # ── HU-53/HU-54: responsable registrado (destinatario de notificaciones) ─
