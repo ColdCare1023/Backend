@@ -162,8 +162,8 @@ almacén compartido (p. ej. Redis) para el resto, fuera del alcance del prototip
 hasta `MQTT_RECONEXION_ESPERA_MAXIMA_S`, 10 s por defecto, entre 1 y 60) mientras no logre conectar. Cada espera
 se acorta al azar hasta un 20 % (jitter; nunca supera el tope). Así, cuando el broker vuelve, la ingesta se
 reanuda como mucho una espera después (D5: con el tope anterior de 60 s tardó 17,8 s tras 45 s de corte). Una
-sesión que llegó a conectar reinicia la espera a 1 s: un corte breve del broker no deja la ingesta parada aunque
-haya habido cortes antes.
+sesión que se sostuvo al menos 30 s reinicia la espera a 1 s (una que cae enseguida, no): un corte breve del broker
+no deja la ingesta parada aunque haya habido cortes antes.
 
 ### Variables de entorno
 
