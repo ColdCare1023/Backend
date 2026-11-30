@@ -25,6 +25,7 @@ from src.domain.repositories.i_device_repository import IDeviceRepository
 from src.domain.repositories.i_incidente_repository import TIPO_SENSOR_FAULT, IIncidenteRepository
 from src.domain.repositories.i_lectura_repository import ILecturaRepository
 from src.domain.repositories.i_trazabilidad_repository import ITrazabilidadRepository
+from src.domain.value_objects.hash_encadenado import timestamp_canonico
 from src.domain.value_objects.nivel_riesgo import NivelRiesgo
 from src.domain.value_objects.rango_termico import RANGO_TERMICO_BPA
 from src.infrastructure.ai.prediccion_preventiva.configuracion import CALIDAD_MODELO_NO_DISPONIBLE
@@ -495,6 +496,28 @@ class RegistrarLecturaTermicaUseCase:
                 "registrado_por": str(lectura_guardada.registrado_por)
                 if lectura_guardada.registrado_por is not None
                 else None,
+                # HU-37 esc. 2: lo que la API de lecturas muestra desde la fila
+                # y antes no se encadenaba. Sin esto, alterarlo en
+                # thermal_readings no se detectaba. Los eslabones anteriores no
+                # llevan estas claves y se verifican como antes.
+                "estado_conectividad": lectura_guardada.estado_conectividad,
+                "estado_temperatura_interna": lectura_guardada.estado_temperatura_interna,
+                "estado_temperatura_ambiental": lectura_guardada.estado_temperatura_ambiental,
+                "estado_humedad_ambiental": lectura_guardada.estado_humedad_ambiental,
+                "mc38_status": lectura_guardada.mc38_status,
+                "schema_version": lectura_guardada.schema_version,
+                "received_at": timestamp_canonico(lectura_guardada.received_at)
+                if lectura_guardada.received_at is not None
+                else None,
+                "duracion_apertura_segundos": (lectura_guardada.payload or {}).get("duracion_apertura_segundos"),
+                "door_open_streak_s": (lectura_guardada.payload or {}).get("door_open_streak_s"),
+                "ia_sombra": (lectura_guardada.payload or {}).get("ia_sombra"),
+                # Las claves sin sufijo (arriba) son la clasificación del modelo
+                # legado; el preventivo activo puede reemplazarla en la fila.
+                # Estas son las de la fila, que es lo que se muestra.
+                "origen_clasificacion_lectura": lectura_guardada.origen_clasificacion,
+                "estado_inferencia_lectura": lectura_guardada.estado_inferencia,
+                "motivo_no_inferencia_lectura": lectura_guardada.motivo_no_inferencia,
             },
             device_id=lectura_guardada.device_id,
             usuario_id=lectura_guardada.registrado_por,

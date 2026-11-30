@@ -1,0 +1,223 @@
+"""HU-37 esc. 2: la lectura mostrada se contrasta con su eslabón, campo a campo.
+
+estado_conectividad, los estados de sensor (HU-22, migración 0047) y otros
+campos que la API de lecturas muestra no se encadenaban: alterarlos en
+thermal_readings no se detectaba; tampoco un `timestamp_estimado` puesto a
+NULL. Los eslabones NUEVOS los encadenan y la verificación por dispositivo y
+periodo los contrasta; los antiguos (sin esas claves) se verifican igual que
+antes.
+"""
+
+from datetime import datetime, timedelta
+
+import pytest
+from sqlalchemy import select
+
+from src.application.use_cases.registrar_hash_encadenado import RegistrarHashEncadenadoUseCase
+from src.infrastructure.config import get_settings
+from src.infrastructure.database.models import ThermalReadingModel, TraceabilityRecordModel
+from src.infrastructure.database.repositories.device_repository import SQLAlchemyDeviceRepository
+from src.infrastructure.database.repositories.lectura_repository import SQLAlchemyLecturaRepository
+from src.infrastructure.database.repositories.trazabilidad_repository import SQLAlchemyTrazabilidadRepository
+from src.interface import main
+from tests.conftest import auth_header
+from tests.integration.test_hu22_estados_sensor import DEV, _ahora, _enviar, _fila, _v1
+
+
+@pytest.fixture
+def ingesta(db_session_factory, monkeypatch):
+    """La ingesta MQTT real (`_procesar_lectura_mqtt`) sobre la misma base que la API."""
+    monkeypatch.setattr(main, "_session_factory", db_session_factory)
+    return db_session_factory
+
+
+async def _alterar_fila(fabrica, lectura_id, **campos) -> None:
+    """Equivale a un UPDATE directo con el trigger de la 0018 desactivado."""
+    async with fabrica() as session:
+        fila = await session.get(ThermalReadingModel, lectura_id)
+        for campo, valor in campos.items():
+            setattr(fila, campo, valor)
+        await session.commit()
+
+
+def _segmento(client, token, desde: datetime, hasta: datetime) -> dict:
+    respuesta = client.get(
+        "/api/trazabilidad/verificar-dispositivo",
+        params={"device_id": DEV, "desde": desde.isoformat(), "hasta": hasta.isoformat()},
+        headers=auth_header(token),
+    )
+    assert respuesta.status_code == 200, respuesta.text
+    return respuesta.json()
+
+
+def _periodo() -> tuple[datetime, datetime]:
+    return _ahora() - timedelta(hours=1), _ahora() + timedelta(minutes=10)
+
+
+def _por_lectura(cuerpo: dict) -> dict[str, dict]:
+    return {r["lectura_id"]: r for r in cuerpo["registros_del_dispositivo"] if r["lectura_id"]}
+
+
+@pytest.mark.parametrize(
+    ("cambios", "campos"),
+    [
+        ({"estado_conectividad": "offline"}, ["estado_conectividad"]),
+        ({"estado_temperatura_interna": "sensor_error"}, ["estado_temperatura_interna"]),
+        (
+            {"estado_temperatura_ambiental": "sensor_error", "estado_humedad_ambiental": "fuera_de_rango"},
+            ["estado_humedad_ambiental", "estado_temperatura_ambiental"],
+        ),
+        ({"mc38_status": "not_installed"}, ["mc38_status"]),
+        ({"estado_inferencia": "completada"}, ["estado_inferencia_lectura"]),
+        ({"origen_clasificacion": "modelo"}, ["origen_clasificacion_lectura"]),
+        ({"motivo_no_inferencia": None}, ["motivo_no_inferencia_lectura"]),
+        ({"schema_version": 2}, ["schema_version"]),
+    ],
+)
+async def test_hu37_campo_mostrado_alterado_es_corrupto(
+    ingesta, client, token_farmaceutico, cambios, campos
+):
+    datos = _v1("telemetria_normal", boot_id=60, seq_no=1)
+    assert (await _enviar(datos))["status"] == "committed"
+    fila = await _fila(ingesta, 60, 1)
+    desde, hasta = _periodo()
+    assert _segmento(client, token_farmaceutico, desde, hasta)["estado"] == "integra"
+
+    await _alterar_fila(ingesta, fila.id, **cambios)
+    cuerpo = _segmento(client, token_farmaceutico, desde, hasta)
+
+    assert cuerpo["estado"] == "corrupta", cuerpo["registros_del_dispositivo"]
+    corrupta = _por_lectura(cuerpo)[str(fila.id)]
+    assert corrupta["estado"] == "corrupto"
+    assert corrupta["tipo_discrepancia"] == "lectura_difiere_de_cadena"
+    assert corrupta["campos_discrepantes"] == campos
+
+
+async def test_hu37_evidencia_mostrada_en_payload_y_hora_de_recepcion_alteradas_son_corruptas(
+    ingesta, client, token_farmaceutico
+):
+    """`duracion_apertura_segundos`, la apertura continua (`door_open_streak_s`)
+    y `recibida_en` salen de la fila: también se contrastan."""
+    datos = _v1("telemetria_puerta_prolongada", boot_id=61, seq_no=1)
+    assert (await _enviar(datos))["status"] == "committed"
+    fila = await _fila(ingesta, 61, 1)
+    desde, hasta = _periodo()
+    assert _segmento(client, token_farmaceutico, desde, hasta)["estado"] == "integra"
+
+    payload = {**fila.payload, "duracion_apertura_segundos": 1, "door_open_streak_s": 2}
+    await _alterar_fila(ingesta, fila.id, payload=payload, received_at=fila.received_at - timedelta(hours=3))
+    cuerpo = _segmento(client, token_farmaceutico, desde, hasta)
+
+    corrupta = _por_lectura(cuerpo)[str(fila.id)]
+    assert corrupta["estado"] == "corrupto"
+    assert corrupta["campos_discrepantes"] == ["door_open_streak_s", "duracion_apertura_segundos", "received_at"]
+
+
+async def test_hu37_timestamp_estimado_puesto_a_null_es_corrupto(ingesta, client, token_farmaceutico):
+    """Una `unsynced` reanclada por la ingesta que pierde su hora reconstruida
+    vuelve a mostrarse «sin hora» y fuera de su lugar en la curva."""
+    assert (await _enviar(_v1("telemetria_sin_hora", boot_id=62, seq_no=1, uptime_s=100)))["status"] == "committed"
+    assert (await _enviar(_v1("telemetria_normal", boot_id=62, seq_no=2, uptime_s=160)))["status"] == "committed"
+    sin_hora = await _fila(ingesta, 62, 1)
+    assert sin_hora.timestamp_estimado is not None
+    desde, hasta = _periodo()
+    assert _segmento(client, token_farmaceutico, desde, hasta)["estado"] == "integra"
+
+    await _alterar_fila(ingesta, sin_hora.id, timestamp_estimado=None)
+    cuerpo = _segmento(client, token_farmaceutico, desde, hasta)
+
+    assert cuerpo["estado"] == "corrupta", cuerpo["registros_del_dispositivo"]
+    corrupta = _por_lectura(cuerpo)[str(sin_hora.id)]
+    assert corrupta["tipo_discrepancia"] == "lectura_difiere_de_cadena"
+    assert corrupta["campos_discrepantes"] == ["timestamp_estimado"]
+
+
+async def test_hu37_unsynced_sin_lectura_sincronizada_del_arranque_no_es_corrupta(
+    ingesta, client, token_farmaceutico
+):
+    """Sin ancla, `timestamp_estimado` NULL es lo esperado: no es un falso positivo."""
+    assert (await _enviar(_v1("telemetria_sin_hora", boot_id=63, seq_no=1, uptime_s=100)))["status"] == "committed"
+    desde, hasta = _periodo()
+
+    assert _segmento(client, token_farmaceutico, desde, hasta)["estado"] == "integra"
+
+
+# --- Regresión: eslabones antiguos (v2 y v3) sin los campos nuevos -----------------------------
+
+
+def _payload_antiguo(fila: ThermalReadingModel) -> dict:
+    """Las claves de LECTURA_TERMICA antes de este cambio (f606eb5), sin uptime_ms
+    como en los eslabones anteriores a la revisión 2."""
+    return {
+        "device_id": fila.device_id,
+        "temperatura_ambiental": fila.temperatura_ambiental,
+        "humedad_ambiental": fila.humedad_ambiental,
+        "temperatura_interna": fila.temperatura_interna,
+        "apertura_refrigerador": fila.apertura_refrigerador,
+        "nivel_riesgo": fila.nivel_riesgo,
+        "reading_id": fila.reading_id,
+        "boot_id": fila.boot_id,
+        "seq_no": fila.seq_no,
+        "time_quality": fila.time_quality,
+        "excursion_confirmada": fila.excursion_confirmada,
+        "riesgo_efectivo": fila.riesgo_efectivo,
+        "confianza_ia": None,
+        "origen_clasificacion": "regla",
+        "modelo_version": None,
+        "estado_inferencia": "omitida",
+        "motivo_no_inferencia": None,
+        "ia_experimental": False,
+        "origen": "dispositivo",
+        "registrado_por": None,
+    }
+
+
+@pytest.mark.parametrize("version", [2, 3])
+async def test_hu37_eslabones_antiguos_sin_los_campos_nuevos_siguen_integros(
+    db_session_factory, client, token_farmaceutico, monkeypatch, version
+):
+    """Filas con las columnas nuevas en NULL, `timestamp_estimado` NULL en una
+    `unsynced` con ancla y eslabones sin las claves nuevas: la verificación
+    no cambia para ellos (sin falsos positivos)."""
+    monkeypatch.setattr(get_settings(), "trazabilidad_hmac_key", "k" * 40 if version == 3 else None)
+    base = _ahora() - timedelta(minutes=20)
+    async with db_session_factory() as session:
+        await SQLAlchemyDeviceRepository(session).obtener_o_crear(DEV)
+        filas = [
+            ThermalReadingModel(
+                device_id=DEV, timestamp=base, temperatura_interna=4.2, temperatura_ambiental=21.0,
+                humedad_ambiental=55.0, apertura_refrigerador=False, estado_conectividad="online",
+                reading_id="r-70-1", boot_id=70, seq_no=1, time_quality="unsynced", uptime_ms=5_000,
+                excursion_confirmada=False, riesgo_efectivo="normal", origen="dispositivo",
+                payload={"duracion_apertura_segundos": 0},
+            ),
+            ThermalReadingModel(
+                device_id=DEV, timestamp=base + timedelta(minutes=5), temperatura_interna=4.3,
+                temperatura_ambiental=21.0, humedad_ambiental=55.0, apertura_refrigerador=False,
+                estado_conectividad="offline", reading_id="r-70-2", boot_id=70, seq_no=2,
+                time_quality="synced", uptime_ms=305_000, excursion_confirmada=False,
+                riesgo_efectivo="normal", origen="dispositivo", payload={"duracion_apertura_segundos": 0},
+            ),
+        ]
+        session.add_all(filas)
+        await session.flush()
+        registrar = RegistrarHashEncadenadoUseCase(SQLAlchemyTrazabilidadRepository(session))
+        for fila in filas:
+            await registrar.execute(
+                tipo_evento="LECTURA_TERMICA", payload=_payload_antiguo(fila), device_id=DEV,
+                timestamp=fila.timestamp,
+            )
+        await session.commit()
+    async with db_session_factory() as session:
+        versiones = (
+            await session.execute(
+                select(TraceabilityRecordModel.hash_version).where(TraceabilityRecordModel.chain_id == DEV)
+            )
+        ).scalars().all()
+        assert set(versiones) == {version}
+        assert (await SQLAlchemyLecturaRepository(session).obtener_por_device_boot_seq(DEV, 70, 1)).timestamp_estimado is None
+
+    cuerpo = _segmento(client, token_farmaceutico, base - timedelta(minutes=1), base + timedelta(minutes=6))
+
+    assert cuerpo["estado"] == "integra", cuerpo["registros_del_dispositivo"]
+    assert cuerpo["total_bloques_verificados"] == 2
