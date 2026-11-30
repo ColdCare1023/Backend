@@ -92,7 +92,7 @@ class SQLAlchemyEstadoNodoRepository(IEstadoNodoRepository):
     async def listar_episodios(
         self,
         device_id: str,
-        limite: int = 10,
+        limite: int | None = 10,
         desde: datetime | None = None,
         hasta: datetime | None = None,
     ) -> list[EpisodioBufferSaturado]:

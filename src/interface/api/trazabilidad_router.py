@@ -51,12 +51,17 @@ async def listar_trazabilidad(
     tipo_evento: str | None = None,
     device_id: str | None = Query(default=None, pattern=PATRON_DEVICE_ID),
     chain_id: str | None = None,
+    # HU-38 esc. 3: el mismo período (por `timestamp`) que declara el reporte
+    # PDF cuando su trazabilidad es parcial, para cuadrar con su total.
+    desde: datetime | None = None,
+    hasta: datetime | None = None,
     limite: int = Query(default=100, ge=1, le=1000),
     offset: int = Query(default=0, ge=0),
 ) -> list[TrazabilidadResponse]:
     repositorio = SQLAlchemyTrazabilidadRepository(session)
     registros = await repositorio.listar(
-        tipo_evento=tipo_evento, device_id=device_id, chain_id=chain_id, limite=limite, offset=offset
+        tipo_evento=tipo_evento, device_id=device_id, chain_id=chain_id, desde=desde, hasta=hasta,
+        limite=limite, offset=offset,
     )
     # BE-005: la bitácora y los datos personales encadenados solo los ven
     # ADMINISTRADOR y AUDITOR, igual que en /api/auditoria.

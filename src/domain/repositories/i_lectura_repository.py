@@ -3,7 +3,7 @@ from datetime import datetime
 from uuid import UUID
 
 from src.domain.entities.lectura_termica import LecturaTermica
-from src.domain.entities.serie_termica import BucketSerie, ResumenSerie
+from src.domain.entities.serie_termica import BucketSerie, ResumenSerie, TramoFallaSensor
 
 
 class ILecturaRepository(ABC):
@@ -129,10 +129,27 @@ class ILecturaRepository(ABC):
         raise NotImplementedError
 
     async def detectar_huecos(
-        self, device_id: str, desde: datetime, hasta: datetime, umbral_segundos: int, limite: int
+        self, device_id: str, desde: datetime, hasta: datetime, umbral_segundos: int, limite: int | None
     ) -> list[tuple[datetime, datetime]]:
         """Pares (lectura anterior, lectura siguiente) separados por más de
-        `umbral_segundos`, en orden cronológico, como mucho `limite`."""
+        `umbral_segundos`, en orden cronológico, como mucho `limite` (None:
+        todos, para el reporte HU-38)."""
+        raise NotImplementedError
+
+    async def tramos_falla_sensor(
+        self, device_id: str | None, desde: datetime, hasta: datetime
+    ) -> list[TramoFallaSensor]:
+        """HU-38 esc. 3: tramos de lecturas consecutivas del nodo con un sensor
+        en falla (magnitud nula), por dispositivo y sensor, en orden
+        cronológico y sin tope."""
+        raise NotImplementedError
+
+    async def fallas_sensor_sin_hora(
+        self, device_id: str | None, desde: datetime, hasta: datetime
+    ) -> list[TramoFallaSensor]:
+        """HU-38 esc. 3: lecturas `unsynced` sin reanclar con un sensor en
+        falla, que `tramos_falla_sensor` no puede ubicar en la serie. Una fila
+        por dispositivo y sensor; `desde`/`hasta` son horas de LLEGADA."""
         raise NotImplementedError
 
     async def ultima_hora_de_captura(self, device_id: str) -> datetime | None:

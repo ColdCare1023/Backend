@@ -72,6 +72,16 @@ class ITrazabilidadRepository(ABC):
         offset: int = 0,
     ) -> list[RegistroTrazabilidad]: ...
 
+    async def contar(
+        self,
+        device_id: str | None = None,
+        desde: datetime | None = None,
+        hasta: datetime | None = None,
+    ) -> int:
+        """HU-38 esc. 3: total de eslabones que `listar()` devolvería con los
+        mismos filtros y sin límite (el PDF declara el recorte con él)."""
+        raise NotImplementedError
+
     async def listar_cadenas(self) -> list[dict]:
         """HU-26: [{chain_id, total_registros, ultimo_registro_en}] por cadena."""
         raise NotImplementedError

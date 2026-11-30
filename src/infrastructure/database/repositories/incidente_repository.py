@@ -79,6 +79,22 @@ class SQLAlchemyIncidenteRepository(IIncidenteRepository):
             stmt = stmt.where(IncidenteOperativoModel.device_id == device_id)
         return [_to_entity(m) for m in (await self._session.execute(stmt)).scalars().all()]
 
+    async def listar_periodo(
+        self, device_id: str | None, desde: datetime, hasta: datetime
+    ) -> list[IncidenteOperativo]:
+        """HU-38 esc. 3: abiertos antes del fin del periodo y no resueltos
+        antes de su inicio (un SIN_DATOS que empezó antes y sigue activo
+        también cuenta). Sin tope: el reporte no puede omitir ninguno."""
+        tabla = IncidenteOperativoModel
+        stmt = (
+            select(tabla)
+            .where(tabla.abierto_en <= hasta, or_(tabla.resuelto_en.is_(None), tabla.resuelto_en >= desde))
+            .order_by(tabla.abierto_en, tabla.id)
+        )
+        if device_id is not None:
+            stmt = stmt.where(tabla.device_id == device_id)
+        return [_to_entity(m) for m in (await self._session.execute(stmt)).scalars().all()]
+
     async def listar_pendientes_de_notificar(self, desde: datetime, max_intentos: int) -> list[IncidenteOperativo]:
         """HU-54: mismo criterio que las alertas (HU-53). El SIN_DATOS se abre con
         `abierto_en = último reporte + umbral`, que puede quedar horas atrás si
