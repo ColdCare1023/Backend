@@ -149,9 +149,12 @@ reinicio. Los avisos de correo pendientes tampoco se pierden: al arrancar se rec
 abiertos aún sin notificar (`thermal_alerts.notificada_en IS NULL`). Escalar a varias instancias exigiría un
 almacén compartido (p. ej. Redis) para el resto, fuera del alcance del prototipo.
 
-**Reconexión MQTT (HU-12 esc. 3).** Si el broker cae, la ingesta reintenta con espera creciente (1, 2, 4… hasta
-60 s) mientras no logre conectar. Una sesión que llegó a conectar reinicia la espera a 1 s: un corte breve del
-broker no deja la ingesta parada un minuto aunque haya habido cortes antes.
+**Reconexión MQTT (HU-12 esc. 3).** Si el broker cae, la ingesta reintenta con espera creciente (1, 2, 4, 8 s…
+hasta `MQTT_RECONEXION_ESPERA_MAXIMA_S`, 10 s por defecto, entre 1 y 60) mientras no logre conectar. Cada espera
+se acorta al azar hasta un 20 % (jitter; nunca supera el tope). Así, cuando el broker vuelve, la ingesta se
+reanuda como mucho una espera después (D5: con el tope anterior de 60 s tardó 17,8 s tras 45 s de corte). Una
+sesión que llegó a conectar reinicia la espera a 1 s: un corte breve del broker no deja la ingesta parada aunque
+haya habido cortes antes.
 
 ### Variables de entorno
 
@@ -172,6 +175,7 @@ broker no deja la ingesta parada un minuto aunque haya habido cortes antes.
 | `MQTT_USERNAME`, `MQTT_PASSWORD` | sí si MQTT | `backend_service` | |
 | `MQTT_TLS_ENABLED` | sí si MQTT | `true` | |
 | `MQTT_CA_FILE` | — | *(vacío)* | Vacío con EMQX Cloud (CA pública) |
+| `MQTT_RECONEXION_ESPERA_MAXIMA_S` | — | `10` | Tope del backoff de reconexión al broker (1–60 s) |
 | `DEVICE_REGISTRY_ESTRICTO` | — | `true` | Solo dispositivos dados de alta |
 | `EMAIL_ENABLED` | — | `true` | `SMTP_ENABLED` se acepta como sinónimo |
 | `EMAIL_TRANSPORTE` | — | `apps_script` | `smtp`, `http_api` (API compatible con Resend) o `apps_script` (relé propio en Google Apps Script; es el de producción) |

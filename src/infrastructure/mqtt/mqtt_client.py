@@ -1,6 +1,7 @@
 import asyncio
 import contextlib
 import logging
+import random
 import ssl
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable
@@ -19,9 +20,17 @@ TOPIC_EVENTOS = "farmacias/+/eventos"
 # Reconexión con espera creciente: un broker gestionado (EMQX Cloud) puede
 # quedar inaccesible unos segundos por mantenimiento o corte de red. Reintentar
 # en bucle cerrado consumiría CPU y cuota de conexiones del plan; esperar
-# minutos retrasaría demasiado la reanudación de la ingesta (RF-05).
+# minutos retrasaría demasiado la reanudación de la ingesta (RF-05). El tope es
+# MQTT_RECONEXION_ESPERA_MAXIMA_S (10 s por defecto). D5: con el tope anterior
+# de 60 s, tras 45 s de broker caído el backend tardó 17,8 s en volver (el
+# intento de 32 s) y en ese lapso se abrió un SIN_DATOS falso.
 RECONEXION_ESPERA_INICIAL_SEGUNDOS = 1.0
-RECONEXION_ESPERA_MAXIMA_SEGUNDOS = 60.0
+# Jitter: cada espera se acorta al azar hasta este porcentaje. Solo acorta, así
+# que el tope configurado es de verdad el máximo; y no baja del 80 %, así que
+# con el tope por defecto (≥ 8 s entre intentos) quedan menos de 8 conexiones
+# por minuto, por debajo del umbral de «flapping» de EMQX (15/min), que
+# banearía el client_id.
+RECONEXION_JITTER = 0.2
 # HU-12 esc. 3: solo una sesión que se sostuvo al menos este tiempo devuelve la
 # espera a la inicial. Una que cae enseguida (p. ej. dos instancias con el
 # mismo client_id durante el solape de un redeploy: el broker expulsa a una
@@ -31,6 +40,9 @@ RECONEXION_SESION_ESTABLE_SEGUNDOS = 30.0
 # Reloj monotónico de las sesiones (sustituible en pruebas sin tocar el del
 # bucle de eventos).
 _monotonic = time.monotonic
+# Sorteo del jitter en [0, 1) (sustituible en pruebas). No es criptográfico ni
+# necesita serlo: solo desfasa los reintentos.
+_aleatorio = random.random
 
 # HU-12: colas por equipo. Topes para que la memoria no crezca sin límite.
 MAX_COLAS_DISPOSITIVO = 256
@@ -389,31 +401,48 @@ async def consumir_con_reconexion(settings: Settings, manejador: MensajeHandler)
     recibir lecturas de los ESP32 indefinidamente (RF-05/RF-06). Es el peor
     modo de fallo posible aquí, porque no es visible desde fuera.
 
-    HU-12 esc. 3: la espera crece (1, 2, 4… 60 s) mientras los intentos fallan
-    sin conectar o las sesiones caen enseguida. Una sesión que se sostuvo al
-    menos RECONEXION_SESION_ESTABLE_SEGUNDOS reinicia la espera a 1 s: si no,
-    tras varios cortes una caída breve del broker dejaba la ingesta parada
-    hasta 60 s aunque el broker ya estuviera disponible.
+    HU-12 esc. 3: la espera crece (1, 2, 4, 8 s…) hasta el tope
+    MQTT_RECONEXION_ESPERA_MAXIMA_S (10 s por defecto) mientras los intentos
+    fallan sin conectar o las sesiones caen enseguida. Una sesión que se
+    sostuvo al menos RECONEXION_SESION_ESTABLE_SEGUNDOS reinicia la espera a
+    1 s: si no, tras varios cortes una caída breve del broker dejaba la
+    ingesta parada hasta el tope aunque el broker ya estuviera disponible.
+
+    D5: el tope acota también lo que tarda la ingesta en volver cuando el
+    broker vuelve tras una caída larga: como mucho una espera, porque el
+    broker reiniciado no conserva la sesión y lo publicado mientras tanto solo
+    se recupera porque el nodo lo reenvía.
     """
-    espera = RECONEXION_ESPERA_INICIAL_SEGUNDOS
+    maxima = settings.mqtt_reconexion_espera_maxima_s
+    espera = min(RECONEXION_ESPERA_INICIAL_SEGUNDOS, maxima)
     while True:
         sesiones_previas = ESTADO_CONEXION.sesiones_establecidas
         try:
             await _sesion_una_vez(settings, manejador)
             espera = _espera_tras_sesion(espera, sesiones_previas)
+            espera_efectiva = _con_jitter(espera)
             # El iterador terminó sin error: el broker cerró la sesión.
-            logger.warning("El flujo de mensajes MQTT terminó; se reintentará la conexión en %.0f s.", espera)
+            logger.warning(
+                "El flujo de mensajes MQTT terminó; se reintentará la conexión en %.1f s.", espera_efectiva
+            )
         except asyncio.CancelledError:
             raise
         except aiomqtt.MqttError as exc:
             espera = _espera_tras_sesion(espera, sesiones_previas)
-            logger.warning("Conexión MQTT perdida (%s). Reintentando en %.0f s.", exc, espera)
+            espera_efectiva = _con_jitter(espera)
+            logger.warning("Conexión MQTT perdida (%s). Reintentando en %.1f s.", exc, espera_efectiva)
         except Exception:
             espera = _espera_tras_sesion(espera, sesiones_previas)
-            logger.exception("Error inesperado en la sesión MQTT. Reintentando en %.0f s.", espera)
+            espera_efectiva = _con_jitter(espera)
+            logger.exception("Error inesperado en la sesión MQTT. Reintentando en %.1f s.", espera_efectiva)
 
-        await asyncio.sleep(espera)
-        espera = min(espera * 2, RECONEXION_ESPERA_MAXIMA_SEGUNDOS)
+        await asyncio.sleep(espera_efectiva)
+        espera = min(espera * 2, maxima)
+
+
+def _con_jitter(espera: float) -> float:
+    """Acorta la espera al azar hasta RECONEXION_JITTER (nunca la alarga)."""
+    return espera * (1.0 - RECONEXION_JITTER * _aleatorio())
 
 
 def _espera_tras_sesion(espera: float, sesiones_previas: int) -> float:

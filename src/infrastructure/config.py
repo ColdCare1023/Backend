@@ -325,6 +325,10 @@ class Settings(BaseSettings):
     # lo correcto con EMQX Cloud (Let's Encrypt).
     mqtt_ca_file: str = ""
     mqtt_enabled: bool = True
+    # HU-12 esc. 3 / D5: tope (s) de la espera entre reintentos de conexión al
+    # broker. Acota cuánto tarda la ingesta en volver cuando el broker vuelve.
+    # Mínimo 1 s (la espera inicial): menos sería reintentar en bucle cerrado.
+    mqtt_reconexion_espera_maxima_s: float = Field(default=10.0, ge=1.0, le=60.0)
 
     # Solo se aceptan entornos con semántica de seguridad conocida. Un valor
     # como "prod" no debe omitir silenciosamente los controles de production.
