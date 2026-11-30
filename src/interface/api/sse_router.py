@@ -14,6 +14,7 @@ from src.infrastructure.database.repositories.jti_repository import MOTIVO_TICKE
 from src.infrastructure.database.repositories.usuario_repository import SQLAlchemyUsuarioRepository
 from src.infrastructure.security.jwt_handler import TicketSSE
 from src.interface.api.deps import DbSessionDep, JWTHandlerDep, SettingsDep
+from src.interface.api.sse_broadcaster import FIN_DEL_FLUJO
 
 router = APIRouter(prefix="/api/sse", tags=["sse"])
 
@@ -79,6 +80,12 @@ async def _event_stream(
         # dispara el evento `open` del EventSource del navegador.
         yield ": connected\n\n"
         while True:
+            # N1: el proceso se apaga (SIGTERM del redespliegue). Uvicorn no
+            # llega al shutdown del lifespan (desconexión MQTT ordenada)
+            # mientras quede un stream abierto; el navegador reconecta solo.
+            if broadcaster.cerrado:
+                logger.debug("Stream SSE cerrado: el servidor se está apagando.")
+                break
             if await request.is_disconnected():
                 logger.debug("Stream SSE cerrado: el cliente se desconectó.")
                 break
@@ -115,6 +122,9 @@ async def _event_stream(
                     break
             try:
                 mensaje = await asyncio.wait_for(queue.get(), timeout=15.0)
+                if mensaje is FIN_DEL_FLUJO:
+                    logger.debug("Stream SSE cerrado: el servidor se está apagando.")
+                    break
                 yield f"{mensaje}\n\n"
             except TimeoutError:
                 yield ": keep-alive\n\n"

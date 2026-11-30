@@ -69,6 +69,7 @@ Railway no reemplaza la versión en marcha.
 4. En *Settings → Deploy*: *Pre-deploy Command* `alembic upgrade head`, *Healthcheck Path* `/health`,
    *Replicas* 1, *Serverless* (apagado por inactividad) desactivado y *Custom Start Command* vacío o
    `python -m scripts.arrancar_api` (si el servicio aplica `railway.json`, todo esto ya viene de ahí).
+   En *Variables*, `RAILWAY_DEPLOYMENT_DRAINING_SECONDS=30` (ver «Apagado ordenado»: Railway da 0 s por defecto).
 5. Desplegar. Railway ejecuta `alembic upgrade head` (pre-deploy) y, solo si termina bien, arranca
    `python -m scripts.arrancar_api` en `$PORT`; `/health` responde en cuanto la API está lista.
 6. En el frontend: `node scripts/generar-vercel-json.mjs https://<backend>.up.railway.app` (abre la CSP a la API
@@ -107,6 +108,17 @@ campo vacío (o con `python -m scripts.arrancar_api`) y compruébelo en `/health
 decir `{"lanzador": "scripts.arrancar_api", "workers": 1}`. `null` significa que el proceso arrancó con otro
 comando. Railpack no instala `postgresql-client`: el respaldo programado (HU-29) necesita la imagen del
 Dockerfile.
+
+**Apagado ordenado (N1).** En cada redespliegue Railway envía SIGTERM a la versión anterior y, pasado el
+*draining time*, SIGKILL; ese margen es **0 s por defecto** (`RAILWAY_DEPLOYMENT_DRAINING_SECONDS`, o
+*Settings → Deploy → Draining seconds*). Fíjelo en **30 s**. Al recibir el SIGTERM, el lanzador cierra los
+flujos SSE abiertos (el tablero reconecta solo, ya contra la versión nueva) y uvicorn espera como máximo
+`APAGADO_GRACIA_SEGUNDOS` (10 s por defecto) a que terminen las peticiones en curso; después corre el shutdown
+del lifespan: desconexión MQTT ordenada, vaciado del despachador de correos (hasta 5 s) y liberación del
+candado de instancia (D10). Antes, con un tablero abierto, uvicorn esperaba indefinidamente
+(«Waiting for connections to close») y el proceso moría por SIGKILL sin ese cierre. Mantenga
+`APAGADO_GRACIA_SEGUNDOS` + ~15 s por debajo del drenaje. Fuera del lanzador (`uvicorn src.interface.main:app`)
+los flujos SSE no se cierran al apagar: use `--timeout-graceful-shutdown`.
 
 **IP real del cliente.** Railway termina TLS en su borde y reenvía con `X-Forwarded-For` y
 `X-Forwarded-Proto`. Uvicorn solo confía en esas cabeceras si la conexión viene de una IP de
@@ -193,6 +205,8 @@ no deja la ingesta parada aunque haya habido cortes antes.
 | `TRAZABILIDAD_V3_DESDE` | — | `2026-12-01T00:00:00-05:00` | Corte externo a la base (D3): desde esa hora todo eslabón debe ser v3; uno v1/v2 posterior es ruptura. ISO 8601 con zona horaria; exige `TRAZABILIDAD_HMAC_KEY`. Vacía = sin corte (protección contra la degradación de versión limitada). Fecha de producción pendiente. Ver [docs/operacion/HASH_CANONICO.md](docs/operacion/HASH_CANONICO.md) |
 | `FORWARDED_ALLOW_IPS` | — | `100.64.0.0/10` | Red del proxy de Railway en la que confía uvicorn (`--forwarded-allow-ips`). Por defecto `127.0.0.1`: el backend vería la IP del proxy. Ver «IP real del cliente» |
 | `PORT` | — | *(lo asigna Railway)* | Puerto de uvicorn; 8000 si falta |
+| `APAGADO_GRACIA_SEGUNDOS` | — | `10` | Tope (entero ≥ 0) que uvicorn espera a que cierren las conexiones tras el SIGTERM (`--timeout-graceful-shutdown`); 10 si falta. Ver «Apagado ordenado» |
+| `RAILWAY_DEPLOYMENT_DRAINING_SECONDS` | sí | `30` | Variable de Railway: segundos entre SIGTERM y SIGKILL (0 por defecto). Ver «Apagado ordenado» |
 | `ALLOWED_HOSTS` | sí | `["coldcare-api.up.railway.app","healthcheck.railway.app"]` | JSON |
 | `CORS_ORIGINS` | sí | `["https://coldcare.vercel.app"]` | Solo `https://` |
 | `MQTT_ENABLED` | — | `true` | |

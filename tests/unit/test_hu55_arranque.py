@@ -26,6 +26,8 @@ def test_por_defecto_un_worker_proxy_de_confianza_y_puerto_8000():
         "proxy_headers": True,
         # El mismo valor por defecto que tenía el CMD del Dockerfile.
         "forwarded_allow_ips": "127.0.0.1",
+        # N1: tope de la espera a que cierren las conexiones tras el SIGTERM.
+        "timeout_graceful_shutdown": 10,
     }
 
 
@@ -70,16 +72,75 @@ def test_un_archivo_sin_comando_se_detecta(tmp_path):
 
 def test_main_marca_el_lanzador_y_arranca_uvicorn(monkeypatch):
     llamadas = []
-    monkeypatch.setattr(uvicorn, "run", lambda **kw: llamadas.append(kw))
+
+    def run(self):
+        llamadas.append(self.config)
+        self.started = True
+
+    monkeypatch.setattr(arrancar_api.ServidorColdCare, "run", run)
     monkeypatch.delenv("COLDCARE_ARRANQUE", raising=False)
     monkeypatch.delenv("COLDCARE_WORKERS", raising=False)
+    monkeypatch.delenv("APAGADO_GRACIA_SEGUNDOS", raising=False)
     monkeypatch.setenv("PORT", "9000")
 
     arrancar_api.main()
 
-    assert llamadas == [arrancar_api.configuracion_uvicorn({"PORT": "9000"})]
+    (config,) = llamadas
+    esperada = arrancar_api.configuracion_uvicorn({"PORT": "9000"})
+    assert {clave: getattr(config, clave) for clave in esperada} == esperada
     assert os.environ["COLDCARE_ARRANQUE"] == "scripts.arrancar_api"
     assert os.environ["COLDCARE_WORKERS"] == "1"
+
+
+def test_main_sale_con_3_si_uvicorn_no_llega_a_arrancar(monkeypatch):
+    """Lo mismo que `uvicorn.run`: D10 i1 (puerto ocupado) espera el código 3."""
+    monkeypatch.setattr(arrancar_api.ServidorColdCare, "run", lambda self: None)
+
+    with pytest.raises(SystemExit) as salida:
+        arrancar_api.main()
+
+    assert salida.value.code == 3
+
+
+def test_el_lanzador_pasa_el_tope_de_apagado_del_entorno():
+    """N1: sin tope, un stream SSE abierto dejaba a uvicorn esperando para
+    siempre y el shutdown del lifespan (desconexión MQTT) no corría."""
+    configuracion = arrancar_api.configuracion_uvicorn({"APAGADO_GRACIA_SEGUNDOS": "20"})
+
+    assert configuracion["timeout_graceful_shutdown"] == 20
+    assert uvicorn.Config(**configuracion).timeout_graceful_shutdown == 20
+
+
+def test_el_tope_por_defecto_deja_tiempo_al_lifespan_dentro_del_drenaje_de_railway():
+    """El tope de uvicorn solo cubre la espera de las conexiones; después corre
+    el shutdown del lifespan (despachador hasta 5 s, MQTT, candado D10). Con el
+    drenaje de 30 s que documenta el README, el tope tiene que dejar margen."""
+    tope = arrancar_api.configuracion_uvicorn({})["timeout_graceful_shutdown"]
+
+    assert 5 <= tope <= arrancar_api.DRENAJE_RAILWAY_RECOMENDADO_SEGUNDOS - 15
+
+
+@pytest.mark.parametrize("valor", ["diez", "-1", "1.5"])
+def test_un_tope_de_apagado_invalido_no_arranca(valor):
+    with pytest.raises(ValueError, match="APAGADO_GRACIA_SEGUNDOS"):
+        arrancar_api.configuracion_uvicorn({"APAGADO_GRACIA_SEGUNDOS": valor})
+
+
+async def test_el_servidor_cierra_los_flujos_sse_al_iniciar_el_apagado(monkeypatch):
+    """El cierre va ANTES de que uvicorn espere las conexiones, no en el
+    shutdown del lifespan (que solo llega cuando ya cerraron)."""
+    orden = []
+    monkeypatch.setattr(arrancar_api, "cerrar_flujos_sse", lambda: orden.append("sse") or 0)
+
+    async def shutdown(self, sockets=None):
+        orden.append("uvicorn")
+
+    monkeypatch.setattr(uvicorn.Server, "shutdown", shutdown)
+    servidor = arrancar_api.ServidorColdCare(uvicorn.Config(arrancar_api.APP))
+
+    await servidor.shutdown()
+
+    assert orden == ["sse", "uvicorn"]
 
 
 async def _cliente_visto(trusted: str, cliente: str, cabeceras: list[tuple[bytes, bytes]]) -> tuple:
