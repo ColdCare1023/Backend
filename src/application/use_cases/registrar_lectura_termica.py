@@ -518,6 +518,13 @@ class RegistrarLecturaTermicaUseCase:
                 "origen_clasificacion_lectura": lectura_guardada.origen_clasificacion,
                 "estado_inferencia_lectura": lectura_guardada.estado_inferencia,
                 "motivo_no_inferencia_lectura": lectura_guardada.motivo_no_inferencia,
+                # HU-47: lo que /api/ia/inferencia/{id} muestra desde la fila.
+                "probabilidades_ia": lectura_guardada.probabilidades_ia,
+                "vector_features_ia": lectura_guardada.vector_features_ia,
+                "inferido_en": timestamp_canonico(lectura_guardada.inferido_en)
+                if lectura_guardada.inferido_en is not None
+                else None,
+                "puntuacion_calibrada": (lectura_guardada.payload or {}).get("puntuacion_calibrada"),
             },
             device_id=lectura_guardada.device_id,
             usuario_id=lectura_guardada.registrado_por,

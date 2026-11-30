@@ -630,9 +630,14 @@ _CAMPOS_ENCADENADOS: dict[str, Callable[[LecturaTermica], object]] = {
     "origen_clasificacion_lectura": lambda lectura: lectura.origen_clasificacion,
     "estado_inferencia_lectura": lambda lectura: lectura.estado_inferencia,
     "motivo_no_inferencia_lectura": lambda lectura: lectura.motivo_no_inferencia,
+    # HU-47: la evidencia de la inferencia que muestra /api/ia/inferencia/{id}.
+    "probabilidades_ia": lambda lectura: lectura.probabilidades_ia,
+    "vector_features_ia": lambda lectura: lectura.vector_features_ia,
+    "inferido_en": lambda lectura: lectura.inferido_en,
+    "puntuacion_calibrada": lambda lectura: (lectura.payload or {}).get("puntuacion_calibrada"),
 }
 # Encadenados como texto ISO 8601 (timestamp_canonico): se comparan como instantes.
-_CAMPOS_HORA = frozenset({"received_at"})
+_CAMPOS_HORA = frozenset({"received_at", "inferido_en"})
 
 
 def _normalizar(valor: object) -> tuple[str, object] | None:

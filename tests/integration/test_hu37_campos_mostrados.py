@@ -8,12 +8,15 @@ periodo los contrasta; los antiguos (sin esas claves) se verifican igual que
 antes.
 """
 
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 
 import pytest
 from sqlalchemy import select
 
 from src.application.use_cases.registrar_hash_encadenado import RegistrarHashEncadenadoUseCase
+from src.application.use_cases.verificar_integridad_registro import (
+    VerificarIntegridadPorDispositivoYPeriodoUseCase,
+)
 from src.infrastructure.config import get_settings
 from src.infrastructure.database.models import ThermalReadingModel, TraceabilityRecordModel
 from src.infrastructure.database.repositories.device_repository import SQLAlchemyDeviceRepository
@@ -22,6 +25,7 @@ from src.infrastructure.database.repositories.trazabilidad_repository import SQL
 from src.interface import main
 from tests.conftest import auth_header
 from tests.integration.test_hu22_estados_sensor import DEV, _ahora, _enviar, _fila, _v1
+from tests.integration.test_preventivo_integracion import BASE, _activo, _ingestar_serie, _registrar_modelo
 
 
 @pytest.fixture
@@ -72,6 +76,10 @@ def _por_lectura(cuerpo: dict) -> dict[str, dict]:
         ({"origen_clasificacion": "modelo"}, ["origen_clasificacion_lectura"]),
         ({"motivo_no_inferencia": None}, ["motivo_no_inferencia_lectura"]),
         ({"schema_version": 2}, ["schema_version"]),
+        # HU-47: lo que muestra /api/ia/inferencia/{id} desde la fila.
+        ({"probabilidades_ia": {"normal": 0.1, "riesgo_preventivo": 0.9}}, ["probabilidades_ia"]),
+        ({"vector_features_ia": {"temp_media": 9.5}}, ["vector_features_ia"]),
+        ({"inferido_en": datetime(2026, 1, 1, tzinfo=timezone.utc)}, ["inferido_en"]),
     ],
 )
 async def test_hu37_campo_mostrado_alterado_es_corrupto(
@@ -140,6 +148,22 @@ async def test_hu37_unsynced_sin_lectura_sincronizada_del_arranque_no_es_corrupt
     desde, hasta = _periodo()
 
     assert _segmento(client, token_farmaceutico, desde, hasta)["estado"] == "integra"
+
+
+async def test_hu37_calibracion_mostrada_en_la_inferencia_alterada_es_corrupta(
+    ingesta, client, token_farmaceutico
+):
+    """`probabilidades_calibradas` de /api/ia/inferencia/{id} sale de
+    `payload.puntuacion_calibrada` de la fila."""
+    assert (await _enviar(_v1("telemetria_normal", boot_id=66, seq_no=1)))["status"] == "committed"
+    fila = await _fila(ingesta, 66, 1)
+    desde, hasta = _periodo()
+    assert _segmento(client, token_farmaceutico, desde, hasta)["estado"] == "integra"
+
+    await _alterar_fila(ingesta, fila.id, payload={**(fila.payload or {}), "puntuacion_calibrada": True})
+    cuerpo = _segmento(client, token_farmaceutico, desde, hasta)
+
+    assert _por_lectura(cuerpo)[str(fila.id)]["campos_discrepantes"] == ["puntuacion_calibrada"]
 
 
 # --- Regresión: eslabones antiguos (v2 y v3) sin los campos nuevos -----------------------------
@@ -273,3 +297,23 @@ async def test_hu37_hora_reconstruida_movida_fuera_de_su_periodo_es_corrupta(
 
     assert cuerpo["estado"] == "corrupta", cuerpo["registros_del_dispositivo"]
     assert _por_lectura(cuerpo)[str(sin_hora.id)]["campos_discrepantes"] == ["timestamp_estimado"]
+
+
+async def test_hu37_inferencia_real_del_preventivo_activo_no_da_falsos_positivos(db_session_factory, tmp_path):
+    """Probabilidades, vector de features, hora de inferencia y calibración
+    reales (preventivo activo y aprobado) cuadran con su eslabón."""
+    _registrar_modelo(tmp_path, aprobado=True)
+    temps = [5.0] * 20 + [5.0 + 0.12 * i for i in range(1, 6)]
+    lecturas = await _ingestar_serie(db_session_factory, "ESP32-HU37-IA", _activo(tmp_path), temps)
+    con_modelo = [lectura for lectura in lecturas if lectura.probabilidades_ia]
+    assert con_modelo and all(lectura.vector_features_ia and lectura.inferido_en for lectura in con_modelo)
+
+    async with db_session_factory() as session:
+        resultado = await VerificarIntegridadPorDispositivoYPeriodoUseCase(
+            SQLAlchemyTrazabilidadRepository(session), SQLAlchemyLecturaRepository(session)
+        ).execute("ESP32-HU37-IA", BASE - timedelta(minutes=1), BASE + timedelta(hours=1))
+
+    assert resultado.estado.value == "integra", [
+        (r.lectura_id, r.campos_discrepantes) for r in resultado.registros_del_dispositivo if not r.integro
+    ]
+    assert resultado.total_bloques_verificados >= len(temps)
