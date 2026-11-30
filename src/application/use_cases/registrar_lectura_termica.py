@@ -115,7 +115,10 @@ class RegistrarLecturaTermicaUseCase:
         ia_prueba_excepcion: bool = False,
         incidente_repository: IIncidenteRepository | None = None,
         minutos_normales_preventiva: int | None = None,
+        margen_proximidad_c: float = 0.0,
     ) -> None:
+        # HU-20/HU-53: ALERTA_PROXIMIDAD_MARGEN_C (0 = sin aviso temprano).
+        self._margen_proximidad_c = margen_proximidad_c
         # Incidente `sensor_fault` (outcome 3): se abre/cierra con la telemetría.
         self._incidentes = incidente_repository
         self._trazabilidad = trazabilidad_repository
@@ -285,6 +288,26 @@ class RegistrarLecturaTermicaUseCase:
             and (prediccion is None or prediccion.estado != CALIDAD_MODELO_NO_DISPONIBLE)
         )
         return not modelo_decide or lectura.estado_riesgo() == NivelRiesgo.NORMAL.value
+
+    def _cerca_del_limite(self, lectura: LecturaTermica) -> bool:
+        """HU-20/HU-53: aviso temprano determinista, independiente de la IA.
+
+        Solo cuenta la temperatura interna válida del DS18B20 de telemetría
+        real: con el sensor en falla, una lectura simulada (equipo demo) o una
+        carga manual no se abre un preventivo. Dentro de 2-8 °C (la excursión
+        sigue siendo de la regla 2-8 °C) y a `margen` o menos de un límite."""
+        margen = self._margen_proximidad_c
+        if margen <= 0 or lectura.es_manual or not lectura.tiene_temperatura_interna_valida():
+            return False
+        if lectura.estado_temperatura_interna not in (None, "ok"):
+            return False
+        if (lectura.payload or {}).get("simulated"):
+            return False
+        temperatura = lectura.temperatura_interna
+        rango = RANGO_TERMICO_BPA
+        return rango.contiene(temperatura) and (
+            temperatura >= rango.maximo_celsius - margen or temperatura <= rango.minimo_celsius + margen
+        )
 
     async def execute(self, lectura: LecturaTermica) -> LecturaTermica:
         # HU-05: received_at es el instante en que EL BACKEND recibió el
@@ -553,6 +576,9 @@ class RegistrarLecturaTermicaUseCase:
                     lectura_guardada, historial, self._generar_alerta.ventana_normalizacion_minutos
                 ),
                 normal_confirmado=self._normal_confirmado(lectura_guardada, prediccion),
+                # HU-20/HU-53: no cambia la lectura (sigue normal, sin excursión);
+                # solo puede abrir o continuar el episodio preventivo.
+                proximidad_limite=self._cerca_del_limite(lectura_guardada),
             )
             if alerta is not None:
                 await self._registrar_hash.execute(
@@ -560,7 +586,10 @@ class RegistrarLecturaTermicaUseCase:
                     payload={
                         "reading_id": str(lectura_guardada.id),
                         "device_id": lectura_guardada.device_id,
-                        "nivel_riesgo": lectura_guardada.riesgo_efectivo.value,
+                        # El nivel del episodio. Coincide con el riesgo efectivo
+                        # de la lectura salvo en el aviso por proximidad
+                        # (lectura normal, episodio preventivo).
+                        "nivel_riesgo": alerta.nivel_riesgo.value,
                         "excursion_confirmada": lectura_guardada.excursion_confirmada,
                         "mensaje": alerta.mensaje,
                         "modelo_version": lectura_guardada.modelo_version,
@@ -573,7 +602,9 @@ class RegistrarLecturaTermicaUseCase:
                         # creacion | actualizacion | reapertura
                         "transicion": self._generar_alerta.transicion,
                         "alerta_id": str(alerta.id) if alerta.id is not None else None,
-                    },
+                    }
+                    # Solo cuando hay origen: los eslabones de siempre no cambian.
+                    | ({"origen_alerta": alerta.origen} if alerta.origen else {}),
                     device_id=lectura_guardada.device_id,
                 )
 

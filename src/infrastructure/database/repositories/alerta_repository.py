@@ -41,6 +41,7 @@ def _to_entity(model: ThermalAlertModel) -> AlertaTermica:
         temperatura_pico=model.temperatura_pico,
         historica=bool(model.historica),
         normalizacion_desde=model.normalizacion_desde,
+        origen=model.origen,
     )
 
 
@@ -68,6 +69,7 @@ class SQLAlchemyAlertaRepository(IAlertaRepository):
             temperatura_pico=alerta.temperatura_pico,
             historica=alerta.historica,
             normalizacion_desde=alerta.normalizacion_desde,
+            origen=alerta.origen,
         )
         self._session.add(model)
         await self._session.flush()

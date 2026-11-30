@@ -456,6 +456,9 @@ class ThermalAlertModel(Base):
     # Migración 0039 (HU-20 esc. 3): inicio de la ventana de normalización de
     # un episodio preventivo (NULL = no se está normalizando).
     normalizacion_desde: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    # Migración 0049 (HU-20/HU-53): `proximidad_limite` = aviso temprano
+    # determinista; NULL = regla 2-8 °C o clase del modelo.
+    origen: Mapped[str | None] = mapped_column(String(30), nullable=True)
     created_at: Mapped[datetime] = _created_at_column()
 
     lectura: Mapped[ThermalReadingModel] = relationship(back_populates="alertas", foreign_keys=[reading_id])
