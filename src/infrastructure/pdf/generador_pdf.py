@@ -694,7 +694,8 @@ class GeneradorReporteBPAPDF:
         if not acciones:
             bloques.append(Paragraph("No se registraron acciones correctivas en el período.", e["cuerpo"]))
             return bloques
-        filas = [["Fecha", "Dispositivo", "Decisión", "Acción ejecutada", "Justificación", "Estado"]]
+        encabezado = ["Fecha", "Dispositivo", "Decisión", "Acción ejecutada", "Justificación", "Estado"]
+        filas = []
         for a in acciones:
             filas.append(
                 [
@@ -706,9 +707,11 @@ class GeneradorReporteBPAPDF:
                     "Vigente" if a.get("vigente") else "Rectificada",
                 ]
             )
-        tabla = Table(filas, colWidths=[28 * mm, 26 * mm, 36 * mm, 36 * mm, 28 * mm, 18 * mm], repeatRows=1)
-        tabla.setStyle(_estilo_tabla_base([("ALIGN", (1, 1), (1, -1), "CENTER")]))
-        bloques.append(tabla)
+        # HU-38 esc. 3: todas las acciones del periodo, paginadas como los eventos.
+        bloques += self._tablas_paginadas(
+            encabezado, filas, [28 * mm, 26 * mm, 36 * mm, 36 * mm, 28 * mm, 18 * mm],
+            [("ALIGN", (1, 1), (1, -1), "CENTER")],
+        )
         return bloques
 
     def _seccion_equipos(self, equipos: list[dict]) -> list:

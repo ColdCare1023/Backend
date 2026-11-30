@@ -541,6 +541,34 @@ class VerificacionSegmentoResponse(BaseModel):
     trazabilidad_v3_desde: datetime | None = None
 
 
+class CambioUbicacionReporteResponse(BaseModel):
+    valor_anterior: str | None = None
+    valor_nuevo: str | None = None
+    created_at: datetime
+
+
+class UbicacionPeriodoResponse(BaseModel):
+    """HU-51 esc. 4: ubicación e instalación vigentes DURANTE el periodo del
+    reporte (reconstruidas del historial de configuración) y la referencia a
+    ese historial (GET /api/dispositivos/{id}/historial-configuracion). Mismas
+    claves que la sección «Identificación del equipo e instalación» del PDF."""
+
+    ubicacion_periodo: str | None = None
+    ubicacion_inicio_periodo: str | None = None
+    fecha_instalacion_periodo: str | None = None
+    observaciones_instalacion_periodo: str | None = None
+    instalado_por_periodo: str | None = None
+    instalado_por_nombre: str | None = None
+    cambios_ubicacion: list[CambioUbicacionReporteResponse] = []
+    cambios_historial_total: int = 0
+    cambios_posteriores_al_periodo: int = 0
+
+
+class DispositivoReporteBPAResponse(BaseModel):
+    device_id: str
+    ubicacion: UbicacionPeriodoResponse | None = None
+
+
 class ReporteBPAResponse(BaseModel):
     device_id: str | None
     fecha_desde: datetime
@@ -557,6 +585,8 @@ class ReporteBPAResponse(BaseModel):
     alertas_truncadas: bool = False
     trazabilidad_truncada: bool = False
     limite_por_coleccion: int | None = None
+    # HU-51 esc. 4 (aditivo): un elemento por equipo registrado del reporte.
+    dispositivos: list[DispositivoReporteBPAResponse] = []
 
 
 class DispositivoResponse(BaseModel):
