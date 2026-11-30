@@ -2,14 +2,12 @@
 
 `incidentes_operativos.abierto_en` es «último reporte + umbral» por contrato
 (tablero, reporte HU-38, recuperación de avisos), así que siempre marcaba el
-umbral y ocultaba el retardo real de detección. Se añaden, nulas:
+umbral y ocultaba el retardo real de detección. La hora real de detección ya
+estaba en `created_at` (la API la expone como `detectado_real_en`, también para
+las filas anteriores). Se añade, nula:
 
-- `detectado_real_en`: hora UTC en que el vigilante lo detectó.
 - `ausencia_estimada_desde`: inicio estimado de la ausencia (último reporte +
-  intervalo del nodo).
-
-Las filas anteriores quedan en NULL: no se puede reconstruir cuándo se
-detectaron.
+  intervalo del nodo). Las filas anteriores quedan en NULL.
 """
 
 import sqlalchemy as sa
@@ -25,10 +23,8 @@ _TABLA = "incidentes_operativos"
 
 
 def upgrade() -> None:
-    op.add_column(_TABLA, sa.Column("detectado_real_en", sa.DateTime(timezone=True), nullable=True))
     op.add_column(_TABLA, sa.Column("ausencia_estimada_desde", sa.DateTime(timezone=True), nullable=True))
 
 
 def downgrade() -> None:
     op.drop_column(_TABLA, "ausencia_estimada_desde")
-    op.drop_column(_TABLA, "detectado_real_en")

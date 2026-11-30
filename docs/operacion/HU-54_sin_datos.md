@@ -115,16 +115,14 @@ nodos sin lecturas recientes, porque solo informa y no avisa a nadie.
 `abierto_en` (en la API y el SSE, `detectado_en`) es por contrato **último
 reporte + umbral**. Lo usan el tablero, el reporte HU-38 y la recuperación de
 avisos, así que no cambia. Por eso siempre marcaba 30 s y no reflejaba el
-retardo real de detección. Desde la migración 0045, cada SIN_DATOS registra además
-estos campos aditivos (en la API de incidentes, en el evento SSE y en la
-auditoría `SIN_DATOS_DETECTADO`):
+retardo real de detección. Se añaden estos campos aditivos (en la API de
+incidentes, en el evento SSE y en la auditoría `SIN_DATOS_DETECTADO`):
 
 | Campo | Qué es |
 |---|---|
-| `detectado_real_en` | Hora UTC en que el vigilante lo detectó (umbral + espera hasta la pasada + tiempo sin ingesta) |
-| `ausencia_estimada_desde` | Inicio estimado de la ausencia: último reporte + intervalo del nodo (la primera lectura que no llegó) |
+| `detectado_real_en` | Hora UTC en que el vigilante lo detectó (umbral + espera hasta la pasada + tiempo sin ingesta). Es el `created_at` del incidente, que ya existía, así que no hay columna nueva y también tienen valor los incidentes anteriores y los de HU-44 |
+| `ausencia_estimada_desde` | Inicio estimado de la ausencia: último reporte + intervalo del nodo (la primera lectura que no llegó). Columna nueva (migración 0045); `null` en los incidentes anteriores y en los que no son SIN_DATOS |
 
 La auditoría añade `silencio_al_detectar_s` (silencio real) y
 `silencio_escuchado_s` (la parte con la ingesta conectada). El MTTD se mide
-como `detectado_real_en − ausencia_estimada_desde`. Los incidentes anteriores a
-la migración tienen ambos campos en `null`.
+como `detectado_real_en − ausencia_estimada_desde`.

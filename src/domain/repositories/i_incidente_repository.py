@@ -31,8 +31,9 @@ class IncidenteOperativo:
     notificado_en: datetime | None = None
     notificacion_intentos: int = 0
     detalle: dict | None = None
-    # HU-54 (D7): hora real de detección e inicio estimado de la ausencia.
-    # `abierto_en` sigue siendo «último reporte + umbral».
+    # HU-54 (D7): hora real de detección (la del registro, `created_at`) e
+    # inicio estimado de la ausencia. `abierto_en` sigue siendo «último reporte
+    # + umbral».
     detectado_real_en: datetime | None = None
     ausencia_estimada_desde: datetime | None = None
 

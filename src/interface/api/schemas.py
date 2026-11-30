@@ -637,9 +637,9 @@ class IncidenteOperativoResponse(BaseModel):
     # HU-44: lectura que disparó la excursión no verificada.
     detalle: dict | None = None
     # HU-54 (D7), aditivos: `detectado_en` es «último reporte + umbral»; estos
-    # son la hora real de detección y el inicio estimado de la ausencia
-    # (último reporte + intervalo). None en incidentes que no son SIN_DATOS o
-    # anteriores a la migración 0045.
+    # son la hora real de detección (la del registro del incidente, de
+    # cualquier tipo) y el inicio estimado de la ausencia (último reporte +
+    # intervalo; None si no es SIN_DATOS o es anterior a la migración 0045).
     detectado_real_en: datetime | None = None
     ausencia_estimada_desde: datetime | None = None
 

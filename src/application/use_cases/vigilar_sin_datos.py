@@ -78,7 +78,7 @@ class AvisoSinDatos:
     tipo: str = TIPO_SIN_DATOS
     detalle: dict | None = None
     # HU-54 (D7): cuándo lo detectó de verdad el backend (`abierto_en` es
-    # «último reporte + umbral»). None en los incidentes de HU-44.
+    # «último reporte + umbral»).
     detectado_real_en: datetime | None = None
 
 

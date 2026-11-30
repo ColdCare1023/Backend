@@ -73,7 +73,9 @@ async def test_registra_la_hora_real_de_deteccion_y_el_inicio_estimado_de_la_aus
         incidente = (await session.execute(select(IncidenteOperativoModel))).scalar_one()
     # Contrato previo intacto: último reporte + umbral.
     assert _utc(incidente.abierto_en) == T0 + timedelta(seconds=30)
-    assert _utc(incidente.detectado_real_en) == T0 + timedelta(seconds=41)
+    # La hora real es la del registro (`created_at`): no se duplica en otra columna.
+    assert _utc(incidente.created_at) == T0 + timedelta(seconds=41)
+    assert "detectado_real_en" not in IncidenteOperativoModel.__table__.columns
     assert _utc(incidente.ausencia_estimada_desde) == T0 + timedelta(seconds=10)
 
 
@@ -114,3 +116,23 @@ async def test_la_api_de_incidentes_expone_los_campos_aditivos(client, token_tec
     assert datetime.fromisoformat(incidente["detectado_en"]) == T0 + timedelta(seconds=30)
     assert datetime.fromisoformat(incidente["detectado_real_en"]) == T0 + timedelta(seconds=41)
     assert datetime.fromisoformat(incidente["ausencia_estimada_desde"]) == T0 + timedelta(seconds=10)
+
+
+async def test_los_incidentes_previos_exponen_su_registro_como_hora_real(client, token_tecnico, db_session_factory, nodo):
+    """Revisión de D7: `created_at` ya era la hora real del registro (la usa la
+    recuperación de avisos). Un incidente anterior a la migración 0045, o de
+    HU-44, la expone igual; solo `ausencia_estimada_desde` queda en null."""
+    registrado = T0 + timedelta(minutes=3)
+    async with db_session_factory() as session:
+        session.add(IncidenteOperativoModel(
+            device_id=DEVICE_ID, tipo="sin_datos", abierto_en=T0 + timedelta(seconds=30),
+            ultimo_reporte_en=T0, umbral_segundos=30, created_at=registrado,
+        ))
+        await session.commit()
+
+    [incidente] = client.get(
+        f"/api/dispositivos/incidentes?device_id={DEVICE_ID}", headers=auth_header(token_tecnico)
+    ).json()
+
+    assert datetime.fromisoformat(incidente["detectado_real_en"]) == registrado
+    assert incidente["ausencia_estimada_desde"] is None
