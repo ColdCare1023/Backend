@@ -144,6 +144,13 @@ class IDeviceRepository(ABC):
         """La API del broker completó la operación: ya no hay nada pendiente."""
 
     @abstractmethod
+    async def anular_pendiente_broker(self, device_id: str) -> None:
+        """HU-44 esc. 3: la operación pendiente quedó sin efecto (revocación o
+        baja). A diferencia de `limpiar_pendiente_broker`, no termina una
+        retención por compromiso en curso: esa termina con la prueba de
+        posesión, auditada."""
+
+    @abstractmethod
     async def marcar_rotacion_por_compromiso(self, device_id: str) -> None:
         """La rotación pendiente es por token filtrado: la ingesta retiene la
         telemetría del nodo hasta que, con la consola confirmada, el nodo pruebe

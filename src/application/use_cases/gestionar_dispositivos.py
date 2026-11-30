@@ -522,10 +522,12 @@ async def anular_aprovisionamiento_pendiente(
     pendiente (alta en modo manual o rotación esperando el relevo): el token a
     cargar es justo el que se acaba de invalidar. Si siguiera pendiente,
     confirmarlo volvería a cargar en el broker un token revocado. Devuelve la
-    operación anulada (para el eslabón de la revocación o la baja) o None."""
+    operación anulada (para el eslabón de la revocación o la baja) o None.
+    Una retención por compromiso en curso sigue: termina con la prueba de
+    posesión de una rotación posterior, que cierra sus incidentes."""
     if dispositivo.get("broker_pendiente") != OPERACION_BROKER_APROVISIONAR:
         return None
-    await device_repository.limpiar_pendiente_broker(device_id)
+    await device_repository.anular_pendiente_broker(device_id)
     return OPERACION_BROKER_APROVISIONAR
 
 # Eventos (bitácora y cadena del dispositivo) del resultado de una llamada a la

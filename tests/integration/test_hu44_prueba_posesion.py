@@ -460,6 +460,41 @@ async def test_revocar_durante_la_retencion_audita_lo_contado(client, token_admi
     assert cierre[0].detalle == {"suprimidos_sin_auditar": {"pop_fallida:firma_invalida": 2}, "cierre": "revocacion"}
 
 
+async def test_revocar_con_la_consola_pendiente_no_termina_la_retencion_en_silencio(
+    client, token_admin, espia, db_session_factory
+):
+    """HU-44 esc. 3: revocar anula el «aprovisionar» pendiente de una rotación
+    por compromiso, pero no la retención: sin cierre auditado, el incidente
+    monitoreo_suspendido quedaba abierto para siempre y la prueba de posesión
+    de una rotación posterior ya no podía cerrarlo."""
+    _alta(client, token_admin)
+    _rotar_por_compromiso(client, token_admin)
+
+    respuesta = client.post(
+        f"/api/dispositivos/{DEVICE_ID}/credenciales/revocar", json={"motivo": "token filtrado"},
+        headers=auth_header(token_admin),
+    )
+
+    assert respuesta.status_code == 200
+    dispositivo = (await _filas(db_session_factory, DeviceModel, DeviceModel.id == DEVICE_ID))[0]
+    assert dispositivo.rotacion_por_compromiso is True
+    assert await _incidentes_abiertos(db_session_factory) == {"monitoreo_suspendido"}
+
+    # Una rotación posterior (aunque sea preventiva) termina con la prueba de
+    # posesión, que cierra la retención y sus incidentes.
+    rotada = client.post(
+        f"/api/dispositivos/{DEVICE_ID}/credenciales/rotar", json={"motivo": "nuevo token"},
+        headers=auth_header(token_admin),
+    )
+    assert rotada.status_code == 200
+    assert _confirmar(client, token_admin)["posesion_pendiente"] is True
+    nonce = espia.desafios[-1]["nonce"]
+    await main._procesar_evento_mqtt(_Mensaje("eventos", _respuesta(rotada.json()["token"], nonce)), _Broadcaster(), espia)
+
+    assert await _incidentes_abiertos(db_session_factory) == set()
+    assert "MONITOREO_SUSPENDIDO_RESUELTO" in await _acciones(db_session_factory)
+
+
 async def test_una_rotacion_nueva_audita_lo_contado_en_la_retencion_anterior(
     client, token_admin, espia, db_session_factory
 ):

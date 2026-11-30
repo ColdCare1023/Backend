@@ -346,6 +346,14 @@ class SQLAlchemyDeviceRepository(IDeviceRepository):
         model.rotacion_por_compromiso = False
         await self._session.flush()
 
+    async def anular_pendiente_broker(self, device_id: str) -> None:
+        model = await self._requerir(device_id)
+        model.broker_pendiente = None
+        model.broker_pendiente_motivo = None
+        model.broker_pendiente_desde = None
+        model.broker_pendiente_por = None
+        await self._session.flush()
+
     async def marcar_rotacion_por_compromiso(self, device_id: str) -> None:
         model = await self._requerir(device_id)
         model.rotacion_por_compromiso = True
