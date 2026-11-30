@@ -311,3 +311,55 @@ async def test_payload_invalido_de_un_equipo_vigente_sigue_siendo_payload_rechaz
 
     assert espia.acuses[-1]["estado"] == "payload_rechazado"
     assert "LECTURA_RECHAZADA_ESQUEMA" in await _acciones(db_session_factory)
+
+
+class _MensajeCrudo:
+    def __init__(self, sufijo: str, payload: bytes) -> None:
+        self.topic = f"farmacias/{DEVICE_ID}/{sufijo}"
+        self.payload = payload
+
+
+@pytest.mark.parametrize(
+    "crudo",
+    [
+        # v1.0 con un event_type fuera del contrato.
+        json.dumps({"schema_version": "1.0", "device_id": DEVICE_ID, "event_type": "no-existe"}).encode(),
+        # Formato anterior al contrato con un tipo inválido.
+        json.dumps({"device_id": DEVICE_ID, "tipo_evento": "xx", "timestamp": "ayer"}).encode(),
+        # Ni siquiera es JSON.
+        b"{no-json",
+        # Excede el techo de bytes antes de deserializar.
+        b"x" * (6 * 1024),
+    ],
+    ids=["v1_invalido", "legado_invalido", "no_json", "desmesurado"],
+)
+async def test_evento_invalido_de_un_equipo_revocado_se_audita_y_se_expulsa(
+    client, token_admin, espia, db_session_factory, crudo
+):
+    """HU-44 esc. 1: «rechaza y audita toda telemetría y todo evento
+    posterior». Un evento inválido de un equipo revocado no puede quedar solo
+    en el log: se audita como evento de credencial revocada y se expulsa la
+    sesión, igual que una lectura inválida."""
+    _alta_y_rotacion(client, token_admin)
+    _revocar(client, token_admin)
+    espia.expulsados.clear()
+    antes = await _acciones(db_session_factory)
+
+    await main._procesar_evento_mqtt(_MensajeCrudo("eventos", crudo), _Broadcaster(), espia)
+
+    nuevas = (await _acciones(db_session_factory))[len(antes):]
+    assert nuevas == ["EVENTO_CREDENCIAL_REVOCADA"]
+    assert espia.expulsados == [DEVICE_ID]
+
+
+async def test_evento_invalido_de_un_equipo_vigente_no_se_audita_como_revocado(
+    client, token_admin, espia, db_session_factory
+):
+    _alta_y_rotacion(client, token_admin)
+    espia.expulsados.clear()
+    crudo = json.dumps({"schema_version": "1.0", "device_id": DEVICE_ID, "event_type": "no-existe"}).encode()
+
+    await main._procesar_evento_mqtt(_MensajeCrudo("eventos", crudo), _Broadcaster(), espia)
+
+    assert "EVENTO_CREDENCIAL_REVOCADA" not in await _acciones(db_session_factory)
+    assert espia.expulsados == []

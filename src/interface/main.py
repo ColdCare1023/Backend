@@ -465,6 +465,7 @@ async def _procesar_evento_v1(
         evento = contrato_v1.EventoV1.model_validate(crudo)
     except ValidationError as exc:
         logger.warning("Evento v1.0 inválido en tópico %s: %s", message.topic, exc.error_count())
+        await _rechazar_evento_invalido_de_revocado(message, "esquema_v1")
         return
     device_topic = _device_id_del_topic(str(message.topic), sufijo="eventos")
     if device_topic is None or device_topic != evento.device_id:
@@ -656,6 +657,34 @@ async def _registrar_estado_nodo(evento: contrato_v1.EventoV1) -> bool:
     return False
 
 
+async def _rechazar_evento_invalido_de_revocado(message: aiomqtt.Message, motivo: str) -> None:
+    """HU-44 esc. 1: «rechaza y audita toda telemetría y todo evento posterior».
+    Un evento que no supera el tamaño o el esquema se descarta; si su tópico es
+    el de un equipo con la credencial revocada, además se audita como tal y se
+    expulsa la sesión, igual que una lectura inválida (`_rechazar_payload_invalido`).
+    El tópico es fiable: el ACL del broker solo deja publicar en el propio."""
+    device_id = _device_id_del_topic(str(message.topic), sufijo="eventos")
+    if device_id is None:
+        return
+    async with _session_factory() as session:
+        if not await credencial_revocada(SQLAlchemyDeviceRepository(session), device_id):
+            return
+        suprimidos = LIMITE_AUDITORIA.permitir("evento_revocado", device_id)
+        if suprimidos is not None:
+            await AuditarAccionCriticaUseCase(
+                SQLAlchemyAuditLogRepository(session), SQLAlchemyTrazabilidadRepository(session)
+            ).execute(
+                usuario_id=None,
+                accion="EVENTO_CREDENCIAL_REVOCADA",
+                recurso="mqtt/eventos",
+                detalle={"device_id": device_id, "evento_invalido": True, "motivo_descarte": motivo,
+                         "suprimidos_desde_anterior": suprimidos},
+                ip_origen=None,
+            )
+            await session.commit()
+    await _expulsar_sesion_revocada(device_id)
+
+
 async def _procesar_evento_mqtt(
     message: aiomqtt.Message,
     broadcaster: SSEBroadcaster,
@@ -668,6 +697,7 @@ async def _procesar_evento_mqtt(
             "Descartado: evento MQTT de %d bytes en %s (máximo %d).",
             len(message.payload), message.topic, MAX_BYTES_PAYLOAD_MQTT,
         )
+        await _rechazar_evento_invalido_de_revocado(message, "tamano")
         return
     try:
         crudo = json.loads(message.payload)
@@ -680,6 +710,7 @@ async def _procesar_evento_mqtt(
         evento = EventoDispositivoPayload.model_validate_json(message.payload)
     except ValidationError as exc:
         logger.warning("Evento MQTT inválido en tópico %s: %s", message.topic, exc.error_count())
+        await _rechazar_evento_invalido_de_revocado(message, "esquema")
         return
 
     # Mismo control anti-suplantación que en las lecturas: el device_id del
