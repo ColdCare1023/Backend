@@ -52,6 +52,10 @@ async def test_sin_candado_no_conecta_al_broker_y_lo_avisa_una_vez(monkeypatch, 
         conexiones.append(1)
 
     monkeypatch.setattr(mqtt_client, "consumir_con_reconexion", consumidor)
+    # alembic.fileConfig (test_migraciones) deshabilita los loggers existentes
+    # y corta la propagación: sin esto la prueba depende del orden.
+    monkeypatch.setattr(mqtt_client.logger, "disabled", False)
+    monkeypatch.setattr(mqtt_client.logger, "propagate", True)
     exclusion = _Ocupada()
 
     async def manejador(client, message):  # pragma: no cover
