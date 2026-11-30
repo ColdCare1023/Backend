@@ -222,14 +222,92 @@ async def test_evento_con_credencial_revocada_no_altera_el_estado(client, token_
     assert "DISPOSITIVO_ONLINE" not in acciones
 
 
-async def test_rotar_despues_de_revocar_restablece_la_ingesta(client, token_admin, espia, db_session_factory):
+async def test_rotar_despues_de_revocar_no_reactiva_la_sesion_revocada(
+    client, token_admin, espia, db_session_factory
+):
+    """HU-44 esc. 1 (decisión provisional R5): en modo manual el broker sigue
+    aceptando el token revocado hasta que se edite la consola. Una rotación
+    posterior a la revocación no puede reabrir la ingesta a esa sesión: se
+    trata como rotación por compromiso y la telemetría queda retenida (sin
+    persistir ni acusar) hasta la confirmación de la consola y la prueba de
+    posesión del token nuevo."""
     _alta_y_rotacion(client, token_admin)
     _revocar(client, token_admin)
-    assert client.post(
+    respuesta = client.post(
         f"/api/dispositivos/{DEVICE_ID}/credenciales/rotar", json={"motivo": "reemplazo"}, headers=auth_header(token_admin)
-    ).status_code == 200
+    )
+    assert respuesta.status_code == 200
+    assert respuesta.json()["telemetria_retenida"] is True
+    acuses_antes = len(espia.acuses)
 
     await main._procesar_lectura_mqtt(_Mensaje("lecturas", _telemetria("r3")), _Broadcaster(), espia)
 
-    assert espia.acuses[-1]["estado"] != "dispositivo_no_autorizado"
+    assert await _lecturas(db_session_factory) == []
+    assert len(espia.acuses) == acuses_antes
+    acciones = await _acciones(db_session_factory)
+    assert "LECTURA_RETENIDA_ROTACION_COMPROMISO" in acciones
+
+
+async def test_rotar_despues_de_revocar_con_broker_por_api_restablece_la_ingesta(
+    client, token_admin, espia, db_session_factory, monkeypatch
+):
+    """Si el broker confirma por API el token nuevo y expulsa la sesión, el
+    token revocado ya no entra: no hay sesión revocada que reactivar."""
+    _alta_y_rotacion(client, token_admin)
+    _revocar(client, token_admin)
+
+    async def _aprovisionada(device_id, token):
+        return True
+
+    monkeypatch.setattr(espia, "aprovisionar_credencial", _aprovisionada)
+    respuesta = client.post(
+        f"/api/dispositivos/{DEVICE_ID}/credenciales/rotar", json={"motivo": "reemplazo"}, headers=auth_header(token_admin)
+    )
+    assert respuesta.json()["telemetria_retenida"] is False
+
+    await main._procesar_lectura_mqtt(_Mensaje("lecturas", _telemetria("r4")), _Broadcaster(), espia)
+
+    assert espia.acuses[-1]["estado"] == "commit_confirmado"
     assert len(await _lecturas(db_session_factory)) == 1
+
+
+@pytest.mark.parametrize(
+    "invalido",
+    [
+        {"temperatura_interna": "no-es-numero"},
+        {"estado_conectividad": "desconocido", "humedad_ambiental": 500.0},
+    ],
+)
+async def test_payload_invalido_de_un_equipo_revocado_recibe_no_autorizado(
+    client, token_admin, espia, db_session_factory, invalido
+):
+    """HU-44 esc. 1 (decisión provisional R5): la autorización precede a la
+    validación del esquema en el acuse. Un equipo revocado que publica un
+    payload inválido recibe `dispositivo_no_autorizado`/`revoked`, se audita
+    como credencial revocada, no se persiste y se expulsa su sesión (no
+    `payload_rechazado`, que el nodo trataría como un error de formato)."""
+    _alta_y_rotacion(client, token_admin)
+    _revocar(client, token_admin)
+    espia.expulsados.clear()
+
+    mensaje = {**_telemetria("r-malo"), "boot_id": 9, "seq_no": 1, **invalido}
+    await main._procesar_lectura_mqtt(_Mensaje("lecturas", mensaje), _Broadcaster(), espia)
+
+    assert espia.acuses[-1]["estado"] == "dispositivo_no_autorizado"
+    assert espia.acuses[-1]["status"] == "revoked"
+    acciones = await _acciones(db_session_factory)
+    assert "LECTURA_RECHAZADA_CREDENCIAL_REVOCADA" in acciones
+    assert "LECTURA_RECHAZADA_ESQUEMA" not in acciones
+    assert await _lecturas(db_session_factory) == []
+    assert espia.expulsados == [DEVICE_ID]
+
+
+async def test_payload_invalido_de_un_equipo_vigente_sigue_siendo_payload_rechazado(
+    client, token_admin, espia, db_session_factory
+):
+    _alta_y_rotacion(client, token_admin)
+    mensaje = {**_telemetria("r-malo"), "boot_id": 9, "seq_no": 1, "temperatura_interna": "x"}
+    await main._procesar_lectura_mqtt(_Mensaje("lecturas", mensaje), _Broadcaster(), espia)
+
+    assert espia.acuses[-1]["estado"] == "payload_rechazado"
+    assert "LECTURA_RECHAZADA_ESQUEMA" in await _acciones(db_session_factory)

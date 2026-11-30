@@ -897,7 +897,38 @@ async def _rechazar_payload_invalido(
                 and type(seq) is int and 1 <= seq <= contrato_v1.UINT32):
             boot_id, seq_no = boot, seq
 
+    con_identidad = (isinstance(reading_id, str) and reading_id) or (boot_id is not None and seq_no is not None)
     async with _session_factory() as session:
+        # HU-44 esc. 1 (decisión provisional R5): la autorización precede al
+        # esquema también en el rechazo. Un equipo revocado (o dado de baja)
+        # recibe `dispositivo_no_autorizado` aunque su payload sea inválido,
+        # se audita como tal y se expulsa su sesión; no `payload_rechazado`.
+        credencial = await SQLAlchemyDeviceRepository(session).obtener_credencial(device_id)
+        revocada = bool(credencial and credencial["mqtt_token_hash"] and not credencial["mqtt_token_activo"])
+        dado_de_baja = bool(credencial and not credencial["activo"])
+        if revocada or dado_de_baja:
+            suprimidos = LIMITE_AUDITORIA.permitir("lectura_revocada", device_id) if revocada else 0
+            if suprimidos is not None:
+                await AuditarAccionCriticaUseCase(
+                    SQLAlchemyAuditLogRepository(session), SQLAlchemyTrazabilidadRepository(session)
+                ).execute(
+                    usuario_id=None,
+                    accion="LECTURA_RECHAZADA_CREDENCIAL_REVOCADA" if revocada else "DISPOSITIVO_RECHAZADO",
+                    recurso="mqtt/lecturas",
+                    detalle={"device_id": device_id, "payload_invalido": True, "errores": errores}
+                    | ({"suprimidos_desde_anterior": suprimidos} if revocada else {}),
+                    ip_origen=None,
+                )
+                await session.commit()
+            if con_identidad:
+                await _publicar_ack_lectura(
+                    client, device_id, reading_id, datetime.now(timezone.utc), estado="dispositivo_no_autorizado",
+                    boot_id=boot_id, seq_no=seq_no, contenido=message.payload,
+                    status=contrato_v1.STATUS_REVOCADO if revocada else None,
+                )
+            if revocada:
+                await _expulsar_sesion_revocada(device_id)
+            return
         await AuditarAccionCriticaUseCase(
             SQLAlchemyAuditLogRepository(session), SQLAlchemyTrazabilidadRepository(session)
         ).execute(
@@ -912,7 +943,7 @@ async def _rechazar_payload_invalido(
         )
         await session.commit()
 
-    if (isinstance(reading_id, str) and reading_id) or (boot_id is not None and seq_no is not None):
+    if con_identidad:
         await _publicar_ack_lectura(
             client, device_id, reading_id, datetime.now(timezone.utc), estado="payload_rechazado",
             boot_id=boot_id, seq_no=seq_no,
