@@ -73,11 +73,36 @@ N × intervalo.
 - La **resolución** no cambia: la cierra una lectura real del nodo. Arrancar el
   backend no da por resuelto un SIN_DATOS abierto antes del reinicio.
 
-Pendiente (decisión de producto): con el broker caído no se abre ningún
-incidente por nodo, y tampoco hay un aviso por correo de «ingesta caída». Hoy
-ese estado solo se ve en `/health/detalle` y en el log. El tablero (estado
-operativo calculado) sigue mostrando SIN_DATOS a los nodos sin lecturas
-recientes, porque solo informa y no avisa a nadie.
+### Tope de la excusa: la ingesta caída también avisa
+
+Que el silencio no corra con la ingesta caída no puede dejar la cadena de frío
+sin vigilar y sin que nadie lo sepa (broker caído durante horas, credenciales o
+SUBACK rechazados desde el arranque, `_ingesta_mqtt` que no llega a arrancar).
+Por eso la excusa tiene un tope, `SIN_DATOS_TOPE_SIN_INGESTA_SEGUNDOS` (180 s
+por defecto). Se mide desde la última lectura del nodo o desde la primera pasada
+del vigilante, lo que sea más tarde, y cuenta el tiempo con la ingesta sin
+escuchar o dentro de la gracia de reconexión. Cuando lo alcanza, el SIN_DATOS
+se abre igual, con el correo de siempre al responsable del equipo, y queda
+marcado:
+
+- `detalle = {"causa_probable": "ingesta_mqtt_sin_escuchar", "segundos_sin_escuchar": N}`
+  en el incidente, en la API, en el evento SSE y en la auditoría
+  (`causa_probable`);
+- el correo añade que el servidor no recibe datos del broker MQTT desde hace
+  N s, que el fallo puede no estar en el nodo y que conviene avisar al soporte
+  técnico.
+
+Como el tope no se mide desde la última lectura, un reinicio largo del backend
+no lo agota: el backend que vuelve y conecta enseguida consume la cola sin abrir
+nada. Un corte del broker de hasta unos 110 s (180 − 70 de gracia) no abre nada
+por tope. Uno más largo avisa a los 180 s de dejar de escuchar. Con `0` no hay
+excusa: todo silencio cuenta, como antes de D2.
+
+Pendiente (decisión de producto): el valor del tope y si, además del SIN_DATOS
+por nodo, debe existir un aviso propio de «ingesta caída» dirigido a soporte
+(hoy no hay destinatario de servicio: los correos van al responsable de cada
+equipo). El tablero (estado operativo calculado) sigue mostrando SIN_DATOS a los
+nodos sin lecturas recientes, porque solo informa y no avisa a nadie.
 
 ## Hora de detección (D7)
 

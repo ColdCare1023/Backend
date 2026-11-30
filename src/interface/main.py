@@ -1558,7 +1558,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     app.state.vigilante_sin_datos = VigilanteSinDatos(
         _session_factory, app.state.sse_broadcaster, app.state.notificaciones,
         settings.sin_datos_periodo_segundos, settings.sin_datos_n_intervalos,
-        ingesta=ESTADO_CONEXION,
+        ingesta=ESTADO_CONEXION, tope_sin_ingesta_segundos=settings.sin_datos_tope_sin_ingesta_segundos,
     )
     # HU-29 esc. 3: alerta crítica en este log si el respaldo programado falla.
     app.state.vigilante_respaldos = VigilanteRespaldos(

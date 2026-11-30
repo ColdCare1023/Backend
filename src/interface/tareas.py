@@ -22,7 +22,11 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from src.application.use_cases.auditar_accion_critica import AuditarAccionCriticaUseCase
-from src.application.use_cases.vigilar_sin_datos import CambioIncidente, VigilarSinDatosUseCase
+from src.application.use_cases.vigilar_sin_datos import (
+    TOPE_SIN_INGESTA_SEGUNDOS,
+    CambioIncidente,
+    VigilarSinDatosUseCase,
+)
 from src.infrastructure.database.models import AuditLogModel
 from src.infrastructure.database.repositories.audit_log_repository import SQLAlchemyAuditLogRepository
 from src.infrastructure.database.repositories.device_repository import SQLAlchemyDeviceRepository
@@ -61,6 +65,7 @@ class VigilanteSinDatos:
         periodo_segundos: float,
         n_intervalos: int,
         ingesta: EstadoIngesta | None = None,
+        tope_sin_ingesta_segundos: float | None = TOPE_SIN_INGESTA_SEGUNDOS,
     ) -> None:
         self._session_factory = session_factory
         self._broadcaster = broadcaster
@@ -68,6 +73,10 @@ class VigilanteSinDatos:
         self._periodo = periodo_segundos
         self._n = n_intervalos
         self.ingesta = ingesta
+        # Revisión de D2: la excusa por ingesta sin escuchar tiene un tope; None
+        # lo quita (el nodo nunca carga con un corte del backend, por largo que sea).
+        self.tope_sin_ingesta_segundos = tope_sin_ingesta_segundos
+        self._observando_desde: datetime | None = None
         self._tarea: asyncio.Task | None = None
         self._en_espera_avisada = False
         self.ultima_pasada: datetime | None = None
@@ -97,6 +106,7 @@ class VigilanteSinDatos:
 
     async def ejecutar_una_vez(self, ahora: datetime | None = None) -> list[CambioIncidente]:
         self._registrar_espera()
+        self._observando_desde = self._observando_desde or ahora or datetime.now(tz=timezone.utc)
         async with self._session_factory() as session:
             auditoria = AuditarAccionCriticaUseCase(
                 SQLAlchemyAuditLogRepository(session), SQLAlchemyTrazabilidadRepository(session)
@@ -108,6 +118,8 @@ class VigilanteSinDatos:
                 auditoria,
                 n_intervalos=self._n,
                 escuchado=self.ingesta.segundos_escuchando if self.ingesta is not None else None,
+                tope_sin_escuchar_s=self.tope_sin_ingesta_segundos,
+                observando_desde=self._observando_desde,
             )
             cambios = await use_case.execute(ahora)
             # HU-44: si quien publicaba con el token filtrado deja de hacerlo,
