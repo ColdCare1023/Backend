@@ -1,5 +1,6 @@
 from collections.abc import AsyncGenerator
 
+from sqlalchemy.exc import DBAPIError, InterfaceError, OperationalError
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker, create_async_engine
 
 from src.infrastructure.config import get_settings
@@ -21,3 +22,30 @@ _session_factory: async_sessionmaker[AsyncSession] = build_session_factory(_engi
 async def get_session() -> AsyncGenerator[AsyncSession, None]:
     async with _session_factory() as session:
         yield session
+
+
+# SQLSTATE de PostgreSQL que significan «la base no está disponible»: clase 08
+# (excepciones de conexión) y el servidor apagándose, caído o arrancando
+# (57P01 admin_shutdown, 57P02 crash_shutdown, 57P03 cannot_connect_now).
+_SQLSTATE_BD_NO_DISPONIBLE = ("57P01", "57P02", "57P03")
+
+
+def es_bd_inaccesible(exc: BaseException) -> bool:
+    """D4: True si `exc` dice que la base de datos no responde (detenida,
+    rechazando conexiones, reiniciándose o con la conexión cortada), no que la
+    consulta o el código estén mal.
+
+    Con PostgreSQL detenido, asyncpg lanza `ConnectionRefusedError` sin
+    envolver (es un OSError); un corte a mitad de consulta llega como
+    `InterfaceError`/`OperationalError` o como DBAPIError con la conexión
+    invalidada; un servidor que arranca, con SQLSTATE 57P03."""
+    if isinstance(exc, OSError):  # ConnectionRefusedError, TimeoutError, DNS…
+        return True
+    if isinstance(exc, (OperationalError, InterfaceError)):
+        return True
+    if isinstance(exc, DBAPIError):
+        if exc.connection_invalidated:
+            return True
+        sqlstate = getattr(exc.orig, "sqlstate", None) or getattr(exc.orig, "pgcode", None) or ""
+        return sqlstate.startswith("08") or sqlstate in _SQLSTATE_BD_NO_DISPONIBLE
+    return False

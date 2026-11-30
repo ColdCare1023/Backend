@@ -1,5 +1,6 @@
 import logging
 from collections.abc import AsyncGenerator, Awaitable, Callable
+from dataclasses import dataclass
 from typing import Annotated
 from uuid import UUID
 
@@ -21,9 +22,9 @@ from src.infrastructure.database.repositories.codigo_verificacion_repository imp
 from src.infrastructure.database.repositories.jti_repository import SQLAlchemyJtiRepository
 from src.infrastructure.database.repositories.trazabilidad_repository import SQLAlchemyTrazabilidadRepository
 from src.infrastructure.database.repositories.usuario_repository import SQLAlchemyUsuarioRepository
-from src.infrastructure.database.session import get_session
+from src.infrastructure.database.session import es_bd_inaccesible, get_session
 from src.infrastructure.notifications.correo_transaccional import EnviadorCorreo
-from src.infrastructure.security.jwt_handler import JWTHandler
+from src.infrastructure.security.jwt_handler import JWTHandler, TokenPayload
 from src.infrastructure.security.rbac import verificar_permiso
 from src.interface.limitador_auditoria import LIMITE_AUDITORIA
 
@@ -113,6 +114,18 @@ async def _rechazar_sesion(
     )
 
 
+def _decodificar_o_401(token: str, jwt_handler: JWTHandler) -> TokenPayload:
+    """Firma, caducidad, emisor y audiencia del token. No consulta la BD."""
+    try:
+        return jwt_handler.decodificar_token(token)
+    except CredencialesInvalidasError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail=str(exc),
+            headers={"WWW-Authenticate": "Bearer"},
+        ) from exc
+
+
 async def _usuario_de_token_vigente(
     token: str, session: AsyncSession, jwt_handler: JWTHandler, request: Request | None = None
 ) -> Usuario:
@@ -126,14 +139,7 @@ async def _usuario_de_token_vigente(
     desactivado o de una sesión invalidada) queda auditado como
     SESION_RECHAZADA con su usuario. Un token mal formado o caducado no se
     audita: no identifica a nadie y es el caso normal de una sesión vencida."""
-    try:
-        payload = jwt_handler.decodificar_token(token)
-    except CredencialesInvalidasError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail=str(exc),
-            headers={"WWW-Authenticate": "Bearer"},
-        ) from exc
+    payload = _decodificar_o_401(token, jwt_handler)
 
     repositorio = SQLAlchemyUsuarioRepository(session)
     # Revocación por jti: un token deslogueado deja de valer aunque no expire.
@@ -254,3 +260,65 @@ def require_roles(*roles_permitidos: Rol) -> Callable[..., Awaitable[Usuario]]:
         return usuario
 
     return dependencia
+
+
+# D4: Retry-After del 503 de /health/detalle con la BD inaccesible. El panel
+# «Estado del servicio» vuelve a consultar cada 30 s.
+SEGUNDOS_REINTENTO_BD_INACCESIBLE = 30
+
+
+@dataclass(frozen=True, slots=True)
+class SesionNoVerificable:
+    """D4: token bien firmado y vigente que declara rol administrador, pero cuya
+    sesión no pudo comprobarse porque la BD no responde: ni la revocación del
+    jti (logout), ni que el usuario siga activo, ni su rol actual."""
+
+    usuario_id: UUID
+
+
+async def get_admin_o_sesion_no_verificable(
+    token: Annotated[str, Depends(oauth2_scheme)],
+    session: DbSessionDep,
+    jwt_handler: JWTHandlerDep,
+    request: Request,
+) -> Usuario | SesionNoVerificable:
+    """Acceso a /health/detalle (HU-12 esc. 4 / HU-55 esc. 4).
+
+    Con la BD disponible es exactamente `require_roles(Rol.ADMINISTRADOR)`.
+    D4: la autenticación consulta la BD antes que el handler, así que con
+    PostgreSQL caído el endpoint respondía 500, justo cuando hace falta.
+    Política con la BD inaccesible:
+
+    - Sin token, o con uno mal firmado, caducado o de otra audiencia: 401 como
+      siempre (la firma se comprueba sin BD).
+    - Token válido que declara administrador: `SesionNoVerificable`; la ruta
+      responde 503 con SOLO el resumen de componentes (BD, MQTT, cola de
+      avisos) y `sesion_verificada: false`. Nada de proxy, IP, migraciones,
+      arranque ni modelo: un token revocado aún sin caducar no debe ver más
+      que eso mientras la revocación no pueda comprobarse.
+    - Token válido de otro rol: 503 sin componentes.
+    - Cualquier otro error (no de conexión a la BD) se propaga: no se oculta.
+    """
+    try:
+        usuario = await get_current_user(token, session, jwt_handler, request)
+        return await require_roles(Rol.ADMINISTRADOR)(usuario, session, request)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        if not es_bd_inaccesible(exc):
+            raise
+        motivo = type(exc).__name__
+    # Fuera del except: la excepción de la BD no queda encadenada a la respuesta.
+    payload = _decodificar_o_401(token, jwt_handler)
+    logger.warning(
+        "Base de datos inaccesible al verificar la sesión de %s (%s): se responde el estado degradado.",
+        _ruta_de(request),
+        motivo,
+    )
+    if payload.rol is not Rol.ADMINISTRADOR:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Servicio no disponible temporalmente. Vuelva a intentarlo en unos segundos.",
+            headers={"Retry-After": str(SEGUNDOS_REINTENTO_BD_INACCESIBLE)},
+        )
+    return SesionNoVerificable(usuario_id=payload.sub)

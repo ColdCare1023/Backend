@@ -1,5 +1,7 @@
 """HU-55 («HU-56» en la numeración antigua): /health (liveness para Railway) y /health/detalle (operador)."""
 
+import pytest
+
 from tests.conftest import auth_header
 
 
@@ -86,3 +88,124 @@ def test_hu12_esc2_health_detalle_informa_los_mensajes_descartados_por_cola_llen
 
     assert cuerpo["mqtt"]["descartados_cola_llena"] == 7
     assert cuerpo["mqtt"]["eventos_perdidos_cola_llena"] == 2
+
+
+# --- D4 (banco de integración g3): /health/detalle con PostgreSQL caído ---------
+#
+# La autenticación consulta la BD (revocación del jti, usuario vigente) ANTES del
+# handler. Con PostgreSQL detenido el endpoint respondía 500 sin JSON justo
+# cuando el operador lo necesita (HU-12 esc. 4 / HU-55 esc. 4).
+
+# Puerto 1 de loopback: la conexión se rechaza al instante, como con el
+# contenedor de PostgreSQL detenido en el banco (ConnectionRefusedError).
+URL_BD_INACCESIBLE = "postgresql+asyncpg://coldcare:coldcare@127.0.0.1:1/coldcare"
+
+CLAVES_SOLO_CON_SESION_VERIFICADA = {
+    "alembic_revision",
+    "alembic_head",
+    "broker_api",
+    "arranque",
+    "proxy",
+    "vigilancia_sin_datos",
+    "respaldos",
+    "modelo_ia",
+}
+
+
+
+@pytest.fixture
+def bd_caida(app):
+    """Sustituye la sesión de las rutas por una contra un PostgreSQL inaccesible
+    (después de que los fixtures de token hayan hecho login con la BD de pruebas)."""
+    from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
+    from src.interface.api import deps
+
+    motores = []
+
+    async def get_db_caida():
+        motor = create_async_engine(URL_BD_INACCESIBLE, pool_pre_ping=True)
+        motores.append(motor)
+        async with async_sessionmaker(motor, expire_on_commit=False)() as sesion:
+            yield sesion
+        await motor.dispose()
+
+    anterior = app.dependency_overrides.get(deps.get_db)
+    app.dependency_overrides[deps.get_db] = get_db_caida
+    yield
+    app.dependency_overrides[deps.get_db] = anterior
+    assert motores, "la ruta debía pedir una sesión de BD"
+
+
+def test_d4_bd_caida_el_admin_recibe_503_con_el_resumen_de_componentes(client, token_admin, bd_caida):
+    respuesta = client.get("/health/detalle", headers=auth_header(token_admin))
+
+    assert respuesta.status_code == 503
+    assert respuesta.headers.get("retry-after")
+    cuerpo = respuesta.json()
+    assert cuerpo["status"] == "degradado"
+    assert cuerpo["db"] == "error"
+    # HU-12 esc. 4: como mínimo el estado de la conexión MQTT y de la BD.
+    assert set(cuerpo["mqtt"]) >= {"habilitado", "tarea_activa", "conectado", "desde"}
+    assert cuerpo["mqtt"]["conectado"] is False
+    assert "worker_activo" in cuerpo["notificaciones"]
+    # La sesión no pudo comprobarse (revocación, usuario activo, rol vigente):
+    # se dice, y no se entrega nada más que el resumen.
+    assert cuerpo["sesion_verificada"] is False
+    assert not CLAVES_SOLO_CON_SESION_VERIFICADA & set(cuerpo)
+    assert "Traceback" not in respuesta.text and "ConnectionRefused" not in respuesta.text
+
+
+def test_d4_bd_caida_sin_token_o_con_token_invalido_sigue_siendo_401(client, bd_caida):
+    assert client.get("/health/detalle").status_code == 401
+    invalido = client.get("/health/detalle", headers=auth_header("no-es-un-jwt"))
+    assert invalido.status_code == 401
+    assert "db" not in invalido.json()
+
+
+def test_d4_bd_caida_un_token_caducado_sigue_siendo_401(client, bd_caida):
+    from uuid import uuid4
+
+    from src.domain.value_objects.rol import Rol
+    from src.infrastructure.config import get_settings
+    from src.infrastructure.security.jwt_handler import JWTHandler
+
+    caducado = JWTHandler(get_settings().model_copy(update={"jwt_access_token_expire_minutes": -5})).crear_token(
+        uuid4(), "admin@farmacia.example.org", Rol.ADMINISTRADOR
+    )
+    respuesta = client.get("/health/detalle", headers=auth_header(caducado))
+    assert respuesta.status_code == 401
+    assert "db" not in respuesta.json()
+
+
+def test_d4_bd_caida_un_rol_que_no_es_administrador_no_recibe_componentes(client, token_tecnico, bd_caida):
+    respuesta = client.get("/health/detalle", headers=auth_header(token_tecnico))
+
+    assert respuesta.status_code == 503
+    cuerpo = respuesta.json()
+    assert set(cuerpo) == {"detail"}
+    assert "Traceback" not in respuesta.text
+
+
+def test_d4_un_error_que_no_es_de_conexion_a_la_bd_no_se_oculta(app, token_admin, monkeypatch):
+    """Solo la BD inaccesible se convierte en el 503 degradado: un fallo de
+    programación en la verificación de la sesión sigue siendo un 500."""
+    from fastapi.testclient import TestClient
+
+    from src.infrastructure.database.repositories import jti_repository
+
+    async def fallo(self, jti):
+        raise RuntimeError("fallo de programación")
+
+    monkeypatch.setattr(jti_repository.SQLAlchemyJtiRepository, "esta_invalidado", fallo)
+    with TestClient(app, raise_server_exceptions=False) as cliente:
+        respuesta = cliente.get("/health/detalle", headers=auth_header(token_admin))
+    assert respuesta.status_code == 500
+
+
+def test_d4_con_la_bd_disponible_la_respuesta_completa_no_cambia(client, token_admin):
+    respuesta = client.get("/health/detalle", headers=auth_header(token_admin))
+    assert respuesta.status_code == 200
+    cuerpo = respuesta.json()
+    assert CLAVES_SOLO_CON_SESION_VERIFICADA <= set(cuerpo)
+    assert "sesion_verificada" not in cuerpo

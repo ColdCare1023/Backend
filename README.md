@@ -130,6 +130,12 @@ su versión, el motivo del rechazo cuando el artefacto no supera la verificació
 activa o compatibilidad), la versión de scikit-learn con que se entrenó frente a la instalada y el modo del
 modelo preventivo. Un artefacto rechazado deja `status` en `degradado`; la ingesta y la regla 2-8 °C siguen.
 
+Con PostgreSQL inaccesible (D4) la sesión no puede verificarse (revocación del token, usuario activo, rol actual).
+En vez de un 500, `/health/detalle` responde **503** con `Retry-After`: a un token bien firmado y vigente que declara
+rol administrador, solo el resumen `{status: "degradado", db: "error", sesion_verificada: false, mqtt, notificaciones}`
+(sin proxy, IP, migraciones, arranque ni modelo); a cualquier otro rol, un 503 sin componentes. Sin token o con un
+token inválido o caducado sigue siendo 401. Un error que no sea de conexión a la base no se oculta (500).
+
 ### Topología: 1 réplica y 1 worker, por diseño
 
 `railway.json` fija `numReplicas: 1` (en el panel: *Replicas* 1) y `scripts/arrancar_api.py` arranca uvicorn con

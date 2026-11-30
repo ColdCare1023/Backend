@@ -14,6 +14,7 @@ import aiomqtt
 from fastapi import Depends, FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.trustedhost import TrustedHostMiddleware
+from fastapi.responses import JSONResponse
 from pydantic import ValidationError
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -57,7 +58,6 @@ from src.domain.exceptions import (
     LecturaInvalidaError,
 )
 from src.domain.repositories.i_incidente_repository import TIPO_COLISION_CLAVE
-from src.domain.value_objects.rol import Rol
 from src.infrastructure.ai import gobierno
 from src.infrastructure.ai.prediccion_preventiva.servicio import obtener_servicio_preventivo
 from src.infrastructure.ai.random_forest_service import CODIGO_DESACTIVADO, get_random_forest_service
@@ -97,7 +97,12 @@ from src.interface.api.api_protection import instalar_proteccion_api
 from src.interface.api.auditoria_router import router as auditoria_router
 from src.interface.api.auth_router import router as auth_router
 from src.interface.api.checklist_router import router as checklist_router
-from src.interface.api.deps import DbSessionDep, require_roles
+from src.interface.api.deps import (
+    SEGUNDOS_REINTENTO_BD_INACCESIBLE,
+    DbSessionDep,
+    SesionNoVerificable,
+    get_admin_o_sesion_no_verificable,
+)
 from src.interface.api.dispositivos_router import router as dispositivos_router
 from src.interface.api.firmware_router import router as firmware_router
 from src.interface.api.ia_router import router as ia_router
@@ -1436,6 +1441,52 @@ def _alembic_head() -> str | None:
         return None
 
 
+def _estado_mqtt(request: Request) -> dict:
+    """HU-12 esc. 4: conexión MQTT vista por el backend (no consulta la BD)."""
+    tarea_mqtt = getattr(request.app.state, "mqtt", None)
+    return {
+        "habilitado": tarea_mqtt is not None,
+        "tarea_activa": tarea_mqtt is not None and not tarea_mqtt.done(),
+        "conectado": ESTADO_CONEXION.conectado,
+        "desde": ESTADO_CONEXION.desde.isoformat() if ESTADO_CONEXION.desde else None,
+        # HU-12 esc. 2: mensajes descartados desde el arranque porque la
+        # cola de su equipo estaba llena. Las lecturas el nodo las
+        # reenvía (sin ACK); los eventos no, y se cuentan aparte.
+        "descartados_cola_llena": ESTADO_CONEXION.descartados_cola_llena,
+        "eventos_perdidos_cola_llena": ESTADO_CONEXION.eventos_perdidos_cola_llena,
+    }
+
+
+def _estado_notificaciones(request: Request) -> dict:
+    despachador = getattr(request.app.state, "notificaciones", None)
+    return {
+        "worker_activo": despachador is not None and despachador.activo,
+        "cola_pendiente": despachador.pendientes if despachador is not None else 0,
+    }
+
+
+def _resumen_bd_inaccesible(request: Request) -> JSONResponse:
+    """D4: /health/detalle con la BD inaccesible y la sesión sin verificar.
+
+    503 (el servicio está degradado: no persiste lecturas) con solo el resumen
+    de componentes que se conoce sin BD. Ver `get_admin_o_sesion_no_verificable`
+    para la política de acceso."""
+    return JSONResponse(
+        status_code=503,
+        headers={"Retry-After": str(SEGUNDOS_REINTENTO_BD_INACCESIBLE)},
+        content={
+            "status": "degradado",
+            "timestamp": datetime.now(tz=timezone.utc).isoformat(),
+            "db": "error",
+            # La revocación, el usuario activo y el rol actual no pudieron
+            # comprobarse: por eso no va el detalle completo.
+            "sesion_verificada": False,
+            "mqtt": _estado_mqtt(request),
+            "notificaciones": _estado_notificaciones(request),
+        },
+    )
+
+
 def _entero_o_none(valor: str | None) -> int | None:
     try:
         return int(valor) if valor else None
@@ -1707,9 +1758,13 @@ def create_app() -> FastAPI:
     async def health_detalle(
         request: Request,
         session: DbSessionDep,
-        _admin=Depends(require_roles(Rol.ADMINISTRADOR)),
+        acceso=Depends(get_admin_o_sesion_no_verificable),
     ) -> dict:
         """HU-55: estado de las dependencias para el operador (solo administrador)."""
+        # D4: con la BD inaccesible la sesión no puede verificarse; un token de
+        # administrador recibe 503 con el resumen de componentes, nunca un 500.
+        if isinstance(acceso, SesionNoVerificable):
+            return _resumen_bd_inaccesible(request)
         try:
             await session.execute(text("SELECT 1"))
             db = "ok"
@@ -1721,8 +1776,6 @@ def create_app() -> FastAPI:
             # Sin tabla alembic_version (BD creada con create_all en pruebas).
             await session.rollback()
             revision = None
-        tarea_mqtt = getattr(request.app.state, "mqtt", None)
-        despachador = getattr(request.app.state, "notificaciones", None)
         vigilante = getattr(request.app.state, "vigilante_sin_datos", None)
         api_broker = getattr(request.app.state, "broker_api", None)
         broker_api = "sin_configurar" if api_broker is None else ("ok" if api_broker else "error")
@@ -1747,21 +1800,8 @@ def create_app() -> FastAPI:
             "alembic_head": _alembic_head(),
             # Resultado de BrokerAdmin.verificar_api() al arrancar.
             "broker_api": broker_api,
-            "mqtt": {
-                "habilitado": tarea_mqtt is not None,
-                "tarea_activa": tarea_mqtt is not None and not tarea_mqtt.done(),
-                "conectado": ESTADO_CONEXION.conectado,
-                "desde": ESTADO_CONEXION.desde.isoformat() if ESTADO_CONEXION.desde else None,
-                # HU-12 esc. 2: mensajes descartados desde el arranque porque la
-                # cola de su equipo estaba llena. Las lecturas el nodo las
-                # reenvía (sin ACK); los eventos no, y se cuentan aparte.
-                "descartados_cola_llena": ESTADO_CONEXION.descartados_cola_llena,
-                "eventos_perdidos_cola_llena": ESTADO_CONEXION.eventos_perdidos_cola_llena,
-            },
-            "notificaciones": {
-                "worker_activo": despachador is not None and despachador.activo,
-                "cola_pendiente": despachador.pendientes if despachador is not None else 0,
-            },
+            "mqtt": _estado_mqtt(request),
+            "notificaciones": _estado_notificaciones(request),
             # HU-55 / HU-12 esc. 4: con qué comando arrancó el proceso. Lo deja
             # scripts/arrancar_api.py (1 worker, proxy de confianza); None si el
             # panel de la plataforma arrancó uvicorn con otro comando.
