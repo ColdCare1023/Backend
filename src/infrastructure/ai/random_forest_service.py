@@ -63,9 +63,17 @@ CODIGO_HASH_VERSION_ACTIVA = "hash_distinto_de_la_version_activa"
 CODIGO_INCOMPATIBLE = "incompatible"
 CODIGO_ERROR_LECTURA = "error_de_lectura"
 CODIGO_DESACTIVADO = "desactivado"
+# HU-46 esc. 3 (IA_LEGADO_EXIGIR_VERSION_REGISTRADA): la versión que declara el
+# artefacto no está registrada en ai_model_versions, así que no hay hash
+# registrado con el que compararlo y no se deserializa. Es un registro
+# pendiente, no una alteración: no es un rechazo (no degrada /health/detalle).
+CODIGO_SIN_VERSION_REGISTRADA = "sin_version_registrada"
+# El SHA-256 del artefacto no es el `model_hash` registrado para su versión.
+CODIGO_HASH_REGISTRADO = "hash_distinto_del_registrado"
+MOTIVO_SIN_VERSION_REGISTRADA = "modelo_sin_version_registrada"
 CODIGOS_RECHAZO = frozenset({
     CODIGO_SIN_VERIFICACION, CODIGO_CHECKSUM_INVALIDO, CODIGO_HASH_VERSION_ACTIVA,
-    CODIGO_INCOMPATIBLE, CODIGO_ERROR_LECTURA,
+    CODIGO_INCOMPATIBLE, CODIGO_ERROR_LECTURA, CODIGO_HASH_REGISTRADO,
 })
 
 
@@ -154,6 +162,13 @@ class RandomForestRiesgoService:
         self._motivo_rechazo: str | None = None
         # Código estable del rechazo (CODIGOS_RECHAZO), junto al texto.
         self._codigo_rechazo: str | None = None
+        # HU-46 esc. 3 (decisión provisional, ver README): con la exigencia
+        # activa, fuera de la versión activa que gobierna (`_hash_aprobado`),
+        # el artefacto solo se deserializa si coincide con el `model_hash`
+        # REGISTRADO para la versión que declara su metadata. La fija
+        # gobierno.aplicar_version_activa al arrancar y tras cada (des)activación.
+        self._exige_registro = False
+        self._hash_registrado: str | None = None
 
     def _validar_compatibilidad(self, modelo, metadata: dict | None) -> None:
         """Comprueba, al cargar, que el artefacto declara el checksum, las
@@ -226,6 +241,47 @@ class RandomForestRiesgoService:
             self._motivo_rechazo = None
             self._codigo_rechazo = None
 
+    def exigir_version_registrada(self, model_hash: str | None) -> None:
+        """HU-46 esc. 3: desde aquí, sin versión activa que lo gobierne, el
+        artefacto solo se deserializa si su SHA-256 es `model_hash` (el
+        registrado para su versión). `None`: su versión no está registrada y
+        no se deserializa. Fuerza a reverificar antes de volver a cargar."""
+        with self._lock:
+            self._exige_registro = True
+            self._hash_registrado = model_hash
+            self._modelo = None
+            self._metadata = None
+            self._motivo_rechazo = None
+            self._codigo_rechazo = None
+
+    def no_exigir_version_registrada(self) -> None:
+        """IA_LEGADO_EXIGIR_VERSION_REGISTRADA=false: verificación anterior
+        (metadata externa) cuando no hay versión activa que lo gobierne."""
+        if not self._exige_registro:
+            return
+        with self._lock:
+            self._exige_registro = False
+            self._hash_registrado = None
+            self._modelo = None
+            self._metadata = None
+            self._motivo_rechazo = None
+            self._codigo_rechazo = None
+
+    def _pendiente_de_registro(self) -> bool:
+        return self._hash_aprobado is None and self._exige_registro and self._hash_registrado is None
+
+    def version_declarada(self) -> str | None:
+        """Versión que declara la metadata externa (JSON; no deserializa el
+        artefacto). Es la que se busca en el registro de versiones."""
+        if not self._metadata_path.exists():
+            return None
+        try:
+            metadata = json.loads(self._metadata_path.read_text(encoding="utf-8"))
+        except ValueError:
+            return None
+        version = metadata.get("model_version") if isinstance(metadata, dict) else None
+        return version if isinstance(version, str) and version else None
+
     @property
     def hash_aprobado(self) -> str | None:
         """Hash de la versión activa que fijó la base de datos (None si ninguna)."""
@@ -233,6 +289,11 @@ class RandomForestRiesgoService:
 
     def _validar_hash_aprobado(self) -> None:
         if self._hash_aprobado is None:
+            if self._exige_registro and self.hash_artefacto() != self._hash_registrado:
+                raise ArtefactoRechazadoError(
+                    CODIGO_HASH_REGISTRADO,
+                    "El artefacto del modelo no coincide con el hash registrado para su versión.",
+                )
             return
         if self.hash_artefacto() != self._hash_aprobado:
             raise ArtefactoRechazadoError(
@@ -285,7 +346,7 @@ class RandomForestRiesgoService:
         artefacto ausente, alterado o incompatible deja el modelo «no
         disponible» y la ingesta sigue con la regla directa 2-8 °C. El rechazo
         se recuerda para no volver a leer ni hashear el archivo por lectura."""
-        if self._modelo is None and self._motivo_rechazo is None:
+        if self._modelo is None and self._motivo_rechazo is None and not self._pendiente_de_registro():
             with self._lock:
                 if self._modelo is None and self._motivo_rechazo is None and self._model_path.exists():
                     try:
@@ -315,6 +376,8 @@ class RandomForestRiesgoService:
         CODIGOS_RECHAZO, CODIGO_NO_ENTRENADO (no hay artefacto) o None si cargó."""
         if self._cargar_modelo() is not None:
             return None
+        if self._codigo_rechazo is None and self._pendiente_de_registro() and self._model_path.exists():
+            return CODIGO_SIN_VERSION_REGISTRADA
         return self._codigo_rechazo or CODIGO_NO_ENTRENADO
 
     @property
@@ -341,6 +404,10 @@ class RandomForestRiesgoService:
             "motivo_codigo": self.motivo_codigo(),
             "artefacto_presente": self._model_path.exists(),
             "hash_aprobado_fijado": self._hash_aprobado is not None,
+            # HU-46 esc. 3: fuera de la versión activa, ¿se exige la versión
+            # registrada del artefacto? ¿y hay un hash registrado fijado?
+            "version_registrada_exigida": self._exige_registro,
+            "hash_registrado_fijado": self._hash_registrado is not None,
             # Un modelo entrenado con otra versión de scikit-learn puede
             # deserializarse con advertencias o predecir distinto.
             "sklearn_entrenamiento": entrenado_con,
@@ -365,7 +432,9 @@ class RandomForestRiesgoService:
                 origen=ORIGEN_REGLA_SALVAGUARDA,
                 estado_inferencia=ESTADO_MODELO_NO_DISPONIBLE,
                 motivo_no_inferencia=(
-                    MOTIVO_MODELO_RECHAZADO if self._motivo_rechazo else "modelo_no_cargado_en_este_entorno"
+                    MOTIVO_MODELO_RECHAZADO if self._motivo_rechazo
+                    else MOTIVO_SIN_VERSION_REGISTRADA if self._pendiente_de_registro()
+                    else "modelo_no_cargado_en_este_entorno"
                 ),
                 nivel_regla=nivel_regla,
             )

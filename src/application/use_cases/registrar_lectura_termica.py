@@ -389,7 +389,13 @@ class RegistrarLecturaTermicaUseCase:
         # Hallazgo AI-06: la versión del modelo y la confianza quedan en la
         # propia lectura, no solo en el payload de trazabilidad, para poder
         # auditar retroactivamente con qué modelo se clasificó cada registro.
-        lectura.modelo_version = self._clasificar_riesgo.modelo_version
+        # HU-22 esc. 2: solo si un modelo la clasificó de verdad; sin inferencia
+        # completada (sin historial, regla 2-8 °C, modelo rechazado) la versión
+        # daría a entender que un modelo decidió.
+        lectura.modelo_version = (
+            self._clasificar_riesgo.modelo_version
+            if clasificacion.estado_inferencia == ESTADO_COMPLETADA else None
+        )
         # AIV-07: confianza_ia nunca es 0.0 como valor centinela cuando no
         # hubo inferencia real — se persiste NULL, distinguible de una
         # inferencia real con confianza matemática 0.

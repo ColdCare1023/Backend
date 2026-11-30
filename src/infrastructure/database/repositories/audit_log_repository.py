@@ -50,6 +50,18 @@ class SQLAlchemyAuditLogRepository(IAuditLogRepository):
         self._session.add(model)
         await self._session.flush()
 
+    async def buscar_detalles(self, acciones: list[str], clave: str, valor: str, limite: int = 5) -> list[dict]:
+        """HU-52 esc. 2: detalles de las filas de esas acciones cuyo `detalle[clave]`
+        es `valor` (p. ej. el envío con un `mensaje_id` del proveedor), más
+        recientes primero."""
+        stmt = (
+            select(AuditLogModel.detalle)
+            .where(AuditLogModel.accion.in_(acciones), AuditLogModel.detalle[clave].as_string() == valor)
+            .order_by(AuditLogModel.created_at.desc())
+            .limit(limite)
+        )
+        return [d for d in (await self._session.execute(stmt)).scalars().all() if isinstance(d, dict)]
+
     async def listar(
         self,
         limite: int = 100,

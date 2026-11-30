@@ -179,6 +179,19 @@ class SQLAlchemyAlertaRepository(IAlertaRepository):
         await self._session.flush()
         return resultado.rowcount == 1
 
+    async def registrar_rebote(self, alerta_id: UUID) -> int | None:
+        """HU-52 esc. 2: el proveedor no entregó el correo que había aceptado.
+        El aviso vuelve a pendiente (`notificada_en` = NULL) y el envío rebotado
+        cuenta como intento (el éxito no lo contaba). None si no existe."""
+        model = await self._session.get(ThermalAlertModel, alerta_id)
+        if model is None:
+            return None
+        if model.notificada_en is not None:
+            model.notificada_en = None
+            model.notificacion_intentos = (model.notificacion_intentos or 0) + 1
+        await self._session.flush()
+        return model.notificacion_intentos
+
     async def registrar_intento_fallido(self, alerta_id: UUID) -> int:
         model = await self._session.get(ThermalAlertModel, alerta_id)
         if model is None:
@@ -241,6 +254,24 @@ class SQLAlchemyAlertaRepository(IAlertaRepository):
                         NotificacionCopiaModel.intentos < max_intentos,
                     )
                 ),
+            )
+            .order_by(ThermalAlertModel.created_at.asc())
+        )
+        result = await self._session.execute(stmt)
+        return [_to_entity(m) for m in result.scalars().all()]
+
+    async def listar_reintentos_pendientes(self, desde: datetime, max_intentos: int) -> list[AlertaTermica]:
+        """HU-52 esc. 2: avisos que ya fallaron al menos una vez y aún tienen
+        reintentos (estado persistente en la fila), llegados desde `desde`.
+        No exige el episodio abierto: la excursión ocurrió y su aviso fue
+        intentado; el proveedor caído no debe dejarla sin aviso."""
+        stmt = (
+            select(ThermalAlertModel)
+            .where(
+                ThermalAlertModel.notificada_en.is_(None),
+                ThermalAlertModel.notificacion_intentos > 0,
+                ThermalAlertModel.notificacion_intentos < max_intentos,
+                ThermalAlertModel.created_at >= desde,
             )
             .order_by(ThermalAlertModel.created_at.asc())
         )

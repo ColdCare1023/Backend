@@ -149,7 +149,8 @@ class PredecirRiesgoPreventivoUseCase:
             lectura.confianza_ia = None
             lectura.probabilidades_ia = None
             lectura.vector_features_ia = None
-            lectura.modelo_version = prediccion.modelo_version
+            # HU-22 esc. 2: omitida, sin versión de modelo (no clasificó).
+            lectura.modelo_version = None
             lectura.origen_clasificacion = _ORIGEN_POR_ESTADO[prediccion.estado]
             lectura.estado_inferencia = ESTADO_OMITIDA
             lectura.motivo_no_inferencia = (prediccion.motivo or prediccion.estado)[:100]

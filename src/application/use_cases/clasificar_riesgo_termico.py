@@ -17,6 +17,13 @@ from src.infrastructure.ai.random_forest_service import (
 )
 
 MOTIVO_REGLA_DIRECTA = "regla_directa_fuera_de_rango"
+# HU-17 esc. 3 (decisión provisional R5, pendiente de ratificar con el
+# asesor): el legado usa variables del SHT31 (temperatura_ambiental,
+# humedad_ambiental y diferencia_sensores, ver FEATURE_NAMES). Con el SHT31 en
+# SENSOR_FAULT o con un valor físicamente implausible, la lectura se EXCLUYE de
+# la inferencia del legado: no se imputa el último valor válido.
+MOTIVO_SHT31_FAULT = "sensor_sht31_fault"
+_ESTADOS_SENSOR_VALIDOS = frozenset({None, "ok"})
 UMBRAL_DESVIACION_C = 0.5
 # HU-17: se requieren al menos 2 temperaturas internas previas válidas para
 # calcular una tendencia térmica real (regresión lineal). Con menos, no se
@@ -199,6 +206,16 @@ class ClasificarRiesgoTermicoUseCase:
             return ResultadoInferencia(
                 nivel=None, confianza=None, origen=ORIGEN_FALLO_SENSOR,
                 estado_inferencia=ESTADO_OMITIDA, motivo_no_inferencia="sensor_interno_valor_no_finito",
+            )
+        if not solo_regla and (
+            lectura.estado_temperatura_ambiental not in _ESTADOS_SENSOR_VALIDOS
+            or lectura.estado_humedad_ambiental not in _ESTADOS_SENSOR_VALIDOS
+        ):
+            # Fuera de 2-8 °C (solo_regla) decide la regla con el DS18B20, que
+            # no depende del SHT31; dentro de rango, el modelo no corre.
+            return ResultadoInferencia(
+                nivel=None, confianza=None, origen=ORIGEN_FALLO_SENSOR,
+                estado_inferencia=ESTADO_OMITIDA, motivo_no_inferencia=MOTIVO_SHT31_FAULT,
             )
         if _es_invalido(ambiental):
             return ResultadoInferencia(

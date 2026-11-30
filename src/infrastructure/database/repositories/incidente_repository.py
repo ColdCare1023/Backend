@@ -120,11 +120,31 @@ class SQLAlchemyIncidenteRepository(IIncidenteRepository):
         )
         return [_to_entity(m) for m in (await self._session.execute(stmt)).scalars().all()]
 
+    async def listar_reintentos_pendientes(self, desde: datetime, max_intentos: int) -> list[IncidenteOperativo]:
+        """HU-52 esc. 2: mismo criterio que las alertas (intentos fallidos con
+        reintentos por hacer, registrados desde `desde`)."""
+        stmt = select(IncidenteOperativoModel).where(
+            IncidenteOperativoModel.notificado_en.is_(None),
+            IncidenteOperativoModel.notificacion_intentos > 0,
+            IncidenteOperativoModel.notificacion_intentos < max_intentos,
+            IncidenteOperativoModel.created_at >= desde,
+        )
+        return [_to_entity(m) for m in (await self._session.execute(stmt)).scalars().all()]
+
     async def marcar_notificado(self, incidente_id: UUID, cuando: datetime) -> None:
         model = await self._modelo(incidente_id)
         model.notificado_en = cuando
         model.notificacion_intentos = (model.notificacion_intentos or 0) + 1
         await self._session.flush()
+
+    async def registrar_rebote(self, incidente_id: UUID) -> int | None:
+        """HU-52 esc. 2: como en las alertas; aquí el envío ya contó su intento."""
+        model = await self._session.get(IncidenteOperativoModel, incidente_id)
+        if model is None:
+            return None
+        model.notificado_en = None
+        await self._session.flush()
+        return model.notificacion_intentos or 0
 
     async def registrar_intento_fallido(self, incidente_id: UUID) -> int:
         model = await self._modelo(incidente_id)

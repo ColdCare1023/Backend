@@ -236,6 +236,7 @@ async def verificar_integridad_por_dispositivo(
                 lectura_id=r.lectura_id,
                 campos_discrepantes=list(r.campos_discrepantes),
                 origen_id=r.origen_id,
+                campos_no_verificables=list(r.campos_no_verificables),
             )
             for r in resultado.registros_del_dispositivo
         ],

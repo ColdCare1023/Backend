@@ -19,6 +19,7 @@ from src.application.use_cases.gestionar_dispositivos import (
     DarDeBajaDispositivoUseCase,
     RegistrarAltaDispositivoUseCase,
     RegistrarCalibracionUseCase,
+    RegistrarOperacionCredencialUseCase,
     RegistrarResultadoBrokerUseCase,
     RegistrarSincronizacionBrokerUseCase,
     RevocarCredencialDispositivoUseCase,
@@ -30,6 +31,7 @@ from src.application.use_cases.registrar_estado_nodo import (
     construir_vista_buffer,
 )
 from src.application.use_cases.registrar_hash_encadenado import RegistrarHashEncadenadoUseCase
+from src.application.use_cases.registrar_lectura_termica import credencial_revocada
 from src.application.use_cases.retencion_compromiso import abrir_monitoreo_suspendido
 from src.application.use_cases.vigilar_sin_datos import umbral_sin_datos
 from src.domain.exceptions import DomainError, RecursoNoEncontradoError
@@ -66,6 +68,7 @@ from src.interface.api.schemas import (
     DispositivoAltaRequest,
     DispositivoAltaResponse,
     DispositivoBajaRequest,
+    DispositivoBajaResponse,
     DispositivoResponse,
     DispositivoResumenResponse,
     EstadoOperativoResponse,
@@ -650,7 +653,7 @@ async def registrar_calibracion(
     return DispositivoResponse(**dispositivo)
 
 
-@router.post("/{device_id}/baja", response_model=DispositivoResponse)
+@router.post("/{device_id}/baja", response_model=DispositivoBajaResponse)
 async def dar_de_baja(
     device_id: DeviceIdRuta,
     body: DispositivoBajaRequest,
@@ -658,7 +661,7 @@ async def dar_de_baja(
     request: Request,
     admin=Depends(router_dep),
     broker: BrokerAdmin = Depends(get_broker_admin),
-) -> DispositivoResponse:
+) -> DispositivoBajaResponse:
     repositorio = SQLAlchemyDeviceRepository(session)
     use_case = DarDeBajaDispositivoUseCase(
         repositorio, RegistrarHashEncadenadoUseCase(SQLAlchemyTrazabilidadRepository(session))
@@ -690,6 +693,7 @@ async def dar_de_baja(
     eliminada = await broker.eliminar_credencial(device_id)
     if eliminada is not True:
         logger.warning("Dispositivo %s dado de baja, pero su credencial no se eliminó del broker.", device_id)
+    await _anotar_expulsion(session, device_id, "baja")
     expulsada = await broker.desconectar_cliente(device_id)
     if expulsada is not True:
         logger.warning("Dispositivo %s dado de baja, pero su sesión MQTT no se pudo expulsar.", device_id)
@@ -698,7 +702,29 @@ async def dar_de_baja(
         origen="baja", motivo_operacion=body.motivo,
     )
     await _registrar_expulsion(session, device_id, expulsada, admin.id, ip, "baja", body.motivo)
-    return DispositivoResponse(**(await repositorio.obtener(device_id) or dispositivo))
+    # HU-44 esc. 3: igual que la revocación, una expulsión fallida no puede
+    # quedar solo en el log: «expulsar_sesion» queda pendiente y visible.
+    if expulsada is False:
+        await _marcar_expulsion_pendiente(session, broker, device_id, admin.id, ip, "baja", body.motivo)
+    estado = await repositorio.obtener(device_id) or dispositivo
+    evento_id, resultado_broker = await RegistrarOperacionCredencialUseCase(
+        RegistrarHashEncadenadoUseCase(SQLAlchemyTrazabilidadRepository(session))
+    ).execute(
+        device_id, "baja", body.motivo, admin.id,
+        credencial=eliminada, sesion_cerrada=expulsada,
+        broker_pendiente=estado.get("broker_pendiente"),
+        broker_pendiente_motivo=estado.get("broker_pendiente_motivo"),
+        extra={"reemplazo": body.device_id_reemplazo} if body.device_id_reemplazo else None,
+    )
+    await session.commit()
+    return DispositivoBajaResponse(
+        **estado,
+        credencial_broker_retirada=eliminada,
+        sesion_broker_cerrada=expulsada,
+        mensaje_broker=_mensaje_revocacion(device_id, eliminada, expulsada),
+        resultado_broker=resultado_broker,
+        evento_id=evento_id,
+    )
 
 
 @router.post("/{device_id}/credenciales/rotar", response_model=CredencialDispositivoResponse)
@@ -717,6 +743,11 @@ async def rotar_credencial(
     use_case = RotarCredencialDispositivoUseCase(
         repositorio, RegistrarHashEncadenadoUseCase(SQLAlchemyTrazabilidadRepository(session))
     )
+    # HU-44 esc. 1 (decisión provisional R5): una rotación sobre una credencial
+    # revocada no reactiva la sesión revocada. Mientras el broker siga
+    # aceptando el token anterior (operación pendiente), se trata como una
+    # rotación por compromiso: retención hasta la prueba de posesión.
+    tras_revocacion = await credencial_revocada(repositorio, device_id)
     try:
         token = await use_case.execute(device_id, admin.id, body.motivo, causa=body.causa)
     except RecursoNoEncontradoError as exc:
@@ -732,7 +763,8 @@ async def rotar_credencial(
         usuario_id=admin.id,
         accion="ROTAR_CREDENCIAL_DISPOSITIVO",
         recurso=f"dispositivos/{device_id}/credenciales",
-        detalle={"motivo": body.motivo, "causa": body.causa},
+        detalle={"motivo": body.motivo, "causa": body.causa}
+        | ({"tras_revocacion": True} if tras_revocacion else {}),
         ip_origen=ip,
     )
     # HU-44: una rotación nueva cierra la retención que hubiera en curso; lo
@@ -764,10 +796,14 @@ async def rotar_credencial(
             origen="rotacion", motivo_operacion=body.motivo,
         )
         await _registrar_expulsion(session, device_id, cerrada, admin.id, ip, "rotacion", body.motivo)
+        if cerrada is False and not (await repositorio.obtener(device_id) or {}).get("broker_pendiente"):
+            # HU-44 esc. 3: la sesión anterior sigue abierta; no se informa
+            # éxito en silencio: queda «expulsar_sesion» pendiente y visible.
+            await _marcar_expulsion_pendiente(session, broker, device_id, admin.id, ip, "rotacion", body.motivo)
     # HU-44: si el token anterior se filtró y la consola sigue sin cambiar, el
     # broker aún lo acepta y el backend no distingue al nodo de quien lo tenga.
     # Hasta la confirmación, la ingesta retiene la telemetría sin acuse.
-    retenida = pendiente and body.causa == "compromiso"
+    retenida = pendiente and (body.causa == "compromiso" or tras_revocacion)
     if retenida:
         await repositorio.marcar_rotacion_por_compromiso(device_id)
         await AuditarAccionCriticaUseCase(
@@ -799,6 +835,22 @@ async def rotar_credencial(
             if broadcaster is not None:
                 await broadcaster.publicar(cambio.como_evento_sse(), cambio.incidente.tipo)
     mensaje = _mensaje_aprovisionar(device_id, aprovisionada, relevo_api=relevo_api)
+    if cerrada is False:
+        mensaje = " ".join(
+            filter(None, [mensaje, "La API del broker no expulsó la sesión anterior del nodo: confirme la operación "
+                                   "en el sistema para reintentar la expulsión."])
+        )
+    estado = await repositorio.obtener(device_id) or {}
+    evento_id, resultado_broker = await RegistrarOperacionCredencialUseCase(
+        RegistrarHashEncadenadoUseCase(SQLAlchemyTrazabilidadRepository(session))
+    ).execute(
+        device_id, "rotacion", body.motivo, admin.id,
+        credencial=aprovisionada, sesion_cerrada=cerrada,
+        broker_pendiente=estado.get("broker_pendiente"),
+        broker_pendiente_motivo=estado.get("broker_pendiente_motivo"),
+        extra={"causa": body.causa, "telemetria_retenida": retenida, "tras_revocacion": tras_revocacion},
+    )
+    await session.commit()
     if retenida and mensaje:
         mensaje += (
             " Rotación por compromiso: el sistema retiene la telemetría del nodo (sin acuse; queda en "
@@ -809,6 +861,9 @@ async def rotar_credencial(
         device_id=device_id, token=token, generado_en=datetime.now(tz=timezone.utc),
         credencial_aprovisionada=aprovisionada, mensaje_broker=mensaje,
         sesion_broker_cerrada=cerrada, telemetria_retenida=retenida,
+        broker_pendiente=estado.get("broker_pendiente"),
+        broker_pendiente_motivo=estado.get("broker_pendiente_motivo"),
+        resultado_broker=resultado_broker, evento_id=evento_id,
     )
 
 
@@ -874,6 +929,16 @@ async def revocar_credencial(
     if expulsada is False:
         await _marcar_expulsion_pendiente(session, broker, device_id, admin.id, ip, "revocacion", body.motivo)
     estado = await repositorio.obtener(device_id) or {}
+    evento_id, resultado_broker = await RegistrarOperacionCredencialUseCase(
+        RegistrarHashEncadenadoUseCase(SQLAlchemyTrazabilidadRepository(session))
+    ).execute(
+        device_id, "revocacion", body.motivo, admin.id,
+        credencial=eliminada, sesion_cerrada=expulsada,
+        broker_pendiente=estado.get("broker_pendiente"),
+        broker_pendiente_motivo=estado.get("broker_pendiente_motivo"),
+        extra={"pendiente_anulado": anulado} if anulado else None,
+    )
+    await session.commit()
     return RevocacionCredencialResponse(
         device_id=device_id,
         revocada_en=estado.get("mqtt_credencial_actualizada_en") or datetime.now(tz=timezone.utc),
@@ -882,6 +947,8 @@ async def revocar_credencial(
         broker_pendiente=estado.get("broker_pendiente"),
         broker_pendiente_motivo=estado.get("broker_pendiente_motivo"),
         mensaje_broker=_mensaje_revocacion(device_id, eliminada, expulsada),
+        resultado_broker=resultado_broker,
+        evento_id=evento_id,
     )
 
 
