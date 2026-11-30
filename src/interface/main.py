@@ -101,6 +101,7 @@ from src.interface.api.deps import (
     SEGUNDOS_REINTENTO_BD_INACCESIBLE,
     DbSessionDep,
     SesionNoVerificable,
+    SettingsDep,
     get_admin_o_sesion_no_verificable,
 )
 from src.interface.api.dispositivos_router import router as dispositivos_router
@@ -1465,15 +1466,17 @@ def _estado_notificaciones(request: Request) -> dict:
     }
 
 
-def _resumen_bd_inaccesible(request: Request) -> JSONResponse:
+def _resumen_bd_inaccesible(request: Request, con_503: bool) -> JSONResponse:
     """D4: /health/detalle con la BD inaccesible y la sesión sin verificar.
 
-    503 (el servicio está degradado: no persiste lecturas) con solo el resumen
-    de componentes que se conoce sin BD. Ver `get_admin_o_sesion_no_verificable`
-    para la política de acceso."""
+    Solo el resumen de componentes que se conoce sin BD (ver
+    `get_admin_o_sesion_no_verificable` para la política de acceso). Con
+    `HEALTH_DETALLE_BD_CAIDA_503` responde 503 + Retry-After (el servicio no
+    persiste lecturas); por defecto 200 con `status: "degradado"`, que es lo
+    que el panel desplegado sabe mostrar (ver Settings)."""
     return JSONResponse(
-        status_code=503,
-        headers={"Retry-After": str(SEGUNDOS_REINTENTO_BD_INACCESIBLE)},
+        status_code=503 if con_503 else 200,
+        headers={"Retry-After": str(SEGUNDOS_REINTENTO_BD_INACCESIBLE)} if con_503 else None,
         content={
             "status": "degradado",
             "timestamp": datetime.now(tz=timezone.utc).isoformat(),
@@ -1758,13 +1761,14 @@ def create_app() -> FastAPI:
     async def health_detalle(
         request: Request,
         session: DbSessionDep,
+        settings: SettingsDep,
         acceso=Depends(get_admin_o_sesion_no_verificable),
     ) -> dict:
         """HU-55: estado de las dependencias para el operador (solo administrador)."""
         # D4: con la BD inaccesible la sesión no puede verificarse; un token de
-        # administrador recibe 503 con el resumen de componentes, nunca un 500.
+        # administrador recibe el resumen de componentes, nunca un 500.
         if isinstance(acceso, SesionNoVerificable):
-            return _resumen_bd_inaccesible(request)
+            return _resumen_bd_inaccesible(request, settings.health_detalle_bd_caida_503)
         try:
             await session.execute(text("SELECT 1"))
             db = "ok"

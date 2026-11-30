@@ -262,7 +262,8 @@ def require_roles(*roles_permitidos: Rol) -> Callable[..., Awaitable[Usuario]]:
     return dependencia
 
 
-# D4: Retry-After del 503 de /health/detalle con la BD inaccesible. El panel
+# D4: Retry-After del 503 de /health/detalle con la BD inaccesible (si
+# HEALTH_DETALLE_BD_CAIDA_503 está activo). El panel
 # «Estado del servicio» vuelve a consultar cada 30 s.
 SEGUNDOS_REINTENTO_BD_INACCESIBLE = 30
 
@@ -292,7 +293,7 @@ async def get_admin_o_sesion_no_verificable(
     - Sin token, o con uno mal firmado, caducado o de otra audiencia: 401 como
       siempre (la firma se comprueba sin BD).
     - Token válido que declara administrador: `SesionNoVerificable`; la ruta
-      responde 503 con SOLO el resumen de componentes (BD, MQTT, cola de
+      responde (200, o 503 con HEALTH_DETALLE_BD_CAIDA_503) SOLO el resumen de componentes (BD, MQTT, cola de
       avisos) y `sesion_verificada: false`. Nada de proxy, IP, migraciones,
       arranque ni modelo: un token revocado aún sin caducar no debe ver más
       que eso mientras la revocación no pueda comprobarse.

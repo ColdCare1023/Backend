@@ -131,10 +131,13 @@ activa o compatibilidad), la versión de scikit-learn con que se entrenó frente
 modelo preventivo. Un artefacto rechazado deja `status` en `degradado`; la ingesta y la regla 2-8 °C siguen.
 
 Con PostgreSQL inaccesible (D4) la sesión no puede verificarse (revocación del token, usuario activo, rol actual).
-En vez de un 500, `/health/detalle` responde **503** con `Retry-After`: a un token bien firmado y vigente que declara
-rol administrador, solo el resumen `{status: "degradado", db: "error", sesion_verificada: false, mqtt, notificaciones}`
-(sin proxy, IP, migraciones, arranque ni modelo); a cualquier otro rol, el 403 de siempre. Sin token o con un
-token inválido o caducado sigue siendo 401. Un error que no sea de conexión a la base no se oculta (500).
+En vez de un 500, `/health/detalle` entrega a un token bien firmado y vigente que declara rol administrador solo el
+resumen `{status: "degradado", db: "error", sesion_verificada: false, mqtt, notificaciones}` (sin proxy, IP,
+migraciones, arranque ni modelo); a cualquier otro rol, el 403 de siempre. Sin token o con un token inválido o
+caducado sigue siendo 401. Un error que no sea de conexión a la base no se oculta (500). El resumen va con **200**,
+como los demás estados degradados del endpoint, porque el panel «Estado del servicio» desplegado descarta el cuerpo
+de cualquier respuesta no 2xx; con `HEALTH_DETALLE_BD_CAIDA_503=true` va con **503** y `Retry-After` (pendiente:
+activarlo cuando el frontend lea el cuerpo del 503).
 
 ### Topología: 1 réplica y 1 worker, por diseño
 
@@ -182,6 +185,7 @@ haya habido cortes antes.
 | `MQTT_USERNAME`, `MQTT_PASSWORD` | sí si MQTT | `backend_service` | |
 | `MQTT_TLS_ENABLED` | sí si MQTT | `true` | |
 | `MQTT_CA_FILE` | — | *(vacío)* | Vacío con EMQX Cloud (CA pública) |
+| `HEALTH_DETALLE_BD_CAIDA_503` | — | `false` | `true`: `/health/detalle` con la BD caída responde 503 en vez de 200 degradado (solo con un frontend que lea ese cuerpo) |
 | `MQTT_RECONEXION_ESPERA_MAXIMA_S` | — | `10` | Tope del backoff de reconexión al broker (1–60 s) |
 | `DEVICE_REGISTRY_ESTRICTO` | — | `true` | Solo dispositivos dados de alta |
 | `EMAIL_ENABLED` | — | `true` | `SMTP_ENABLED` se acepta como sinónimo |

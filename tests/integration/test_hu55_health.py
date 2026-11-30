@@ -137,11 +137,7 @@ def bd_caida(app):
     assert motores, "la ruta debía pedir una sesión de BD"
 
 
-def test_d4_bd_caida_el_admin_recibe_503_con_el_resumen_de_componentes(client, token_admin, bd_caida):
-    respuesta = client.get("/health/detalle", headers=auth_header(token_admin))
-
-    assert respuesta.status_code == 503
-    assert respuesta.headers.get("retry-after")
+def _verificar_resumen_bd_inaccesible(respuesta):
     cuerpo = respuesta.json()
     assert cuerpo["status"] == "degradado"
     assert cuerpo["db"] == "error"
@@ -154,6 +150,39 @@ def test_d4_bd_caida_el_admin_recibe_503_con_el_resumen_de_componentes(client, t
     assert cuerpo["sesion_verificada"] is False
     assert not CLAVES_SOLO_CON_SESION_VERIFICADA & set(cuerpo)
     assert "Traceback" not in respuesta.text and "ConnectionRefused" not in respuesta.text
+
+
+def test_d4_bd_caida_el_admin_recibe_el_resumen_de_componentes_con_200_por_defecto(client, token_admin, bd_caida):
+    """Por defecto 200, como el resto de estados degradados de /health/detalle:
+    el panel «Estado del servicio» desplegado descarta el cuerpo de cualquier
+    respuesta que no sea 2xx y seguiría mostrando el último «BD: ok»."""
+    respuesta = client.get("/health/detalle", headers=auth_header(token_admin))
+
+    assert respuesta.status_code == 200
+    assert "retry-after" not in respuesta.headers
+    _verificar_resumen_bd_inaccesible(respuesta)
+
+
+def test_d4_bd_caida_con_la_opcion_503_el_admin_recibe_503_con_el_resumen(client, app, token_admin, bd_caida):
+    from src.infrastructure.config import get_settings
+    from src.interface.api import deps
+
+    con_503 = get_settings().model_copy(update={"health_detalle_bd_caida_503": True})
+    app.dependency_overrides[deps.get_settings] = lambda: con_503
+    try:
+        respuesta = client.get("/health/detalle", headers=auth_header(token_admin))
+    finally:
+        app.dependency_overrides.pop(deps.get_settings, None)
+
+    assert respuesta.status_code == 503
+    assert respuesta.headers.get("retry-after")
+    _verificar_resumen_bd_inaccesible(respuesta)
+
+
+def test_d4_la_respuesta_503_es_opcional_y_esta_desactivada_por_defecto():
+    from src.infrastructure.config import Settings
+
+    assert Settings().health_detalle_bd_caida_503 is False
 
 
 def test_d4_bd_caida_sin_token_o_con_token_invalido_sigue_siendo_401(client, bd_caida):

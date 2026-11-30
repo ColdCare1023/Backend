@@ -70,6 +70,13 @@ class Settings(BaseSettings):
     # /health/detalle informa la BD caída en segundos.
     db_connect_timeout_s: float = Field(default=5.0, gt=0, le=60.0)
     db_pool_timeout_s: float = Field(default=10.0, gt=0, le=60.0)
+    # D4 (decisión pendiente): código HTTP de /health/detalle con la BD
+    # inaccesible. Por defecto 200 con `status: "degradado"`, como los demás
+    # estados degradados del endpoint: el panel «Estado del servicio»
+    # desplegado descarta el cuerpo de cualquier respuesta no 2xx y seguiría
+    # mostrando el último «BD: ok». Activarlo (503 + Retry-After) solo cuando
+    # el frontend lea el cuerpo del 503.
+    health_detalle_bd_caida_503: bool = False
 
     jwt_secret_key: str = _SECRETO_POR_DEFECTO
     # BE-022: solo HMAC. Un valor arbitrario (p. ej. "none" o uno asimétrico
