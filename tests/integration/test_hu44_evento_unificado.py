@@ -193,3 +193,61 @@ async def test_el_evento_se_encadena_y_conserva_las_filas_enlazadas(client, toke
     # El evento unificado es posterior al resultado del broker de cada operación.
     assert tipos.count(EVENTO) == 2
     assert tipos.index("REVOCACION_CREDENCIAL_DISPOSITIVO") < len(tipos) - 1 - tipos[::-1].index(EVENTO)
+
+
+def _baja(client, token_admin, motivo="falla_hardware") -> dict:
+    respuesta = client.post(
+        f"/api/dispositivos/{DEVICE_ID}/baja", json={"motivo": motivo}, headers=auth_header(token_admin)
+    )
+    assert respuesta.status_code == 200, respuesta.text
+    return respuesta.json()
+
+
+async def test_baja_sincronizada_deja_el_evento_unificado(client, token_admin, broker, db_session_factory):
+    """HU-44 esc. 3: la baja también revoca la credencial; deja el mismo
+    evento unificado que una revocación, con operación «baja»."""
+    _alta(client, token_admin)
+    _rotar(client, token_admin)
+
+    cuerpo = _baja(client, token_admin)
+
+    assert cuerpo["resultado_broker"] == "sincronizado"
+    assert cuerpo["credencial_broker_retirada"] is True
+    assert cuerpo["sesion_broker_cerrada"] is True
+    evento = (await _eventos(db_session_factory))[-1]
+    assert evento.payload["operacion"] == "baja"
+    assert evento.payload["motivo"] == "falla_hardware"
+    assert evento.payload["user_id"] == await _admin_id(db_session_factory)
+    assert evento.payload["resultado"] == "sincronizado"
+    assert cuerpo["evento_id"] == str(evento.id)
+
+
+async def test_baja_con_expulsion_fallida_no_informa_exito(client, token_admin, broker, db_session_factory):
+    """Antes: 200 con broker_pendiente=None y solo un logger.warning."""
+    _alta(client, token_admin)
+    _rotar(client, token_admin)
+    broker.expulsion = False
+
+    cuerpo = _baja(client, token_admin)
+
+    assert cuerpo["resultado_broker"] == "error"
+    assert cuerpo["sesion_broker_cerrada"] is False
+    assert cuerpo["broker_pendiente"] == "expulsar_sesion"
+    assert cuerpo["mensaje_broker"]
+    evento = (await _eventos(db_session_factory))[-1].payload
+    assert evento["operacion"] == "baja"
+    assert evento["resultado"] == "error"
+    assert evento["broker"]["broker_pendiente"] == "expulsar_sesion"
+
+
+async def test_baja_con_retiro_fallido_queda_pendiente_y_lo_dice(client, token_admin, broker, db_session_factory):
+    _alta(client, token_admin)
+    _rotar(client, token_admin)
+    broker.credencial = False
+
+    cuerpo = _baja(client, token_admin)
+
+    assert cuerpo["resultado_broker"] == "error"
+    assert cuerpo["credencial_broker_retirada"] is False
+    assert cuerpo["broker_pendiente"] == "retirar"
+    assert (await _eventos(db_session_factory))[-1].payload["resultado"] == "error"

@@ -923,6 +923,17 @@ class CredencialDispositivoResponse(BaseModel):
     evento_id: UUID | None = None
 
 
+class DispositivoBajaResponse(DispositivoResponse):
+    """HU-44 esc. 3: la baja revoca la credencial; como en la revocación, la
+    respuesta dice qué hizo el broker y enlaza el evento unificado (aditivo)."""
+
+    credencial_broker_retirada: bool | None = None
+    sesion_broker_cerrada: bool | None = None
+    mensaje_broker: str | None = None
+    resultado_broker: Literal["sincronizado", "broker_pendiente", "error"] | None = None
+    evento_id: UUID | None = None
+
+
 class DispositivoAltaResponse(DispositivoResponse):
     """HU-43: el alta emite la credencial MQTT del nodo. El token en claro
     solo aparece en esta respuesta (igual que en la rotación)."""
