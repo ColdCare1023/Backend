@@ -401,6 +401,51 @@ async def test_una_unsynced_reanclada_se_ancla_en_su_hora_estimada(
     _capturada_en_json(respuesta.json()["alertas"][0], AHORA - timedelta(minutes=30))
 
 
+async def test_las_acciones_salen_de_una_sola_consulta_del_periodo(
+    client, token_farmaceutico, db_session_factory, monkeypatch
+):
+    """HU-38 esc. 3: el listado, las críticas recuperadas y la consulta de
+    acciones comparten el filtro del periodo; no se consulta aparte, en
+    lotes, por cada alerta listada que no tiene acciones."""
+    consultas_por_alerta: list = []
+
+    async def _espia(self, alert_ids):
+        consultas_por_alerta.append(list(alert_ids))
+        return []
+
+    monkeypatch.setattr(SQLAlchemyAccionCorrectivaRepository, "listar_por_alertas", _espia)
+    async with db_session_factory() as session:
+        session.add(DeviceModel(id=DEVICE, created_at=AHORA - timedelta(days=30)))
+        lectura = ThermalReadingModel(
+            device_id=DEVICE, timestamp=AHORA - timedelta(minutes=30), temperatura_interna=9.5,
+            estado_conectividad="online", apertura_refrigerador=False, riesgo_efectivo="excursion_critica",
+        )
+        session.add(lectura)
+        await session.flush()
+        usuario = await SQLAlchemyUsuarioRepository(session).obtener_por_email("farmaceutico@farmacia.example.org")
+        for nivel, con_accion in (("excursion_critica", True), ("riesgo_preventivo", False)):
+            alerta = ThermalAlertModel(
+                reading_id=lectura.id, device_id=DEVICE, nivel_riesgo=nivel, mensaje=nivel,
+                lectura_inicial_id=lectura.id, lectura_mas_reciente_id=lectura.id, created_at=AHORA,
+            )
+            session.add(alerta)
+            await session.flush()
+            alerta.episodio_abierto = None
+            if con_accion:
+                session.add(CorrectiveActionModel(
+                    alert_id=alerta.id, usuario_id=usuario.id, descripcion="accion",
+                    decision="Inmovilizar", justificacion="Superó 8 °C",
+                ))
+            await session.flush()
+        await session.commit()
+
+    datos = await _reporte(db_session_factory, AHORA - timedelta(hours=1), AHORA - timedelta(minutes=10))
+
+    assert len(datos["alertas"]) == 2
+    assert [a["descripcion"] for a in datos["acciones"]] == ["accion"]
+    assert consultas_por_alerta == []
+
+
 def test_las_acciones_correctivas_se_listan_todas_en_tablas_paginadas():
     n = generador_pdf.FILAS_POR_TABLA_EVENTOS * 2 + 7  # obliga a partir la tabla
     base = datetime(2026, 11, 1, tzinfo=timezone.utc)

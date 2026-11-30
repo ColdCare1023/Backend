@@ -172,9 +172,10 @@ class ExportarReporteBPAPDFUseCase:
         self, alertas: list, device_id: str | None, desde: datetime, hasta: datetime
     ) -> list[dict]:
         """HU-38 esc. 1 y 3: acciones de TODAS las alertas incluidas, no solo de
-        las que caben en la tabla recortada: las del periodo con una consulta
-        propia sin tope (anclada, como el listado, en la hora de captura) y,
-        aparte, las de las alertas listadas que esa consulta no trajo."""
+        las que caben en la tabla recortada, con una consulta propia sin tope.
+        Se ancla, como el listado y las críticas recuperadas, en la hora de
+        captura de la lectura inicial: cubre todas las alertas listadas y no
+        hace falta consultarlas aparte."""
         if self._accion_repository is None:
             return []
         por_alerta = {a.id: a for a in alertas}
@@ -184,8 +185,7 @@ class ExportarReporteBPAPDFUseCase:
             pares: list[tuple] = []
         else:
             pares = list(del_periodo)
-            cubiertas = {accion.alert_id for accion, _ in pares}
-            pendientes = [a.id for a in alertas if a.id not in cubiertas]
+            pendientes = []
         if pendientes:
             vistas = {accion.id for accion, _ in pares}
             pares += [
