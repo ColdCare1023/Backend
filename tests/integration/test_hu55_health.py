@@ -250,3 +250,16 @@ def test_d4_con_la_bd_disponible_la_respuesta_completa_no_cambia(client, token_a
     cuerpo = respuesta.json()
     assert CLAVES_SOLO_CON_SESION_VERIFICADA <= set(cuerpo)
     assert "sesion_verificada" not in cuerpo
+
+
+def test_d4_el_contrato_openapi_documenta_el_resumen_con_la_bd_caida(app):
+    """El frontend genera su contrato de pruebas desde este OpenAPI: el 503
+    opcional y el resumen degradado (200) tienen que estar declarados."""
+    respuestas = app.openapi()["paths"]["/health/detalle"]["get"]["responses"]
+
+    assert "503" in respuestas
+    for codigo in ("200", "503"):
+        descripcion = respuestas[codigo]["description"]
+        assert "sesion_verificada" in descripcion
+    assert "HEALTH_DETALLE_BD_CAIDA_503" in respuestas["503"]["description"]
+    assert "Retry-After" in respuestas["503"].get("headers", {})

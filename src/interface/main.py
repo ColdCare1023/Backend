@@ -1757,7 +1757,28 @@ def create_app() -> FastAPI:
         # las dependencias está en /health/detalle.
         return {"status": "ok", "timestamp": datetime.now(tz=timezone.utc).isoformat()}
 
-    @app.get("/health/detalle", tags=["health"])
+    @app.get(
+        "/health/detalle",
+        tags=["health"],
+        responses={
+            200: {
+                "description": "Estado de las dependencias. Con la BD inaccesible (D4) y sin "
+                "HEALTH_DETALLE_BD_CAIDA_503, solo el resumen `{status: \"degradado\", db: \"error\", "
+                "sesion_verificada: false, mqtt, notificaciones}`.",
+            },
+            503: {
+                "description": "Solo con HEALTH_DETALLE_BD_CAIDA_503=true: BD inaccesible y sesión sin "
+                "verificar. Mismo resumen `{status: \"degradado\", db: \"error\", sesion_verificada: false, "
+                "mqtt, notificaciones}`.",
+                "headers": {
+                    "Retry-After": {
+                        "description": "Segundos hasta volver a consultar.",
+                        "schema": {"type": "integer"},
+                    },
+                },
+            },
+        },
+    )
     async def health_detalle(
         request: Request,
         session: DbSessionDep,
