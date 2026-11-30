@@ -8,7 +8,7 @@ from src.domain.entities.alerta_termica import AlertaTermica
 from src.domain.repositories.i_alerta_repository import IAlertaRepository
 from src.domain.value_objects.estado_alerta import EstadoAlerta
 from src.domain.value_objects.nivel_riesgo import NivelRiesgo
-from src.infrastructure.database.models import ThermalAlertModel, ThermalReadingModel
+from src.infrastructure.database.models import NotificacionCopiaModel, ThermalAlertModel, ThermalReadingModel
 
 # HU-38 esc. 3 + HU-31: hora de CAPTURA de la lectura inicial del episodio, la
 # misma expresión que `_HORA_CAPTURA` de las lecturas: `timestamp_estimado` de
@@ -206,6 +206,38 @@ class SQLAlchemyAlertaRepository(IAlertaRepository):
                 or_(
                     ThermalAlertModel.created_at >= desde,
                     ThermalAlertModel.ultima_actualizacion >= desde,
+                ),
+            )
+            .order_by(ThermalAlertModel.created_at.asc())
+        )
+        result = await self._session.execute(stmt)
+        return [_to_entity(m) for m in result.scalars().all()]
+
+    async def listar_con_copias_pendientes(
+        self, desde: datetime, max_intentos: int, huellas: list[str]
+    ) -> list[AlertaTermica]:
+        """HU-52/HU-53: episodios críticos abiertos y recientes (mismo criterio
+        que `listar_pendientes_de_notificar`) con alguna copia de
+        EMAIL_DESTINOS_COPIA (por su huella) aún debida: sin `enviada_en` y con
+        intentos por debajo del tope. Cubre la copia que falló cuando el
+        responsable ya había recibido el aviso (`notificada_en` lleno)."""
+        if not huellas:
+            return []
+        stmt = (
+            select(ThermalAlertModel)
+            .where(
+                ThermalAlertModel.nivel_riesgo == NivelRiesgo.EXCURSION_CRITICA.value,
+                ThermalAlertModel.episodio_abierto == 1,
+                or_(
+                    ThermalAlertModel.created_at >= desde,
+                    ThermalAlertModel.ultima_actualizacion >= desde,
+                ),
+                ThermalAlertModel.id.in_(
+                    select(NotificacionCopiaModel.alerta_id).where(
+                        NotificacionCopiaModel.destinatario_huella.in_(huellas),
+                        NotificacionCopiaModel.enviada_en.is_(None),
+                        NotificacionCopiaModel.intentos < max_intentos,
+                    )
                 ),
             )
             .order_by(ThermalAlertModel.created_at.asc())

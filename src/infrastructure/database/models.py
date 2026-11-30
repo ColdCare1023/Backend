@@ -462,6 +462,28 @@ class ThermalAlertModel(Base):
     acciones_correctivas: Mapped[list["CorrectiveActionModel"]] = relationship(back_populates="alerta")
 
 
+class NotificacionCopiaModel(Base):
+    """HU-52/HU-53 (migración 0048): entrega de cada copia fija del correo de
+    excursión crítica (EMAIL_DESTINOS_COPIA), con sus propios intentos.
+
+    El destinatario principal (responsable o respaldo) sigue en
+    `thermal_alerts.notificada_en` / `notificacion_intentos`. Aquí no se guarda
+    el correo: `destinatario_huella` es el SHA-256 de la dirección en
+    minúsculas, lo justo para saber a qué copia ya se le entregó. Una fila sin
+    `enviada_en` y con intentos por debajo del tope es una copia que se debe
+    (el barrido del arranque la recupera)."""
+
+    __tablename__ = "notificaciones_copia"
+
+    alerta_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("thermal_alerts.id", ondelete="CASCADE"), primary_key=True
+    )
+    destinatario_huella: Mapped[str] = mapped_column(String(64), primary_key=True)
+    intentos: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    enviada_en: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = _created_at_column()
+
+
 class CorrectiveActionModel(Base):
     __tablename__ = "corrective_actions"
 
