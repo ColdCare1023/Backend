@@ -1,3 +1,4 @@
+from datetime import datetime, timezone
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
@@ -13,6 +14,7 @@ from src.application.use_cases.registrar_accion_correctiva import (
     RegistrarAccionCorrectivaUseCase,
 )
 from src.domain.entities.accion_correctiva import AccionCorrectiva
+from src.domain.entities.alerta_termica import AlertaTermica
 from src.domain.exceptions import (
     DomainError,
     PermisoDenegadoError,
@@ -31,7 +33,15 @@ from src.infrastructure.database.repositories.trazabilidad_repository import (
 )
 from src.infrastructure.database.repositories.usuario_repository import SQLAlchemyUsuarioRepository
 from src.interface.api.deps import DbSessionDep, require_roles
-from src.interface.api.mappers import alerta_to_response, nombre_visible
+from src.interface.api.mappers import (
+    CAMBIO_ATENCION,
+    CAMBIO_RECONOCIMIENTO,
+    CAMBIO_RECTIFICACION,
+    TIPO_SSE_ALERTA_ACTUALIZADA,
+    alerta_to_response,
+    evento_alerta_actualizada,
+    nombre_visible,
+)
 from src.interface.api.schemas import (
     AccionCorrectivaCreateRequest,
     AccionCorrectivaRectificarRequest,
@@ -46,6 +56,23 @@ async def _nombres(session, ids) -> dict[UUID, str | None]:
     """D7: el frontend no resuelve UUID (/api/usuarios es solo del admin)."""
     repositorio = SQLAlchemyUsuarioRepository(session)
     return {i: nombre_visible(await repositorio.obtener_por_id(i)) for i in set(ids) if i is not None}
+
+
+async def _publicar_alerta_actualizada(
+    request: Request, alerta: AlertaTermica | None, cambio: str, actor_id: UUID, instante: datetime | None
+) -> None:
+    """D6 (HU-23 esc. 3 / HU-32): avisa a los tableros abiertos del cambio de
+    estado. Se llama SOLO después del COMMIT: si se publicara antes y el COMMIT
+    fallara, otro tablero quitaría de «pendientes» una alerta que sigue
+    PENDIENTE; y un cliente que relee /api/alertas al recibirlo debe ver ya el
+    estado nuevo."""
+    broadcaster = getattr(request.app.state, "sse_broadcaster", None)
+    if broadcaster is None or alerta is None:
+        return
+    await broadcaster.publicar(
+        evento_alerta_actualizada(alerta, cambio, actor_id, instante or datetime.now(tz=timezone.utc)),
+        TIPO_SSE_ALERTA_ACTUALIZADA,
+    )
 
 
 def _accion_response(
@@ -120,6 +147,7 @@ async def revisar_alerta(
         device_id=alerta.device_id,
     )
     await session.commit()
+    await _publicar_alerta_actualizada(request, alerta, CAMBIO_RECONOCIMIENTO, usuario.id, alerta.reconocida_en)
     return alerta_to_response(alerta, nombre_visible(usuario))
 
 
@@ -188,9 +216,11 @@ async def registrar_accion_correctiva(
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
 
     # La alerta ya cambió de estado (ATENDIDA) dentro del use case; se relee
-    # solo para obtener su device_id y encadenar este evento en la cadena de
-    # ESE dispositivo (HU-25/HU-28), no en la cadena de sistema.
-    alerta_para_auditoria = await alerta_repository.obtener_por_id(alerta_id)
+    # para obtener su device_id y encadenar este evento en la cadena de ESE
+    # dispositivo (HU-25/HU-28), no en la cadena de sistema. Se refresca: el
+    # UPDATE atómico no pasa por la identidad de la sesión y el evento SSE (D6)
+    # anuncia el estado y el instante de atención reales.
+    alerta_para_auditoria = await alerta_repository.obtener_por_id(alerta_id, refrescar=True)
     await AuditarAccionCriticaUseCase(
         auditoria_repository, trazabilidad_repository
     ).execute(
@@ -205,6 +235,10 @@ async def registrar_accion_correctiva(
         device_id=alerta_para_auditoria.device_id if alerta_para_auditoria else None,
     )
     await session.commit()
+    await _publicar_alerta_actualizada(
+        request, alerta_para_auditoria, CAMBIO_ATENCION, usuario.id,
+        alerta_para_auditoria.atendida_en if alerta_para_auditoria else None,
+    )
     return _accion_response(accion, {usuario.id: nombre_visible(usuario)})
 
 
@@ -268,4 +302,9 @@ async def rectificar_accion_correctiva(
         device_id=alerta_para_auditoria.device_id if alerta_para_auditoria else None,
     )
     await session.commit()
+    # HU-28: la alerta sigue ATENDIDA, pero su cronología cambió; el panel
+    # abierto en otro tablero la vuelve a leer.
+    await _publicar_alerta_actualizada(
+        request, alerta_para_auditoria, CAMBIO_RECTIFICACION, usuario.id, accion.created_at
+    )
     return _accion_response(accion, {usuario.id: nombre_visible(usuario)})

@@ -1,6 +1,7 @@
 import math
 from datetime import datetime, timezone
 from numbers import Real
+from uuid import UUID
 
 from src.application.use_cases.clasificar_riesgo_termico import MOTIVO_REGLA_DIRECTA
 from src.application.use_cases.registrar_estado_nodo import (
@@ -179,6 +180,37 @@ def tipo_sse_episodio(episodio_previo: AlertaTermica | None, episodio_actual: Al
     if episodio_previo is None or episodio_previo.id != episodio_actual.id:
         return "alerta"
     return "episodio_actualizado"
+
+
+# D6 (HU-23 esc. 3 / HU-32): cambio de estado de una alerta hecho por una
+# persona (reconocer, atender, rectificar la acción). Lo emite alertas_router
+# tras el COMMIT para que los demás tableros abiertos refresquen su lista y el
+# contador «Alertas pendientes (N)» sin esperar al sondeo ni recargar. Un
+# frontend anterior no tiene oyente para este nombre y EventSource lo descarta.
+TIPO_SSE_ALERTA_ACTUALIZADA = "alerta_actualizada"
+CAMBIO_RECONOCIMIENTO = "reconocimiento"
+CAMBIO_ATENCION = "atencion"
+CAMBIO_RECTIFICACION = "rectificacion"
+
+
+def _iso_utc(instante: datetime) -> str:
+    # SQLite devuelve datetimes sin zona; se interpretan como UTC (igual que la API).
+    return (instante if instante.tzinfo else instante.replace(tzinfo=timezone.utc)).isoformat()
+
+
+def evento_alerta_actualizada(alerta: AlertaTermica, cambio: str, actor_id: UUID, instante: datetime) -> dict:
+    """Carga del evento `alerta_actualizada`: solo identificadores y estado.
+    Va a todos los flujos SSE abiertos, así que no lleva la decisión, la
+    descripción ni la justificación (texto libre que se lee por la API con su
+    RBAC), ni el nombre o el correo del actor (HU-45: puede estar anonimizado)."""
+    return {
+        "id": str(alerta.id),
+        "device_id": alerta.device_id,
+        "estado": alerta.estado.value,
+        "cambio": cambio,
+        "actor_id": str(actor_id),
+        "timestamp": _iso_utc(instante),
+    }
 
 
 def alerta_to_response(alerta: AlertaTermica, revisada_por_nombre: str | None = None) -> AlertaResponse:
