@@ -5,7 +5,7 @@ from datetime import datetime, timezone
 from uuid import UUID
 
 import anyio
-from fastapi import APIRouter, HTTPException, Request, status
+from fastapi import APIRouter, Header, HTTPException, Query, Request, status
 from fastapi.responses import StreamingResponse
 from starlette.background import BackgroundTask
 
@@ -14,7 +14,7 @@ from src.infrastructure.database.repositories.jti_repository import MOTIVO_TICKE
 from src.infrastructure.database.repositories.usuario_repository import SQLAlchemyUsuarioRepository
 from src.infrastructure.security.jwt_handler import TicketSSE
 from src.interface.api.deps import DbSessionDep, JWTHandlerDep, SettingsDep
-from src.interface.api.sse_broadcaster import CERRADO_POR_COLA_LLENA, FIN_DEL_FLUJO
+from src.interface.api.sse_broadcaster import CERRADO_POR_COLA_LLENA, EVENTO_RESINCRONIZAR, FIN_DEL_FLUJO
 
 router = APIRouter(prefix="/api/sse", tags=["sse"])
 
@@ -71,14 +71,26 @@ async def sesion_del_ticket_vigente(fabrica, ticket: TicketSSE) -> bool:
 
 
 async def _event_stream(
-    request: Request, sesion_vigente: SesionVigente | None = None, al_cerrar: Callable[[], None] | None = None
+    request: Request,
+    sesion_vigente: SesionVigente | None = None,
+    al_cerrar: Callable[[], None] | None = None,
+    ultimo_id: str | None = None,
 ) -> AsyncGenerator[str, None]:
     broadcaster = request.app.state.sse_broadcaster
     queue = broadcaster.subscribe()
+    # HU-19 esc. 1: justo tras suscribirse (sin await de por medio), lo que se
+    # perdió desde `ultimo_id`; None = no se puede reenviar completo.
+    reenvio = broadcaster.reenviar_desde(ultimo_id)
     try:
         # Chunk inicial: fuerza el envío de headers a través de proxies y
         # dispara el evento `open` del EventSource del navegador.
         yield ": connected\n\n"
+        if reenvio is None:
+            logger.info("Stream SSE: no se puede reenviar desde %s; el cliente debe resincronizar.", ultimo_id)
+            yield f"event: {EVENTO_RESINCRONIZAR}\ndata: {{}}\n\n"
+        else:
+            for mensaje in reenvio:
+                yield f"{mensaje}\n\n"
         while True:
             # N1: el proceso se apaga (SIGTERM del redespliegue). Uvicorn no
             # llega al shutdown del lifespan (desconexión MQTT ordenada)
@@ -146,7 +158,16 @@ async def _event_stream(
 
 @router.get("/lecturas")
 async def stream_lecturas(
-    request: Request, ticket: str, jwt_handler: JWTHandlerDep, session: DbSessionDep, settings: SettingsDep
+    request: Request,
+    ticket: str,
+    jwt_handler: JWTHandlerDep,
+    session: DbSessionDep,
+    settings: SettingsDep,
+    last_event_id: str | None = Query(
+        default=None, max_length=64,
+        description="HU-19: id del último evento recibido (el frontend abre un EventSource nuevo con otro ticket).",
+    ),
+    last_event_id_cabecera: str | None = Header(default=None, alias="Last-Event-ID", max_length=64),
 ) -> StreamingResponse:
     """RF-11: el dashboard consume actualizaciones en tiempo real vía SSE.
 
@@ -204,8 +225,11 @@ async def stream_lecturas(
         else:
             abiertos[usuario] = restantes
 
+    # HU-19 esc. 1: reconexión. La cabecera estándar la envía EventSource al
+    # reconectar solo; el parámetro, un EventSource nuevo (ticket nuevo).
+    ultimo_id = last_event_id_cabecera or last_event_id
     return StreamingResponse(
-        _event_stream(request, sesion_vigente, liberar),
+        _event_stream(request, sesion_vigente, liberar, ultimo_id),
         media_type="text/event-stream",
         background=BackgroundTask(liberar),
     )
