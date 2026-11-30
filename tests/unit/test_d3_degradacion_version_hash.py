@@ -20,6 +20,8 @@ import pytest
 
 from src.application.use_cases.verificar_integridad_registro import (
     ALCANCE_DEGRADACION_LIMITADA,
+    EVENTO_CORRUPCION_DETECTADA,
+    EVENTO_REGISTRO_AISLADO,
     EstadoCadena,
     EstadoRegistro,
     EstadoSegmento,
@@ -29,13 +31,17 @@ from src.application.use_cases.verificar_integridad_registro import (
     VerificarIntegridadPorDispositivoYPeriodoUseCase,
     VerificarIntegridadRegistroUseCase,
 )
+from src.domain.value_objects.hash_encadenado import GENESIS_HASH
 from src.infrastructure.database.repositories.trazabilidad_repository import SQLAlchemyTrazabilidadRepository
 from tests.unit._cadena_degradada import (
     CLAVE,
     DEVICE,
     T0,
+    alterar_payload,
     fijar_clave,
     fijar_corte,
+    forjar_bloque_v2,
+    hash_en,
     reescribir_como_v2,
     registrar,
 )
@@ -135,6 +141,70 @@ async def test_cadena_solo_v3_no_declara_limite_de_degradacion(con_clave, db_ses
     assert resultado.integra is True
     assert resultado.proteccion_degradacion == ProteccionDegradacion.NO_APLICA
     assert ALCANCE_DEGRADACION_LIMITADA not in resultado.alcance
+
+
+# ── Regla 1 sobre los bloques que ancla el sistema (HU-47) ────────────────
+# La génesis de aislamiento y el aviso de corrupción se aceptan fuera de la
+# secuencia normal. Si un v2 forjado tras un v3 pasara por esas ramas, quien
+# escribe sin la clave podría dar por aislada una ruptura real.
+
+
+async def _cadena_v3_con_ruptura_real(session):
+    await registrar(session, 0, 3)
+    corrupto = await alterar_payload(session, 3, {"i": 999})
+    return str(corrupto.id)
+
+
+@pytest.mark.asyncio
+async def test_genesis_de_aislamiento_v2_forjada_tras_un_v3_es_ruptura(con_clave, db_session):
+    corrupto = await _cadena_v3_con_ruptura_real(db_session)
+    forjada = await forjar_bloque_v2(
+        db_session,
+        4,
+        EVENTO_REGISTRO_AISLADO,
+        GENESIS_HASH,
+        {"registro_corrupto_id": corrupto},
+        T0 + timedelta(minutes=3),
+    )
+
+    resultado = await _verificar(db_session)
+
+    assert resultado.estado == EstadoCadena.RUPTURA_DETECTADA
+    assert resultado.integra_desde is None
+    assert resultado.total_rupturas == 2
+    por_id = {str(r.id): r for r in resultado.rupturas}
+    assert por_id[corrupto].aislada is False
+    assert por_id[str(forjada.id)].motivo == MotivoRuptura.DEGRADACION_VERSION_HASH
+
+    segmento = await _segmento(db_session)
+    marcado = next(r for r in segmento.registros_del_dispositivo if r.id == forjada.id)
+    assert (marcado.estado, marcado.motivo) == (EstadoRegistro.CORRUPTO, MotivoRuptura.DEGRADACION_VERSION_HASH)
+
+
+@pytest.mark.asyncio
+async def test_aviso_de_corrupcion_v2_forjado_tras_un_v3_es_ruptura(con_clave, db_session):
+    corrupto = await _cadena_v3_con_ruptura_real(db_session)
+    # Anclado como lo ancla el sistema: al último eslabón íntegro.
+    forjado = await forjar_bloque_v2(
+        db_session,
+        4,
+        EVENTO_CORRUPCION_DETECTADA,
+        await hash_en(db_session, 2),
+        {"registro_corrupto_id": corrupto},
+        T0 + timedelta(minutes=3),
+    )
+
+    resultado = await _verificar(db_session)
+
+    assert resultado.estado == EstadoCadena.RUPTURA_DETECTADA
+    assert resultado.total_rupturas == 2
+    por_id = {str(r.id): r for r in resultado.rupturas}
+    assert por_id[corrupto].aislada is False
+    assert por_id[str(forjado.id)].motivo == MotivoRuptura.DEGRADACION_VERSION_HASH
+
+    segmento = await _segmento(db_session)
+    marcado = next(r for r in segmento.registros_del_dispositivo if r.id == forjado.id)
+    assert (marcado.estado, marcado.motivo) == (EstadoRegistro.CORRUPTO, MotivoRuptura.DEGRADACION_VERSION_HASH)
 
 
 # ── Regla 2: corte externo TRAZABILIDAD_V3_DESDE ──────────────────────────

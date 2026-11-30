@@ -59,3 +59,49 @@ async def reescribir_como_v2(session, desde_seq: int, alterar: dict | None = Non
         )
         previo = modelo.hash_actual
     await session.commit()
+
+
+async def alterar_payload(session, seq: int, payload: dict) -> TraceabilityRecordModel:
+    """Ruptura real: cambia el contenido de un eslabón sin recalcular su sello."""
+    modelo = (
+        await session.execute(
+            select(TraceabilityRecordModel).where(
+                TraceabilityRecordModel.chain_id == DEVICE, TraceabilityRecordModel.chain_seq == seq
+            )
+        )
+    ).scalar_one()
+    modelo.payload = payload
+    await session.commit()
+    return modelo
+
+
+async def hash_en(session, seq: int) -> str:
+    return (
+        await session.execute(
+            select(TraceabilityRecordModel.hash_actual).where(
+                TraceabilityRecordModel.chain_id == DEVICE, TraceabilityRecordModel.chain_seq == seq
+            )
+        )
+    ).scalar_one()
+
+
+async def forjar_bloque_v2(
+    session, seq: int, tipo_evento: str, previous_hash: str, payload: dict, timestamp: datetime
+) -> TraceabilityRecordModel:
+    """Atacante SIN la clave: añade un bloque del sistema (génesis de
+    aislamiento o aviso de corrupción) con la fórmula pública v2 y su SHA-256
+    correcto, anclado como lo anclaría el sistema."""
+    modelo = TraceabilityRecordModel(
+        tipo_evento=tipo_evento,
+        device_id=DEVICE,
+        payload=payload,
+        timestamp=timestamp,
+        previous_hash=previous_hash,
+        hash_actual=HashEncadenado.calcular_hash(DEVICE, previous_hash, timestamp_canonico(timestamp), payload),
+        chain_id=DEVICE,
+        chain_seq=seq,
+        hash_version=2,
+    )
+    session.add(modelo)
+    await session.commit()
+    return modelo
