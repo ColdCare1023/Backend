@@ -24,6 +24,7 @@ from src.application.use_cases.actualizar_conectividad import (
 )
 from src.application.use_cases.auditar_accion_critica import AuditarAccionCriticaUseCase
 from src.application.use_cases.clasificar_riesgo_termico import ClasificarRiesgoTermicoUseCase
+from src.application.use_cases.detectar_anomalia_reloj import VENTANA_REFERENCIA as VENTANA_REFERENCIA_RELOJ
 from src.application.use_cases.detectar_anomalia_reloj import anomalias_de_reloj
 from src.application.use_cases.gestionar_dispositivos import ActualizarIntervaloReporteUseCase
 from src.application.use_cases.gestionar_firmware import RegistrarResultadoOtaUseCase, normalizar_version
@@ -1262,10 +1263,11 @@ async def _procesar_lectura_mqtt(
         # IOT-007: reloj del nodo adelantado o con saltos dentro del arranque
         # (SNTP no autenticado). Se audita; la lectura se conserva.
         if lectura_guardada.boot_id is not None and lectura_guardada.seq_no is not None:
-            previa = await lectura_repository.obtener_sincronizada_anterior(
-                lectura_guardada.device_id, lectura_guardada.boot_id, lectura_guardada.seq_no
+            previas = await lectura_repository.listar_sincronizadas_anteriores(
+                lectura_guardada.device_id, lectura_guardada.boot_id, lectura_guardada.seq_no,
+                VENTANA_REFERENCIA_RELOJ,
             )
-            anomalias = anomalias_de_reloj(lectura_guardada, previa)
+            anomalias = anomalias_de_reloj(lectura_guardada, previas)
             if anomalias:
                 auditoria_reloj = AuditarAccionCriticaUseCase(
                     SQLAlchemyAuditLogRepository(session), SQLAlchemyTrazabilidadRepository(session)
