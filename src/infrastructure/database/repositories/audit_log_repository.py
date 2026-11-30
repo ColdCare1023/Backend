@@ -59,6 +59,7 @@ class SQLAlchemyAuditLogRepository(IAuditLogRepository):
         usuario_id: UUID | None = None,
         accion: str | None = None,
         resultado: str | None = None,
+        ip_origen: str | None = None,
     ) -> list[dict]:
         stmt = select(AuditLogModel)
         if desde is not None:
@@ -71,6 +72,10 @@ class SQLAlchemyAuditLogRepository(IAuditLogRepository):
             stmt = stmt.where(AuditLogModel.accion == accion)
         if resultado is not None:
             stmt = stmt.where(_condicion_resultado(ResultadoAuditoria(resultado)))
+        if ip_origen is not None:
+            # HU-50 esc. 3: coincidencia exacta (la IP llega ya validada y en
+            # forma canónica desde la API).
+            stmt = stmt.where(AuditLogModel.ip_origen == ip_origen)
         stmt = stmt.order_by(AuditLogModel.created_at.desc()).limit(limite).offset(offset)
         result = await self._session.execute(stmt)
         return [
