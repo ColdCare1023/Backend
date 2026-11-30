@@ -189,6 +189,45 @@ async def test_ninguna_excursion_critica_se_omite_si_las_alertas_se_recortan(
     assert datos["estadisticas"]["episodios_por_nivel"]["riesgo_preventivo"] == 3
 
 
+async def test_con_recorte_las_criticas_recuperadas_se_ordenan_por_captura(
+    client, token_tecnico, token_farmaceutico, db_session_factory, monkeypatch
+):
+    """HU-38 esc. 3: el listado recortado y las críticas recuperadas se
+    ordenan con la misma ancla que sin recorte (captura), no por llegada."""
+    async with db_session_factory() as session:
+        temprana = ThermalReadingModel(
+            device_id=DEVICE, timestamp=AHORA - timedelta(minutes=90), temperatura_interna=9.5,
+            estado_conectividad="online", apertura_refrigerador=False, riesgo_efectivo="excursion_critica",
+        )
+        tardia = ThermalReadingModel(
+            device_id=DEVICE, timestamp=AHORA - timedelta(minutes=20), temperatura_interna=8.5,
+            estado_conectividad="online", apertura_refrigerador=False, riesgo_efectivo="riesgo_preventivo",
+        )
+        session.add_all([temprana, tardia])
+        await session.flush()
+        for mensaje, nivel, lectura, creada in (
+            ("p1", "riesgo_preventivo", tardia, AHORA - timedelta(minutes=20)),
+            ("p2", "riesgo_preventivo", tardia, AHORA - timedelta(minutes=19)),
+            ("c1", "excursion_critica", temprana, AHORA + timedelta(minutes=30)),  # llegó tarde
+            ("p3", "riesgo_preventivo", temprana, AHORA - timedelta(minutes=85)),
+        ):
+            alerta = ThermalAlertModel(
+                reading_id=lectura.id, device_id=DEVICE, nivel_riesgo=nivel, mensaje=mensaje,
+                lectura_inicial_id=lectura.id, lectura_mas_reciente_id=lectura.id, created_at=creada,
+            )
+            session.add(alerta)
+            await session.flush()
+            alerta.episodio_abierto = None
+            await session.flush()
+        await session.commit()
+    monkeypatch.setattr(exportar_reporte_bpa, "LIMITE_REGISTROS_REPORTE", 2)
+
+    datos = await _reporte(db_session_factory, AHORA - timedelta(hours=2), AHORA + timedelta(minutes=1))
+
+    assert datos["truncamiento"]["alertas_truncadas"] is True
+    assert [a["mensaje"] for a in datos["alertas"]] == ["p2", "p1", "c1"]
+
+
 async def test_las_acciones_de_todas_las_alertas_del_periodo_se_incluyen_aunque_se_recorten(
     client, token_tecnico, token_farmaceutico, db_session_factory, monkeypatch
 ):

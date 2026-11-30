@@ -441,9 +441,14 @@ class ExportarReporteBPAPDFUseCase:
             criticas = await self._alerta_repository.listar_por_nivel(
                 "excursion_critica", device_id, fecha_desde, fecha_hasta
             )
+            # Misma ancla que el listado sin recorte: captura, luego llegada.
+            minimo = datetime.min.replace(tzinfo=timezone.utc)
             alertas = sorted(
                 [*alertas, *(a for a in criticas if a.id not in vistas)],
-                key=lambda a: _como_utc(a.created_at) if a.created_at else datetime.min.replace(tzinfo=timezone.utc),
+                key=lambda a: (
+                    _como_utc(a.capturada_en or a.created_at) if (a.capturada_en or a.created_at) else minimo,
+                    _como_utc(a.created_at) if a.created_at else minimo,
+                ),
                 reverse=True,
             )
         estadisticas = await self._estadisticas(device_id, fecha_desde, fecha_hasta, lecturas, alertas)
