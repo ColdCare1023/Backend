@@ -1193,6 +1193,12 @@ async def _procesar_lectura_mqtt(
             seq_no=payload.seq_no,
             time_quality=payload.time_quality,
             uptime_ms=payload.uptime_ms,
+            # HU-22 esc. 1: estados de calidad por sensor (en v1, traducidos
+            # por contrato_v1.a_lectura_interna).
+            estado_temperatura_interna=payload.estado_temperatura_interna,
+            estado_temperatura_ambiental=payload.estado_temperatura_ambiental,
+            estado_humedad_ambiental=payload.estado_humedad_ambiental,
+            mc38_status=payload.mc38_status,
             payload=evidencia_edge(
                 firmware_version=payload.firmware_version,
                 duracion_apertura_segundos=payload.duracion_apertura_segundos,

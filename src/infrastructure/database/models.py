@@ -374,6 +374,16 @@ class ThermalReadingModel(Base):
     # filas anteriores o no evaluadas. Una lectura señalada no sirve de
     # referencia para contrastar el reloj de las siguientes.
     reloj_en_duda: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
+    # HU-22 esc. 1 (migración 0047): estados de calidad por sensor, con los
+    # valores del contrato interno (`LecturaPayload`). Del contrato v1:
+    # ds18b20_status OK/SENSOR_FAULT -> estado_temperatura_interna ok/sensor_error;
+    # sht31_status, por magnitud -> estado_temperatura/humedad_ambiental;
+    # mc38_status installed/not_installed -> ok/not_installed. NULL en filas
+    # anteriores, en lecturas manuales y en firmware que no los declara.
+    estado_temperatura_interna: Mapped[str | None] = mapped_column(String(20), nullable=True)
+    estado_temperatura_ambiental: Mapped[str | None] = mapped_column(String(20), nullable=True)
+    estado_humedad_ambiental: Mapped[str | None] = mapped_column(String(20), nullable=True)
+    mc38_status: Mapped[str | None] = mapped_column(String(20), nullable=True)
     # HU-18/21/34: conceptos distintos de `nivel_riesgo` (model_class, arriba)
     # — ver docstring de LecturaTermica.calcular_riesgo_efectivo().
     excursion_confirmada: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)

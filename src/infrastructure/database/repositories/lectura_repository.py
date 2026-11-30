@@ -119,6 +119,10 @@ def _to_entity(model: ThermalReadingModel) -> LecturaTermica:
         uptime_ms=model.uptime_ms,
         timestamp_estimado=model.timestamp_estimado,
         reloj_en_duda=model.reloj_en_duda,
+        estado_temperatura_interna=model.estado_temperatura_interna,
+        estado_temperatura_ambiental=model.estado_temperatura_ambiental,
+        estado_humedad_ambiental=model.estado_humedad_ambiental,
+        mc38_status=model.mc38_status,
         origen=model.origen or ORIGEN_DISPOSITIVO,
         registrado_por=model.registrado_por,
     )
@@ -181,6 +185,10 @@ class SQLAlchemyLecturaRepository(ILecturaRepository):
             received_at=lectura.received_at,
             uptime_ms=lectura.uptime_ms,
             reloj_en_duda=lectura.reloj_en_duda,
+            estado_temperatura_interna=lectura.estado_temperatura_interna,
+            estado_temperatura_ambiental=lectura.estado_temperatura_ambiental,
+            estado_humedad_ambiental=lectura.estado_humedad_ambiental,
+            mc38_status=lectura.mc38_status,
             origen=lectura.origen,
             registrado_por=lectura.registrado_por,
         )

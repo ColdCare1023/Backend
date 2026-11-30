@@ -244,3 +244,40 @@ def test_reloj_en_duda_se_fija_al_insertar_y_no_se_reescribe(base_temporal):
     with pytest.raises(sqlite3.IntegrityError):
         conexion.execute("UPDATE thermal_readings SET reloj_en_duda = 0 WHERE id = ?", (fila,))
     conexion.close()
+
+
+def test_estados_de_sensor_se_fijan_al_insertar_y_no_se_reescriben(base_temporal):
+    """HU-22 esc. 1 (0047): los estados de calidad por sensor son parte de la
+    evidencia de la lectura; las filas anteriores quedan en NULL."""
+    import sqlite3
+    import uuid
+
+    config = _configuracion_alembic(base_temporal)
+    command.upgrade(config, "0046_reloj_en_duda")
+    conexion = sqlite3.connect(base_temporal.removeprefix("sqlite:///"))
+    antigua = uuid.uuid4().hex
+    conexion.execute("INSERT INTO devices (id) VALUES ('D-0047')")
+    conexion.execute(
+        "INSERT INTO thermal_readings (id, device_id, timestamp, excursion_confirmada, origen, created_at) "
+        "VALUES (?, 'D-0047', '2026-01-01', 0, 'dispositivo', '2026-01-01')",
+        (antigua,),
+    )
+    conexion.commit()
+    conexion.close()
+    command.upgrade(config, "head")
+
+    conexion = sqlite3.connect(base_temporal.removeprefix("sqlite:///"))
+    estados = "estado_temperatura_interna, estado_temperatura_ambiental, estado_humedad_ambiental, mc38_status"
+    fila = conexion.execute(f"SELECT {estados} FROM thermal_readings WHERE id = ?", (antigua,)).fetchone()
+    assert fila == (None, None, None, None)
+    nueva = uuid.uuid4().hex
+    conexion.execute(
+        f"INSERT INTO thermal_readings (id, device_id, timestamp, excursion_confirmada, origen, created_at, {estados}) "
+        "VALUES (?, 'D-0047', '2026-01-02', 0, 'dispositivo', '2026-01-02', 'ok', 'sensor_error', 'sensor_error', 'ok')",
+        (nueva,),
+    )
+    conexion.execute("UPDATE thermal_readings SET timestamp_estimado = '2026-01-02' WHERE id = ?", (nueva,))
+    for columna in estados.split(", "):
+        with pytest.raises(sqlite3.IntegrityError):
+            conexion.execute(f"UPDATE thermal_readings SET {columna} = 'ok' WHERE id = ?", (nueva,))
+    conexion.close()

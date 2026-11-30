@@ -106,6 +106,13 @@ class LecturaTermica:
     # IOT-007/D8: hora en duda por una anomalía de reloj (se fija antes de
     # persistir). None = no evaluada (filas anteriores, lecturas manuales).
     reloj_en_duda: bool | None = None
+    # HU-22 esc. 1: estados de calidad por sensor tal como los declaró el nodo
+    # (ok/sensor_error/fuera_de_rango; mc38_status ok/not_installed). None si
+    # el firmware no los envía o la lectura es manual.
+    estado_temperatura_interna: str | None = None
+    estado_temperatura_ambiental: str | None = None
+    estado_humedad_ambiental: str | None = None
+    mc38_status: str | None = None
     # HU-18/21/34: `nivel_riesgo` (arriba) sigue siendo la clase cruda que
     # produce el pipeline IA/salvaguarda (model_class). `excursion_confirmada`
     # y `riesgo_efectivo` son conceptos DISTINTOS y deliberadamente separados

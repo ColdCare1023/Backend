@@ -276,6 +276,15 @@ class LecturaResponse(BaseModel):
     # Es solo evidencia rotulada: no cambia `riesgo_efectivo` ni abre alertas.
     ia_sombra: IaSombraResponse | None = None
     estado_sensores: dict[str, str] | None = None
+    # HU-22 esc. 1: estados de calidad por sensor declarados por el nodo y
+    # persistidos (aditivos; None en lecturas anteriores a la migración 0047,
+    # manuales o de firmware que no los envía). `estado_sensores` (arriba) es
+    # la plausibilidad del valor calculada por el backend, no lo declarado.
+    # `str` y no Literal: una fila alterada no debe tumbar todo el listado.
+    estado_temperatura_interna: str | None = Field(default=None, description="ok | sensor_error | fuera_de_rango")
+    estado_temperatura_ambiental: str | None = Field(default=None, description="ok | sensor_error | fuera_de_rango")
+    estado_humedad_ambiental: str | None = Field(default=None, description="ok | sensor_error | fuera_de_rango")
+    mc38_status: str | None = Field(default=None, description="ok | not_installed")
     # HU-05: identidad lógica declarada por el firmware (None en payloads
     # de dispositivos aún no actualizados) y versión del contrato de payload.
     reading_id: str | None = None
