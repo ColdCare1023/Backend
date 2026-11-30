@@ -98,6 +98,12 @@ nada. Un corte del broker de hasta unos 110 s (180 − 70 de gracia) no abre nad
 por tope. Uno más largo avisa a los 180 s de dejar de escuchar. Con `0` no hay
 excusa: todo silencio cuenta, como antes de D2.
 
+En el log del backend (`interface.tareas`), un mensaje por nivel y episodio:
+INFO al quedar en espera (la primera pasada de cada arranque siempre llega antes
+de que la ingesta conecte, así que un arranque normal no deja WARNING), WARNING
+si sigue sin conectar una pasada después, CRITICAL al vencer el tope e INFO al
+reanudarse.
+
 Pendiente (decisión de producto): el valor del tope y si, además del SIN_DATOS
 por nodo, debe existir un aviso propio de «ingesta caída» dirigido a soporte
 (hoy no hay destinatario de servicio: los correos van al responsable de cada

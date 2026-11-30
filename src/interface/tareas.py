@@ -78,7 +78,9 @@ class VigilanteSinDatos:
         self.tope_sin_ingesta_segundos = tope_sin_ingesta_segundos
         self._observando_desde: datetime | None = None
         self._tarea: asyncio.Task | None = None
-        self._en_espera_avisada = False
+        # Episodio de ingesta sin conectar visto por el vigilante y nivel de log ya emitido.
+        self._espera_desde: datetime | None = None
+        self._nivel_espera = 0
         self.ultima_pasada: datetime | None = None
 
     @property
@@ -92,21 +94,42 @@ class VigilanteSinDatos:
         ya acumulado con la ingesta escuchando."""
         return self.ingesta is not None and not self.ingesta.conectado
 
-    def _registrar_espera(self) -> None:
-        # Un aviso por episodio, no uno por pasada.
-        if self.en_espera_de_ingesta and not self._en_espera_avisada:
-            self._en_espera_avisada = True
-            logger.warning(
+    def _registrar_espera(self, ahora: datetime) -> None:
+        """Un mensaje por nivel y episodio, no uno por pasada. La primera pasada
+        siempre llega antes de que la ingesta conecte (el vigilante arranca
+        antes que `_ingesta_mqtt`): eso es INFO. WARNING si sigue sin conectar
+        una pasada después; CRITICAL al vencer el tope, cuando los SIN_DATOS
+        empiezan a abrirse por la ingesta y no por los nodos."""
+        if not self.en_espera_de_ingesta:
+            if self._espera_desde is not None:
+                logger.info("Vigilancia SIN_DATOS reanudada: la ingesta MQTT está conectada.")
+            self._espera_desde, self._nivel_espera = None, 0
+            return
+        self._espera_desde = self._espera_desde or ahora
+        segundos = (ahora - self._espera_desde).total_seconds()
+        if self._nivel_espera < logging.INFO:
+            self._nivel_espera = logging.INFO
+            logger.info(
                 "Vigilancia SIN_DATOS en espera: la ingesta MQTT no está conectada; el silencio de los nodos "
                 "no se les atribuye hasta que vuelva (HU-54)."
             )
-        elif not self.en_espera_de_ingesta and self._en_espera_avisada:
-            self._en_espera_avisada = False
-            logger.info("Vigilancia SIN_DATOS reanudada: la ingesta MQTT volvió a conectar.")
+        if self._nivel_espera < logging.WARNING and segundos >= self._periodo:
+            self._nivel_espera = logging.WARNING
+            logger.warning(
+                "La ingesta MQTT sigue sin conectar tras %.0f s: no llegan lecturas de los nodos (HU-55).", segundos
+            )
+        tope = self.tope_sin_ingesta_segundos
+        if self._nivel_espera < logging.CRITICAL and tope is not None and segundos >= tope:
+            self._nivel_espera = logging.CRITICAL
+            logger.critical(
+                "La ingesta MQTT lleva %.0f s sin conectar (tope %d s): la cadena de frío no se está midiendo; "
+                "los SIN_DATOS se abren con causa probable «ingesta» (HU-54/HU-55).", segundos, tope,
+            )
 
     async def ejecutar_una_vez(self, ahora: datetime | None = None) -> list[CambioIncidente]:
-        self._registrar_espera()
-        self._observando_desde = self._observando_desde or ahora or datetime.now(tz=timezone.utc)
+        instante = ahora or datetime.now(tz=timezone.utc)
+        self._registrar_espera(instante)
+        self._observando_desde = self._observando_desde or instante
         async with self._session_factory() as session:
             auditoria = AuditarAccionCriticaUseCase(
                 SQLAlchemyAuditLogRepository(session), SQLAlchemyTrazabilidadRepository(session)

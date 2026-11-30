@@ -11,6 +11,7 @@ abre igual, marcado con la causa probable para no culpar al nodo."""
 
 from datetime import datetime, timedelta, timezone
 
+import pytest
 import pytest_asyncio
 from sqlalchemy import select
 
@@ -143,3 +144,43 @@ def test_el_lifespan_toma_el_tope_de_la_configuracion(app, client):
 
     assert app.state.vigilante_sin_datos.tope_sin_ingesta_segundos == get_settings().sin_datos_tope_sin_ingesta_segundos
     assert get_settings().sin_datos_tope_sin_ingesta_segundos == TOPE
+
+
+def _mensajes(caplog) -> list[tuple[str, str]]:
+    return [(r.levelname, r.getMessage()) for r in caplog.records if r.name == "interface.tareas"]
+
+
+@pytest.fixture
+def caplog_tareas(caplog, monkeypatch):
+    from src.interface import tareas
+
+    # alembic.fileConfig (test_migraciones) deshabilita los loggers existentes.
+    monkeypatch.setattr(tareas.logger, "disabled", False)
+    monkeypatch.setattr(tareas.logger, "propagate", True)
+    caplog.set_level("INFO", logger="interface.tareas")
+    return caplog
+
+
+async def test_un_arranque_normal_no_deja_warning(db_session_factory, caplog_tareas):
+    """Revisión de D2: la primera pasada siempre llega antes de que la ingesta
+    conecte; eso no es un corte y no debe disparar alertas por log."""
+    ingesta = EstadoConexionMQTT()
+    vigilante = _vigilante(db_session_factory, ingesta)
+
+    await vigilante.ejecutar_una_vez(T0)
+    ingesta.marcar(True, cuando=T0 + timedelta(seconds=2))
+    await vigilante.ejecutar_una_vez(T0 + timedelta(seconds=30))
+
+    niveles = [nivel for nivel, _ in _mensajes(caplog_tareas)]
+    assert niveles == ["INFO", "INFO"]
+
+
+async def test_una_ingesta_que_sigue_caida_escala_a_warning_y_a_critical_una_vez(db_session_factory, caplog_tareas):
+    vigilante = _vigilante(db_session_factory, EstadoConexionMQTT())
+
+    for segundos in range(0, TOPE + 61, 30):
+        await vigilante.ejecutar_una_vez(T0 + timedelta(seconds=segundos))
+
+    niveles = [nivel for nivel, _ in _mensajes(caplog_tareas)]
+    assert niveles == ["INFO", "WARNING", "CRITICAL"]
+    assert "180 s" in _mensajes(caplog_tareas)[-1][1]
