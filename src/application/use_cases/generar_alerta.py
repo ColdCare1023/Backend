@@ -15,6 +15,16 @@ MENSAJES_POR_RIESGO = {
     NivelRiesgo.EXCURSION_CRITICA: "Excursión crítica: la temperatura está fuera del rango 2-8 C.",
 }
 
+# HU-20/HU-53: aviso temprano determinista (ALERTA_PROXIMIDAD_MARGEN_C). El
+# episodio preventivo lo abre una temperatura válida dentro de 2-8 °C pero
+# cerca de un límite, no la clase del modelo: queda en `AlertaTermica.origen`,
+# en el mensaje y en la cadena (`origen_alerta`) para distinguirlo de la IA.
+ORIGEN_PROXIMIDAD_LIMITE = "proximidad_limite"
+MENSAJE_PROXIMIDAD_LIMITE = (
+    "Riesgo preventivo por proximidad al límite: la temperatura sigue dentro del rango 2-8 C, "
+    "pero muy cerca de uno de sus límites (regla determinista, independiente de la IA)."
+)
+
 # AIV-02 / HU-20: ventana de normalización (cooldown) — un episodio recién
 # cerrado del mismo dispositivo y tipo de riesgo se reabre (no se crea uno
 # nuevo) si la siguiente lectura crítica llega dentro de esta ventana,
@@ -90,6 +100,8 @@ class AvisoExcursion:
     time_quality: str | None = None
     # `riesgo_preventivo` = a punto de salirse del rango; `excursion_critica` = ya se salió.
     nivel: NivelRiesgo = NivelRiesgo.EXCURSION_CRITICA
+    # ORIGEN_PROXIMIDAD_LIMITE si el episodio lo abrió el aviso temprano determinista.
+    origen: str | None = None
 
     @property
     def es_preventivo(self) -> bool:
@@ -210,6 +222,25 @@ class GenerarAlertaUseCase:
         else:
             self.transicion = TRANSICION_NORMALIZACION
 
+    async def _recuperandose_de_excursion(
+        self, device_id: str, episodio_abierto: AlertaTermica | None, timestamp: datetime
+    ) -> bool:
+        """Al volver de una excursión la temperatura cruza la franja cercana al
+        límite: el equipo se recupera, no está a punto de salirse. Con la
+        crítica abierta, la lectura en rango la cierra por recuperación como
+        siempre (HU-21 esc. 2); y mientras dure la ventana de normalización tras
+        ese cierre (en la que una recaída reabre la misma crítica) no se abre un
+        preventivo ni se manda su correo encima del crítico."""
+        if episodio_abierto is not None:
+            return episodio_abierto.nivel_riesgo == NivelRiesgo.EXCURSION_CRITICA
+        critica = await self._alerta_repository.obtener_ultimo_cerrado(device_id, NivelRiesgo.EXCURSION_CRITICA)
+        return (
+            critica is not None
+            and critica.cerrada_en is not None
+            # Una lectura capturada antes del cierre (buffer) también es de la recuperación.
+            and _a_utc(timestamp) - _a_utc(critica.cerrada_en) <= timedelta(minutes=self._ventana_normalizacion_minutos)
+        )
+
     def _registrar_aviso_si_es_apertura_critica(
         self,
         alerta: AlertaTermica | None,
@@ -239,6 +270,7 @@ class GenerarAlertaUseCase:
                 received_at=received_at,
                 time_quality=time_quality,
                 nivel=alerta.nivel_riesgo,
+                origen=alerta.origen,
             )
         )
 
@@ -253,15 +285,25 @@ class GenerarAlertaUseCase:
         time_quality: str | None = None,
         continua_excursion: bool = True,
         normal_confirmado: bool = True,
+        proximidad_limite: bool = False,
     ) -> AlertaTermica | None:
         """`continua_excursion`: la lectura anterior del dispositivo también
         estaba fuera de 2-8 °C, con temperatura válida, y llegó dentro de la
         ventana. `normal_confirmado`: el tablero muestra la lectura como Normal
-        (`LecturaTermica.estado_riesgo`), no como «Sin clasificación IA». Los
-        valores por defecto conservan el comportamiento anterior."""
+        (`LecturaTermica.estado_riesgo`), no como «Sin clasificación IA».
+        `proximidad_limite`: temperatura válida en rango pero a
+        ALERTA_PROXIMIDAD_MARGEN_C de un límite (aviso temprano determinista).
+        Los valores por defecto conservan el comportamiento anterior."""
         self.transicion = None
         self.estado_anterior = None
         episodio_abierto = await self._alerta_repository.obtener_episodio_abierto(device_id)
+        origen = None
+        if (
+            proximidad_limite
+            and nivel_riesgo == NivelRiesgo.NORMAL
+            and not await self._recuperandose_de_excursion(device_id, episodio_abierto, timestamp)
+        ):
+            nivel_riesgo, origen = NivelRiesgo.RIESGO_PREVENTIVO, ORIGEN_PROXIMIDAD_LIMITE
         # Capturada antes que la última lectura del episodio: no puede decir
         # que el equipo volvió a rango ni que la excursión se cortó (el
         # episodio cerraría con una hora anterior a su inicio y la lectura
@@ -349,7 +391,8 @@ class GenerarAlertaUseCase:
             reading_id=reading_id,
             device_id=device_id,
             nivel_riesgo=nivel_riesgo,
-            mensaje=MENSAJES_POR_RIESGO[nivel_riesgo],
+            mensaje=MENSAJE_PROXIMIDAD_LIMITE if origen else MENSAJES_POR_RIESGO[nivel_riesgo],
+            origen=origen,
             lectura_inicial_id=reading_id,
             lectura_mas_reciente_id=reading_id,
             ultima_actualizacion=timestamp,

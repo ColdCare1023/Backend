@@ -1,4 +1,5 @@
 import hashlib
+import re
 import warnings
 from datetime import datetime
 from functools import lru_cache
@@ -6,6 +7,8 @@ from typing import Literal
 
 from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+from src.infrastructure.security.privacidad import enmascarar_email
 
 _SECRETO_POR_DEFECTO = "clave_secreta_larga_y_aleatoria_cambiar_en_produccion"
 
@@ -26,6 +29,16 @@ _URL_API_RESEND = "https://api.resend.com/emails"
 _URL_RESTABLECER_POR_DEFECTO = "http://localhost:5173/restablecer-password"
 
 _PREFIJOS_POSTGRES_SIN_DRIVER = ("postgres://", "postgresql://")
+
+# Forma mínima de una dirección: sin espacios, comas, punto y coma ni nombre
+# visible («Nombre <correo>»), con un único @ y un punto en el dominio. No se
+# usa `email-validator`: rechaza dominios de uso especial (`.local`, `.test`)
+# que sirven para Mailpit y el banco local.
+_PATRON_CORREO = re.compile(r"^[^@\s,;<>\"]+@[^@\s,;<>\"]+\.[^@\s,;<>\".]+$")
+
+
+def _separar_correos(valor: str) -> list[str]:
+    return [c.strip() for c in valor.split(",") if c.strip()]
 
 
 def normalizar_database_url(url: str) -> str:
@@ -147,6 +160,22 @@ class Settings(BaseSettings):
     # Opcional mientras no se decida la fecha de producción (pendiente).
     trazabilidad_v3_desde: datetime | None = None
 
+    @field_validator("email_destinos_copia")
+    @classmethod
+    def _validar_destinos_copia(cls, valor: str) -> str:
+        """Una dirección mal escrita no debe dejar al sistema creyendo que
+        avisa a alguien: se rechaza al arrancar, señalando cuál (enmascarada,
+        como en la bitácora)."""
+        correos = _separar_correos(valor)
+        invalidos = [c for c in correos if not _PATRON_CORREO.match(c)]
+        if invalidos:
+            raise ValueError(
+                "EMAIL_DESTINOS_COPIA contiene direcciones no válidas: "
+                + ", ".join(enmascarar_email(c) for c in invalidos)
+                + ". Use correos separados por coma, sin nombre visible."
+            )
+        return ",".join(correos)
+
     @field_validator("trazabilidad_v3_desde", mode="before")
     @classmethod
     def _corte_vacio_es_ninguno(cls, valor: object) -> object:
@@ -248,6 +277,11 @@ class Settings(BaseSettings):
     email_from_nombre: str = "ColdCare"
     # Destinatario cuando el dispositivo no tiene `responsable_email` propio.
     email_destino_respaldo: str = ""
+    # HU-52/HU-53: destinatarios fijos (separados por coma) que reciben copia de
+    # cada correo de alerta térmica (excursión crítica o riesgo preventivo),
+    # además del responsable o del respaldo.
+    # Cada uno es un envío propio, con su fila de auditoría y sus reintentos.
+    email_destinos_copia: str = ""
     email_api_url: str = _URL_API_RESEND
     email_api_key: str = ""
 
@@ -291,6 +325,12 @@ class Settings(BaseSettings):
     # anterior). Con los modos de IA por defecto no se abren preventivas, así
     # que este valor solo actúa con un modelo aprobado (o el legado «activo»).
     alerta_preventiva_minutos_normales: int = Field(default=10, ge=0, le=240)
+    # HU-20/HU-53: aviso temprano determinista, independiente de la IA. Una
+    # temperatura interna válida dentro de 2-8 °C pero a este margen (°C) o
+    # menos de un límite (>= 8 - m o <= 2 + m) abre un episodio de riesgo
+    # preventivo con origen `proximidad_limite` y su correo. 0 = desactivado.
+    # Menos de 3 °C: con 3 todo el rango quedaría «cerca del límite».
+    alerta_proximidad_margen_c: float = Field(default=0.5, ge=0, lt=3)
 
     # HU-07: antigüedad máxima de una lectura del nodo (reenvío del buffer
     # LittleFS tras un corte). Más vieja que esto va a cuarentena como
@@ -437,6 +477,18 @@ class Settings(BaseSettings):
     def correo_destino_respaldo(self) -> str:
         """Uno o varios correos separados por coma: todos reciben el aviso."""
         return self.email_destino_respaldo or self.smtp_to
+
+    @property
+    def correo_destinos_copia(self) -> tuple[str, ...]:
+        """EMAIL_DESTINOS_COPIA sin repetidos (sin distinguir mayúsculas);
+        se conserva la primera grafía de cada dirección."""
+        vistos: set[str] = set()
+        unicos: list[str] = []
+        for correo in _separar_correos(self.email_destinos_copia):
+            if correo.casefold() not in vistos:
+                vistos.add(correo.casefold())
+                unicos.append(correo)
+        return tuple(unicos)
 
     @model_validator(mode="after")
     def _validar_longitud_clave_jwt(self) -> "Settings":

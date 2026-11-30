@@ -243,6 +243,7 @@ def alerta_to_response(alerta: AlertaTermica, revisada_por_nombre: str | None = 
         duracion_s=alerta.duracion_s,
         historica=alerta.historica,
         normalizacion_desde=alerta.normalizacion_desde,
+        origen=alerta.origen,
         capturada_en=alerta.capturada_en,
     )
 

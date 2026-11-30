@@ -61,6 +61,11 @@ class AlertaTermica:
     # cuando el riesgo lleva la ventana de normalización completa en Normal;
     # cualquier lectura no normal la reinicia (None = no está normalizándose).
     normalizacion_desde: datetime | None = None
+    # Migración 0049: qué abrió el episodio cuando no fue el motor de riesgo
+    # habitual. `proximidad_limite` = aviso temprano determinista (temperatura
+    # en rango pero a ALERTA_PROXIMIDAD_MARGEN_C de un límite). None = regla
+    # 2-8 °C o clase del modelo, como hasta ahora.
+    origen: str | None = None
     # HU-38 esc. 3 (no persistido): hora de captura de la lectura inicial,
     # la que ancla la alerta en el periodo de un reporte. La llenan las
     # consultas del reporte; None en el resto.

@@ -81,6 +81,7 @@ async def ingestar_lectura(
         audit_log_repository=SQLAlchemyAuditLogRepository(session),
         ventana_normalizacion_alerta_minutos=settings.alerta_ventana_normalizacion_minutos,
         minutos_normales_preventiva=settings.alerta_preventiva_minutos_normales,
+        margen_proximidad_c=settings.alerta_proximidad_margen_c,
         antiguedad_maxima_horas=settings.lectura_antiguedad_max_horas,
         ia_legado_modo=modo_legado,
         ia_timeout_s=settings.ia_inferencia_timeout_s,

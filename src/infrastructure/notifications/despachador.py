@@ -21,6 +21,9 @@ Flujo (D2 de la especificación):
         4. transporte.enviar()
         5. éxito → notificada_en + NOTIFICACION_ENVIADA
            fallo → intentos + NOTIFICACION_FALLIDA, y reintento con espera
+        6. alerta térmica (crítica o preventiva): un correo más por cada copia de
+           EMAIL_DESTINOS_COPIA (sin repetir al principal), cada uno con su
+           fila de auditoría y sus intentos en `notificaciones_copia`
 
 Garantías:
 
@@ -32,6 +35,8 @@ Garantías:
   normalización (mismo id de alerta).
 - **Fallos visibles.** Cada intento queda en `audit_logs` y en la cadena del
   dispositivo; un aviso que no salió no pasa por enviado.
+- **Un destinatario no frena a otro.** El principal y cada copia se envían y
+  auditan por separado; el reintento solo vuelve a intentar a quien falló.
 
 Una sola instancia por proceso (D1): se crea en el lifespan de FastAPI.
 """
@@ -41,18 +46,24 @@ import logging
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from uuid import UUID
 
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from src.application.use_cases.auditar_accion_critica import AuditarAccionCriticaUseCase
 from src.application.use_cases.generar_alerta import AvisoExcursion
 from src.application.use_cases.vigilar_sin_datos import AvisoSinDatos
+from src.domain.entities.alerta_termica import AlertaTermica
 from src.infrastructure.config import Settings
 from src.infrastructure.database.repositories.alerta_repository import SQLAlchemyAlertaRepository
 from src.infrastructure.database.repositories.audit_log_repository import SQLAlchemyAuditLogRepository
 from src.infrastructure.database.repositories.device_repository import SQLAlchemyDeviceRepository
 from src.infrastructure.database.repositories.incidente_repository import SQLAlchemyIncidenteRepository
 from src.infrastructure.database.repositories.lectura_repository import SQLAlchemyLecturaRepository
+from src.infrastructure.database.repositories.notificacion_copia_repository import (
+    SQLAlchemyNotificacionCopiaRepository,
+    huella_correo,
+)
 from src.infrastructure.database.repositories.trazabilidad_repository import (
     SQLAlchemyTrazabilidadRepository,
 )
@@ -67,7 +78,7 @@ from src.infrastructure.notifications.transporte_email import (
     TransporteEmail,
     construir_transporte,
 )
-from src.infrastructure.security.privacidad import enmascarar_emails
+from src.infrastructure.security.privacidad import enmascarar_email, enmascarar_emails
 
 logger = logging.getLogger("infrastructure.notificaciones.despachador")
 
@@ -89,8 +100,12 @@ MOTIVO_TRANSPORTE_DESHABILITADO = "transporte_deshabilitado"
 
 @dataclass(frozen=True, slots=True)
 class ResultadoEnvio:
+    # `estado` e `intentos` son del destinatario principal (responsable o respaldo).
     estado: str  # enviado | fallido | ya_notificado | sin_destinatario | alerta_inexistente | deshabilitado
     intentos: int = 0
+    # HU-52/HU-53: copias de EMAIL_DESTINOS_COPIA intentadas en esta pasada.
+    copias_enviadas: int = 0
+    copias_fallidas: int = 0
 
 
 class DespachadorNotificaciones:
@@ -166,9 +181,17 @@ class DespachadorNotificaciones:
     async def recuperar_pendientes(self) -> int:
         desde = datetime.now(tz=timezone.utc) - VENTANA_RECUPERACION
         async with self._session_factory() as session:
-            alertas = await SQLAlchemyAlertaRepository(session).listar_pendientes_de_notificar(
-                desde, self._max_intentos
-            )
+            repositorio = SQLAlchemyAlertaRepository(session)
+            alertas = await repositorio.listar_pendientes_de_notificar(desde, self._max_intentos)
+            # HU-52/HU-53: también las que solo deben alguna copia (el principal ya avisado).
+            ya_incluidas = {alerta.id for alerta in alertas}
+            alertas += [
+                alerta
+                for alerta in await repositorio.listar_con_copias_pendientes(
+                    desde, self._max_intentos, [huella_correo(c) for c in self._settings.correo_destinos_copia]
+                )
+                if alerta.id not in ya_incluidas
+            ]
             lecturas = SQLAlchemyLecturaRepository(session)
             avisos: list[AvisoExcursion | AvisoSinDatos] = []
             for alerta in alertas:
@@ -218,7 +241,12 @@ class DespachadorNotificaciones:
     # ── Un intento ────────────────────────────────────────────────────────
     async def procesar(self, aviso: AvisoExcursion | AvisoSinDatos) -> ResultadoEnvio:
         """Un intento de envío del correo, con su auditoría. Público para que
-        las pruebas lo ejerciten sin depender de la cola."""
+        las pruebas lo ejerciten sin depender de la cola.
+
+        HU-52/HU-53: en una alerta térmica (crítica o preventiva), además del
+        principal se envía una copia a cada dirección de EMAIL_DESTINOS_COPIA. Cada destinatario
+        lleva sus propios intentos: el reintento solo vuelve a intentar a quien
+        falló, y el fallo de uno no impide el envío a los demás."""
         if isinstance(aviso, AvisoSinDatos):
             return await self._procesar_sin_datos(aviso)
         async with self._session_factory() as session:
@@ -226,15 +254,30 @@ class DespachadorNotificaciones:
             alerta = await alertas.obtener_por_id(aviso.alerta_id)
             if alerta is None:
                 return ResultadoEnvio("alerta_inexistente")
-            if alerta.notificada_en is not None:
-                return ResultadoEnvio("ya_notificado", alerta.notificacion_intentos)
-            if alerta.notificacion_intentos >= self._max_intentos:
+            principal_pendiente = alerta.notificada_en is None and alerta.notificacion_intentos < self._max_intentos
+
+            dispositivo: dict | None = None
+            copias_repo = SQLAlchemyNotificacionCopiaRepository(session)
+            copias: list[tuple[str, str]] = []
+            copias_registradas = False
+            if self._lleva_copias(aviso):
+                dispositivo = await SQLAlchemyDeviceRepository(session).obtener(aviso.device_id) or {}
+                copias, copias_registradas = await self._copias_pendientes(
+                    copias_repo, aviso.alerta_id, self._destinatario_principal(dispositivo)
+                )
+            if not principal_pendiente and not copias:
+                if alerta.notificada_en is not None:
+                    return ResultadoEnvio("ya_notificado", alerta.notificacion_intentos)
                 return ResultadoEnvio("fallido", alerta.notificacion_intentos)
 
-            dispositivo = await SQLAlchemyDeviceRepository(session).obtener(aviso.device_id) or {}
+            if dispositivo is None:
+                dispositivo = await SQLAlchemyDeviceRepository(session).obtener(aviso.device_id) or {}
             trazabilidad = SQLAlchemyTrazabilidadRepository(session)
             auditoria = AuditarAccionCriticaUseCase(SQLAlchemyAuditLogRepository(session), trazabilidad)
-            primer_intento = alerta.notificacion_intentos == 0
+            # Telegram, una sola vez por episodio: no en el reintento de una copia.
+            primer_intento = (
+                alerta.notificacion_intentos == 0 and alerta.notificada_en is None and not copias_registradas
+            )
             # Telegram es para la excursión real; el aviso preventivo va solo por correo.
             if primer_intento and not aviso.es_preventivo:
                 await self._avisar_por_canales_opcionales(aviso, dispositivo, auditoria)
@@ -244,67 +287,189 @@ class DespachadorNotificaciones:
                 await session.commit()
                 return ResultadoEnvio("deshabilitado")
 
-            destinatario = dispositivo.get("responsable_email") or self._settings.correo_destino_respaldo
-            if not destinatario:
-                await self._auditar(auditoria, "NOTIFICACION_SIN_DESTINATARIO", aviso, {})
+            if copias:
+                # Se registran como debidas antes de enviar: si el proceso muere
+                # a mitad, el barrido del arranque las recupera.
+                await copias_repo.asegurar(aviso.alerta_id, [huella for _, huella in copias])
                 await session.commit()
-                return ResultadoEnvio("sin_destinatario")
 
-            componer = componer_correo_preventivo if aviso.es_preventivo else componer_correo_excursion
-            mensaje = componer(
-                aviso,
-                remitente=self._settings.correo_remitente,
-                destinatario=destinatario,
-                frontend_url=self._settings.frontend_url,
-                dispositivo=dispositivo,
-            )
-            try:
-                await self._transporte.enviar(mensaje)
-            except Exception as exc:
-                # Orden de bloqueos de la ingesta (HU-25): cadena del equipo y
-                # después la fila de la alerta. Se toma tras el envío, para no
-                # retener la cadena mientras responde el proveedor de correo.
-                await trazabilidad.bloquear_cadena(aviso.device_id)
-                intentos = await alertas.registrar_intento_fallido(aviso.alerta_id)
-                await self._auditar(
-                    auditoria,
-                    "NOTIFICACION_FALLIDA",
-                    aviso,
-                    {
-                        "destinatario": enmascarar_emails(destinatario),
-                        "intento": intentos,
-                        "error": str(exc)[:200] if isinstance(exc, ErrorEnvioCorreo) else type(exc).__name__,
-                    },
+            reintentar_tras: list[int] = []
+            if principal_pendiente:
+                resultado = await self._enviar_principal(session, alertas, alerta, aviso, dispositivo, auditoria, trazabilidad)
+                if resultado.estado == "fallido" and resultado.intentos < self._max_intentos:
+                    reintentar_tras.append(resultado.intentos)
+            elif alerta.notificada_en is not None:
+                resultado = ResultadoEnvio("ya_notificado", alerta.notificacion_intentos)
+            else:
+                resultado = ResultadoEnvio("fallido", alerta.notificacion_intentos)
+
+            enviadas = fallidas = 0
+            for correo, huella in copias:
+                intento_fallido = await self._enviar_copia(
+                    session, copias_repo, aviso, correo, huella, dispositivo, auditoria, trazabilidad
                 )
-                await session.commit()
-                logger.warning("Aviso de %s no enviado (intento %d): %s", aviso.device_id, intentos, exc)
-                if intentos < self._max_intentos:
-                    self._programar_reintento(aviso, intentos)
-                return ResultadoEnvio("fallido", intentos)
+                if intento_fallido is None:
+                    enviadas += 1
+                    continue
+                fallidas += 1
+                if intento_fallido < self._max_intentos:
+                    reintentar_tras.append(intento_fallido)
 
-            ahora = datetime.now(tz=timezone.utc)
+            if reintentar_tras:
+                self._programar_reintento(aviso, min(reintentar_tras))
+            return ResultadoEnvio(resultado.estado, resultado.intentos, enviadas, fallidas)
+
+    def _destinatario_principal(self, dispositivo: dict) -> str:
+        return dispositivo.get("responsable_email") or self._settings.correo_destino_respaldo
+
+    def _lleva_copias(self, aviso: AvisoExcursion) -> bool:
+        """HU-52/HU-53: la copia acompaña a todo correo de alerta térmica, crítica
+        o preventiva. Los incidentes (SIN_DATOS, HU-44) no pasan por aquí."""
+        return bool(self._settings.correo_destinos_copia)
+
+    async def _copias_pendientes(
+        self, copias_repo: SQLAlchemyNotificacionCopiaRepository, alerta_id: UUID, principal: str
+    ) -> tuple[list[tuple[str, str]], bool]:
+        """Copias (correo, huella) que aún se deben y si la alerta ya tenía
+        alguna registrada. Una copia igual al principal (sin distinguir
+        mayúsculas; el respaldo puede ser una lista) no se envía dos veces."""
+        principales = {c.strip().casefold() for c in principal.split(",") if c.strip()}
+        estado = await copias_repo.estado(alerta_id)
+        pendientes = []
+        for correo in self._settings.correo_destinos_copia:
+            if correo.casefold() in principales:
+                continue
+            huella = huella_correo(correo)
+            fila = estado.get(huella)
+            if fila is None or (fila.enviada_en is None and fila.intentos < self._max_intentos):
+                pendientes.append((correo, huella))
+        return pendientes, bool(estado)
+
+    @staticmethod
+    def _latencia(aviso: AvisoExcursion, ahora: datetime) -> float | None:
+        if aviso.received_at is None:
+            return None
+        recibido = aviso.received_at
+        if recibido.tzinfo is None:
+            recibido = recibido.replace(tzinfo=timezone.utc)
+        return round((ahora - recibido).total_seconds(), 1)
+
+    @staticmethod
+    def _error(exc: Exception) -> str:
+        return str(exc)[:200] if isinstance(exc, ErrorEnvioCorreo) else type(exc).__name__
+
+    def _componer(self, aviso: AvisoExcursion, destinatario: str, dispositivo: dict):
+        componer = componer_correo_preventivo if aviso.es_preventivo else componer_correo_excursion
+        return componer(
+            aviso,
+            remitente=self._settings.correo_remitente,
+            destinatario=destinatario,
+            frontend_url=self._settings.frontend_url,
+            dispositivo=dispositivo,
+        )
+
+    async def _enviar_principal(
+        self,
+        session: AsyncSession,
+        alertas: SQLAlchemyAlertaRepository,
+        alerta: AlertaTermica,
+        aviso: AvisoExcursion,
+        dispositivo: dict,
+        auditoria: AuditarAccionCriticaUseCase,
+        trazabilidad: SQLAlchemyTrazabilidadRepository,
+    ) -> ResultadoEnvio:
+        """Responsable del dispositivo o, sin él, el respaldo: deja la marca de
+        la alerta (`notificada_en` / `notificacion_intentos`)."""
+        destinatario = self._destinatario_principal(dispositivo)
+        if not destinatario:
+            await self._auditar(auditoria, "NOTIFICACION_SIN_DESTINATARIO", aviso, {})
+            await session.commit()
+            return ResultadoEnvio("sin_destinatario")
+
+        mensaje = self._componer(aviso, destinatario, dispositivo)
+        try:
+            await self._transporte.enviar(mensaje)
+        except Exception as exc:
+            # Orden de bloqueos de la ingesta (HU-25): cadena del equipo y
+            # después la fila de la alerta. Se toma tras el envío, para no
+            # retener la cadena mientras responde el proveedor de correo.
             await trazabilidad.bloquear_cadena(aviso.device_id)
-            await alertas.marcar_notificada(aviso.alerta_id, ahora)
-            latencia = None
-            if aviso.received_at is not None:
-                recibido = aviso.received_at
-                if recibido.tzinfo is None:
-                    recibido = recibido.replace(tzinfo=timezone.utc)
-                latencia = round((ahora - recibido).total_seconds(), 1)
+            intentos = await alertas.registrar_intento_fallido(aviso.alerta_id)
             await self._auditar(
                 auditoria,
-                "NOTIFICACION_ENVIADA",
+                "NOTIFICACION_FALLIDA",
                 aviso,
-                {
-                    "destinatario": enmascarar_emails(destinatario),
-                    "latencia_s": latencia,
-                    "diferida": aviso.diferida,
-                    "intento": alerta.notificacion_intentos + 1,
-                },
+                {"destinatario": enmascarar_emails(destinatario), "intento": intentos, "error": self._error(exc)},
             )
             await session.commit()
-            logger.info("Aviso por correo enviado para %s (alerta %s)", aviso.device_id, aviso.alerta_id)
-            return ResultadoEnvio("enviado", alerta.notificacion_intentos + 1)
+            logger.warning("Aviso de %s no enviado (intento %d): %s", aviso.device_id, intentos, exc)
+            return ResultadoEnvio("fallido", intentos)
+
+        ahora = datetime.now(tz=timezone.utc)
+        await trazabilidad.bloquear_cadena(aviso.device_id)
+        await alertas.marcar_notificada(aviso.alerta_id, ahora)
+        await self._auditar(
+            auditoria,
+            "NOTIFICACION_ENVIADA",
+            aviso,
+            {
+                "destinatario": enmascarar_emails(destinatario),
+                "latencia_s": self._latencia(aviso, ahora),
+                "diferida": aviso.diferida,
+                "intento": alerta.notificacion_intentos + 1,
+            },
+        )
+        await session.commit()
+        logger.info("Aviso por correo enviado para %s (alerta %s)", aviso.device_id, aviso.alerta_id)
+        return ResultadoEnvio("enviado", alerta.notificacion_intentos + 1)
+
+    async def _enviar_copia(
+        self,
+        session: AsyncSession,
+        copias_repo: SQLAlchemyNotificacionCopiaRepository,
+        aviso: AvisoExcursion,
+        correo: str,
+        huella: str,
+        dispositivo: dict,
+        auditoria: AuditarAccionCriticaUseCase,
+        trazabilidad: SQLAlchemyTrazabilidadRepository,
+    ) -> int | None:
+        """Una copia de EMAIL_DESTINOS_COPIA. None si salió; si no, el número
+        del intento fallido. Nunca lanza por un fallo del proveedor."""
+        mensaje = self._componer(aviso, correo, dispositivo)
+        try:
+            await self._transporte.enviar(mensaje)
+        except Exception as exc:
+            await trazabilidad.bloquear_cadena(aviso.device_id)  # mismo orden que la ingesta
+            intentos = await copias_repo.registrar_intento_fallido(aviso.alerta_id, huella)
+            await self._auditar(
+                auditoria,
+                "NOTIFICACION_FALLIDA",
+                aviso,
+                {"destinatario": enmascarar_email(correo), "copia": True, "intento": intentos, "error": self._error(exc)},
+            )
+            await session.commit()
+            logger.warning("Copia del aviso de %s no enviada (intento %d): %s", aviso.device_id, intentos, exc)
+            return intentos
+
+        ahora = datetime.now(tz=timezone.utc)
+        await trazabilidad.bloquear_cadena(aviso.device_id)
+        intento = await copias_repo.marcar_enviada(aviso.alerta_id, huella, ahora)
+        await self._auditar(
+            auditoria,
+            "NOTIFICACION_ENVIADA",
+            aviso,
+            {
+                "destinatario": enmascarar_email(correo),
+                "copia": True,
+                "latencia_s": self._latencia(aviso, ahora),
+                "diferida": aviso.diferida,
+                "intento": intento,
+            },
+        )
+        await session.commit()
+        logger.info("Copia del aviso por correo enviada para %s (alerta %s)", aviso.device_id, aviso.alerta_id)
+        return None
 
     async def _procesar_sin_datos(self, aviso: AvisoSinDatos) -> ResultadoEnvio:
         """HU-54: mismo flujo que una excursión, sobre `incidentes_operativos`."""
