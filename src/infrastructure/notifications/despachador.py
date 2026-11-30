@@ -21,7 +21,7 @@ Flujo (D2 de la especificación):
         4. transporte.enviar()
         5. éxito → notificada_en + NOTIFICACION_ENVIADA
            fallo → intentos + NOTIFICACION_FALLIDA, y reintento con espera
-        6. excursión crítica: un correo más por cada copia de
+        6. alerta térmica (crítica o preventiva): un correo más por cada copia de
            EMAIL_DESTINOS_COPIA (sin repetir al principal), cada uno con su
            fila de auditoría y sus intentos en `notificaciones_copia`
 
@@ -243,8 +243,8 @@ class DespachadorNotificaciones:
         """Un intento de envío del correo, con su auditoría. Público para que
         las pruebas lo ejerciten sin depender de la cola.
 
-        HU-52/HU-53: en una excursión crítica, además del principal se envía
-        una copia a cada dirección de EMAIL_DESTINOS_COPIA. Cada destinatario
+        HU-52/HU-53: en una alerta térmica (crítica o preventiva), además del
+        principal se envía una copia a cada dirección de EMAIL_DESTINOS_COPIA. Cada destinatario
         lleva sus propios intentos: el reintento solo vuelve a intentar a quien
         falló, y el fallo de uno no impide el envío a los demás."""
         if isinstance(aviso, AvisoSinDatos):
@@ -323,8 +323,9 @@ class DespachadorNotificaciones:
         return dispositivo.get("responsable_email") or self._settings.correo_destino_respaldo
 
     def _lleva_copias(self, aviso: AvisoExcursion) -> bool:
-        """HU-52/HU-53: la copia acompaña al correo de excursión crítica, no al preventivo."""
-        return not aviso.es_preventivo and bool(self._settings.correo_destinos_copia)
+        """HU-52/HU-53: la copia acompaña a todo correo de alerta térmica, crítica
+        o preventiva. Los incidentes (SIN_DATOS, HU-44) no pasan por aquí."""
+        return bool(self._settings.correo_destinos_copia)
 
     async def _copias_pendientes(
         self, copias_repo: SQLAlchemyNotificacionCopiaRepository, alerta_id: UUID, principal: str

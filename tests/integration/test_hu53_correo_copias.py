@@ -1,7 +1,7 @@
 """HU-52/HU-53: copias fijas del correo de excursión crítica (EMAIL_DESTINOS_COPIA).
 
 Cada correo de excursión crítica va al responsable del dispositivo (o al
-respaldo) Y a cada dirección de copia. Cada destinatario es un envío propio:
+respaldo) Y a cada dirección de copia; el aviso preventivo también. Cada destinatario es un envío propio:
 su fila NOTIFICACION_ENVIADA / NOTIFICACION_FALLIDA (correo enmascarado), sus
 intentos y sus reintentos. El fallo de uno no frena a los demás.
 
@@ -9,15 +9,22 @@ Mismo camino real que test_hu53_notificacion (consumidor MQTT → COMMIT → col
 → despachador), con un transporte espía que puede fallar por destinatario."""
 
 import dataclasses
+from datetime import datetime, timezone
 
 import pytest
 import pytest_asyncio
 from sqlalchemy import select, text
 
+from src.application.use_cases.auditar_accion_critica import AuditarAccionCriticaUseCase
+from src.application.use_cases.incidentes_lectura import abrir_incidente
+from src.domain.repositories.i_incidente_repository import TIPO_SENSOR_FAULT
 from src.domain.value_objects.nivel_riesgo import NivelRiesgo
 from src.infrastructure.config import Settings
 from src.infrastructure.database.models import AuditLogModel
+from src.infrastructure.database.repositories.audit_log_repository import SQLAlchemyAuditLogRepository
 from src.infrastructure.database.repositories.device_repository import SQLAlchemyDeviceRepository
+from src.infrastructure.database.repositories.incidente_repository import SQLAlchemyIncidenteRepository
+from src.infrastructure.database.repositories.trazabilidad_repository import SQLAlchemyTrazabilidadRepository
 from src.infrastructure.notifications.despachador import DespachadorNotificaciones
 from src.infrastructure.notifications.transporte_email import ErrorEnvioCorreo
 from src.interface import main
@@ -219,17 +226,43 @@ async def test_sin_destinatario_principal_las_copias_igual_salen(entorno):
     assert len(await _acciones(entorno, "NOTIFICACION_SIN_DESTINATARIO")) == 1
 
 
-async def test_el_aviso_preventivo_no_lleva_copias(entorno):
-    """La copia es para la excursión crítica (HU-52/HU-53), no para el aviso preventivo."""
+async def test_el_aviso_preventivo_tambien_lleva_copias(entorno):
+    """El dueño del producto quiere a ambos avisados en todos los casos: el
+    aviso preventivo («a punto de salir del rango») va también a las copias."""
     await _con_responsable(entorno)
     transporte = _TransporteSelectivo()
     despachador = _despachador(entorno, transporte)
     aviso = dataclasses.replace(await _excursion(despachador), nivel=NivelRiesgo.RIESGO_PREVENTIVO)
 
-    await despachador.procesar(aviso)
+    resultado = await despachador.procesar(aviso)
 
+    assert resultado.copias_enviadas == 2
+    assert transporte.destinatarios == [RESPONSABLE, "jefa@example.com", "calidad@example.com"]
+    assert {m.asunto for m in transporte.enviados} == {transporte.enviados[0].asunto}
+    assert transporte.enviados[0].asunto.startswith("Riesgo preventivo")
+    enviados = _por_destinatario(await _acciones(entorno, "NOTIFICACION_ENVIADA"))
+    assert enviados["j***@example.com"][0]["copia"] is True
+
+
+async def test_el_aviso_de_incidente_sin_datos_no_lleva_copias(entorno):
+    """SIN_DATOS / HU-44 se quedan como estaban: solo el principal."""
+    await _con_responsable(entorno)
+    async with entorno() as session:
+        cambio = await abrir_incidente(
+            SQLAlchemyIncidenteRepository(session),
+            AuditarAccionCriticaUseCase(
+                SQLAlchemyAuditLogRepository(session), SQLAlchemyTrazabilidadRepository(session)
+            ),
+            DEVICE_ID, TIPO_SENSOR_FAULT, datetime.now(tz=timezone.utc), {"lecturas_seguidas": 2},
+        )
+        await session.commit()
+    transporte = _TransporteSelectivo()
+    despachador = _despachador(entorno, transporte)
+
+    resultado = await despachador.procesar(cambio[1])
+
+    assert resultado.estado == "enviado"
     assert transporte.destinatarios == [RESPONSABLE]
-    assert await _filas_copia(entorno) == 0
 
 
 # ── Fallos aislados por destinatario ─────────────────────────────────────

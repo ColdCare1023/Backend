@@ -464,7 +464,7 @@ class ThermalAlertModel(Base):
 
 class NotificacionCopiaModel(Base):
     """HU-52/HU-53 (migración 0048): entrega de cada copia fija del correo de
-    excursión crítica (EMAIL_DESTINOS_COPIA), con sus propios intentos.
+    alerta térmica, crítica o preventiva (EMAIL_DESTINOS_COPIA), con sus propios intentos.
 
     El destinatario principal (responsable o respaldo) sigue en
     `thermal_alerts.notificada_en` / `notificacion_intentos`. Aquí no se guarda

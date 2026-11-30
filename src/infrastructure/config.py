@@ -278,7 +278,8 @@ class Settings(BaseSettings):
     # Destinatario cuando el dispositivo no tiene `responsable_email` propio.
     email_destino_respaldo: str = ""
     # HU-52/HU-53: destinatarios fijos (separados por coma) que reciben copia de
-    # cada correo de excursión crítica, además del responsable o del respaldo.
+    # cada correo de alerta térmica (excursión crítica o riesgo preventivo),
+    # además del responsable o del respaldo.
     # Cada uno es un envío propio, con su fila de auditoría y sus reintentos.
     email_destinos_copia: str = ""
     email_api_url: str = _URL_API_RESEND
