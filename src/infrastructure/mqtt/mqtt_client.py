@@ -59,6 +59,9 @@ class EstadoConexionMQTT:
     sesiones_establecidas: int = 0
     # Duración (s) de la última sesión que conectó y ya terminó.
     ultima_sesion_s: float | None = None
+    # HU-12 esc. 2: mensajes descartados desde el arranque porque la cola de su
+    # equipo estaba llena (ver `consumir_mensajes`).
+    descartados_cola_llena: int = 0
     _conectado_en: float | None = None
 
     def marcar(self, conectado: bool) -> None:
@@ -139,11 +142,28 @@ def _clave_dispositivo(topic: str) -> str:
 
 async def consumir_mensajes(client: aiomqtt.Client, manejador: MensajeHandler) -> None:
     """HU-12 esc. 2: una cola por equipo. Los mensajes de un mismo nodo conservan
-    su orden (FIFO, HU-07) y un equipo lento no retrasa a los demás. Cada cola es
-    acotada: si se llena, la lectura del broker espera en vez de crecer sin límite.
+    su orden (FIFO, HU-07) y un equipo lento no retrasa a los demás.
+
+    Cada cola es acotada y el reparto NUNCA espera: si la cola de un equipo está
+    llena, ese mensaje se descarta y se registra, sin acuse lógico. Antes el
+    despachador esperaba en `put()` y, con una sola cola llena, dejaba de
+    repartir los mensajes de TODOS los equipos (bloqueo de cabeza de línea).
+    Esperar tampoco acotaba la memoria: aiomqtt ya envió el PUBACK al broker y
+    sigue acumulando lo entrante en su propia cola, que no tiene tope.
+
+    Descartar no pierde lecturas: el nodo solo libera un registro de LittleFS
+    con el ACK lógico `committed`/`duplicate` (HU-07/HU-11), así que lo
+    reenvía. Lo aceptado de un equipo se procesa en orden de llegada; el
+    reenvío de un descartado llega después, como cualquier reintento.
+
+    Pasados MAX_COLAS_DISPOSITIVO equipos en la sesión, los nuevos comparten
+    una única cola: se atienden en serie entre ellos (uno lento retrasa al
+    resto de ese grupo, no a los equipos con cola propia) y comparten también
+    su capacidad y su descarte.
     """
     colas: dict[str, asyncio.Queue] = {}
     trabajadores: list[asyncio.Task] = []
+    descartes_por_equipo: dict[str, int] = {}
 
     async def trabajar(cola: asyncio.Queue) -> None:
         while True:
@@ -156,13 +176,17 @@ async def consumir_mensajes(client: aiomqtt.Client, manejador: MensajeHandler) -
     try:
         # En aiomqtt 2.x `messages` es una propiedad, no un método.
         async for message in client.messages:
-            clave = _clave_dispositivo(str(message.topic))
+            equipo = _clave_dispositivo(str(message.topic))
+            clave = equipo
             if clave not in colas and len(colas) >= MAX_COLAS_DISPOSITIVO:
                 clave = ""  # topología inesperada: comparten una cola, no crecen sin tope
             if clave not in colas:
                 colas[clave] = asyncio.Queue(maxsize=CAPACIDAD_COLA_DISPOSITIVO)
                 trabajadores.append(asyncio.create_task(trabajar(colas[clave])))
-            await colas[clave].put(message)
+            try:
+                colas[clave].put_nowait(message)
+            except asyncio.QueueFull:
+                _registrar_descarte(equipo, clave, message, descartes_por_equipo)
         await _vaciar(colas)
     except aiomqtt.MqttError:
         # La sesión cayó: lo ya recibido se termina de persistir antes de reconectar.
@@ -172,6 +196,25 @@ async def consumir_mensajes(client: aiomqtt.Client, manejador: MensajeHandler) -
         for tarea in trabajadores:
             tarea.cancel()
         await asyncio.gather(*trabajadores, return_exceptions=True)
+
+
+def _registrar_descarte(equipo: str, clave: str, message: aiomqtt.Message, descartes: dict[str, int]) -> None:
+    """HU-12 esc. 2: deja constancia de cada mensaje descartado por cola llena.
+    El contador por cola es de la sesión y usa las mismas claves que las colas
+    (la compartida es ""), así que no crece sin tope; el total desde el
+    arranque queda en ESTADO_CONEXION."""
+    descartes[clave] = descartes.get(clave, 0) + 1
+    ESTADO_CONEXION.descartados_cola_llena += 1
+    logger.warning(
+        "Cola MQTT %s llena (%d); mensaje de %s en topic %s descartado sin acuse, el nodo lo reenviará "
+        "(descartes de esa cola en la sesión: %d; total desde el arranque: %d).",
+        "propia" if clave else "compartida",
+        CAPACIDAD_COLA_DISPOSITIVO,
+        equipo or "<sin device_id>",
+        message.topic,
+        descartes[clave],
+        ESTADO_CONEXION.descartados_cola_llena,
+    )
 
 
 async def _vaciar(colas: dict[str, asyncio.Queue]) -> None:
