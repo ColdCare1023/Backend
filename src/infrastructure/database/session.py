@@ -31,16 +31,29 @@ async def get_session() -> AsyncGenerator[AsyncSession, None]:
 # admitir más conexiones (53300 too_many_connections).
 _SQLSTATE_BD_NO_DISPONIBLE = ("57P01", "57P02", "57P03", "53300")
 
+# Mensajes de los drivers cuando la conexión se perdió y el error no trae
+# SQLSTATE (asyncpg: «connection is closed», el mismo indicio que usa
+# SQLAlchemy para detectar la desconexión; psycopg: «server closed the
+# connection unexpectedly»).
+_MENSAJES_CONEXION_PERDIDA = (
+    "connection is closed",
+    "connection was closed",
+    "server closed the connection",
+    "could not connect to server",
+    "connection refused",
+)
+
 
 def es_bd_inaccesible(exc: BaseException) -> bool:
     """D4: True si `exc` dice que la base de datos no responde (detenida,
-    rechazando conexiones, reiniciándose o con la conexión cortada), no que la
-    consulta o el código estén mal.
+    rechazando conexiones, reiniciándose, saturada o con la conexión cortada),
+    no que la consulta o el código estén mal.
 
     Con PostgreSQL detenido, asyncpg lanza `ConnectionRefusedError` sin
     envolver (es un OSError); un corte a mitad de consulta llega como
-    `InterfaceError`/`OperationalError` o como DBAPIError con la conexión
-    invalidada; un servidor que arranca, con SQLSTATE 57P03. Con PostgreSQL
+    DBAPIError con la conexión invalidada, con SQLSTATE 08xxx o como
+    `InterfaceError`/`OperationalError` cuyo mensaje dice que la conexión se
+    perdió; un servidor que arranca, con SQLSTATE 57P03. Con PostgreSQL
     colgado (acepta TCP pero no responde) las conexiones pendientes agotan el
     pool y la siguiente petición recibe el TimeoutError de SQLAlchemy, que no
     es un OSError ni un DBAPIError."""
@@ -48,11 +61,16 @@ def es_bd_inaccesible(exc: BaseException) -> bool:
         return True
     if isinstance(exc, TimeoutDelPool):  # «QueuePool limit … reached»
         return True
-    if isinstance(exc, (OperationalError, InterfaceError)):
-        return True
     if isinstance(exc, DBAPIError):
         if exc.connection_invalidated:
             return True
         sqlstate = getattr(exc.orig, "sqlstate", None) or getattr(exc.orig, "pgcode", None) or ""
-        return sqlstate.startswith("08") or sqlstate in _SQLSTATE_BD_NO_DISPONIBLE
+        if sqlstate.startswith("08") or sqlstate in _SQLSTATE_BD_NO_DISPONIBLE:
+            return True
+        # InterfaceError/OperationalError no bastan por sí solos: asyncpg usa
+        # InterfaceError también para errores de programación con la conexión
+        # sana («another operation is in progress»), y esos son un 500.
+        if isinstance(exc, (OperationalError, InterfaceError)):
+            mensaje = str(exc.orig).lower()
+            return any(indicio in mensaje for indicio in _MENSAJES_CONEXION_PERDIDA)
     return False

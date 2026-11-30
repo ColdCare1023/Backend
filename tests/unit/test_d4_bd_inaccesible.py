@@ -39,6 +39,8 @@ class _ErrorDbapi(Exception):
         TimeoutDelPool("QueuePool limit of size 5 overflow 10 reached, connection timed out, timeout 30.00"),
         # asyncpg.TooManyConnectionsError: el servidor no admite más conexiones.
         DBAPIError("SELECT 1", {}, _ErrorDbapi("53300")),
+        InterfaceError("SELECT 1", {}, _ErrorDbapi("08003")),  # connection_does_not_exist
+        InterfaceError("SELECT 1", {}, Exception("x"), connection_invalidated=True),
     ],
 )
 def test_errores_de_conexion_cuentan_como_bd_inaccesible(exc):
@@ -53,6 +55,12 @@ def test_errores_de_conexion_cuentan_como_bd_inaccesible(exc):
         IntegrityError("INSERT", {}, _ErrorDbapi("23505")),
         ProgrammingError("SELECT", {}, _ErrorDbapi("42P01")),  # tabla inexistente
         DBAPIError("SELECT 1", {}, _ErrorDbapi(None)),
+        # asyncpg.InterfaceError de programación (una sesión compartida entre
+        # tareas), con la conexión sana: no es la BD caída, es un 500.
+        InterfaceError(
+            "SELECT 1", {}, Exception("cannot perform operation: another operation is in progress")
+        ),
+        OperationalError("SELECT 1", {}, _ErrorDbapi("57014")),  # query_canceled (statement_timeout)
     ],
 )
 def test_otros_errores_no_cuentan_como_bd_inaccesible(exc):
