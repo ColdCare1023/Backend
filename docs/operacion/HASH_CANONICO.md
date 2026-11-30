@@ -203,10 +203,13 @@ como «íntegra» a secas.
 **completa** de una cadena como v1/v2, sin dejar ningún eslabón v3 y con todas
 sus horas anteriores al corte (o sin corte configurado): no se distingue de
 una cadena legada anterior a BE-007. El `alcance` lo declara en ambos casos.
-Lo acota el corte, que debe ser lo más temprano posible: después de la
-activación de `TRAZABILIDAD_HMAC_KEY` y antes del `timestamp` de cualquier
-eslabón que haya nacido v3. Un corte anterior a eslabones v2 legítimos los
-informaría como rupturas.
+Lo acota el corte, que debe ser **mayor que el `timestamp` máximo de todo
+eslabón v1/v2 legítimo y lo más cercano posible a él**. No sirve tomar como
+referencia el primer eslabón v3: la cadena no está en orden temporal (el
+drenaje del buffer, HU-07, y las lecturas manuales retroactivas encadenan
+eslabones con horas anteriores a otros ya escritos), así que un v3 puede tener
+una hora anterior a la de v2 legítimos. Un corte igual o anterior a la hora de
+un v2 legítimo lo informa como ruptura.
 
 **Creación.** Con clave, todo eslabón nuevo es v3. En producción, o con el
 corte configurado, `RegistrarHashEncadenadoUseCase` rechaza escribir un
@@ -216,10 +219,21 @@ que la verificación informará como degradación: es lo esperado.
 
 **Pendiente (decisión de producto):** la fecha de `TRAZABILIDAD_V3_DESDE` en
 producción no está decidida, y producción sigue sin corte, por lo que
-informará `limitada` en las cadenas con eslabones v2 legados. Para elegirla,
-se puede usar el primer eslabón v3 de cada cadena:
-`SELECT chain_id, min(timestamp) FROM traceability_records WHERE hash_version >= 3 GROUP BY chain_id;`
-y comprobar que ningún eslabón v1/v2 tiene una hora igual o posterior.
+informará `limitada` en las cadenas con eslabones v2 legados. Para elegirla:
+
+1. Hora máxima de los eslabones v1/v2 de cada cadena (el corte es uno solo
+   para todas, así que manda el máximo global):
+   `SELECT chain_id, max(timestamp) FROM traceability_records WHERE hash_version < 3 GROUP BY chain_id;`
+2. Fijar el corte estrictamente por encima de ese máximo global (p. ej. el
+   segundo siguiente), con zona horaria explícita.
+3. **Antes de fijarlo en producción**, verificar con ese corte sobre una copia
+   restaurada de la base (simulacro de restauración de `RESPALDO_RAILWAY.md`, §3) con el backend apuntando a ella: `GET /api/trazabilidad/verificar`
+   en la copia debe devolver, en cada cadena, `proteccion_degradacion =
+   corte_externo` o `no_aplica` y ninguna ruptura `version_hash_tras_corte`.
+   No se prueba directamente en producción: `/verificar` notifica toda ruptura
+   que encuentra (marca la cadena como comprometida y encadena un evento
+   `CORRUPCION_CADENA_DETECTADA`), y en una tabla de solo anexado ese evento
+   no se puede retirar aunque el corte estuviera mal elegido.
 
 ## Gestión de la clave `TRAZABILIDAD_HMAC_KEY`
 
