@@ -200,6 +200,14 @@ async def verificar_integridad_por_dispositivo(
                 str(resultado.primer_lectura_sin_eslabon) if resultado.primer_lectura_sin_eslabon else None
             ),
             "hash_ancla": resultado.hash_ancla,
+            # D3: la constancia (y el reporte BPA que la cita) no queda como
+            # «íntegra» a secas si la protección contra la degradación de
+            # versión es limitada. Claves nuevas: las constancias anteriores
+            # no las llevan y se siguen leyendo igual.
+            "proteccion_degradacion": resultado.proteccion_degradacion.value,
+            "trazabilidad_v3_desde": (
+                resultado.trazabilidad_v3_desde.isoformat() if resultado.trazabilidad_v3_desde else None
+            ),
             "usuario_id": str(usuario.id),
         },
         device_id=device_id,

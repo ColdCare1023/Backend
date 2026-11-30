@@ -491,6 +491,9 @@ class GeneradorReporteBPAPDF:
                     )
                 ]
             )
+            # D3: el límite frente a la degradación de versión de esa verificación.
+            if ultima.get("alcance_degradacion"):
+                contenido.append([Paragraph(f"<i>{_texto(ultima['alcance_degradacion'])}</i>", e["nota"])])
         elif "ultima_verificacion" in veredicto:
             contenido.append(
                 [

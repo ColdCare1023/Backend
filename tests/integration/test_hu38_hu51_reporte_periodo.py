@@ -13,7 +13,10 @@ from sqlalchemy import select
 
 from src.application.use_cases import exportar_reporte_bpa, exportar_reporte_bpa_pdf
 from src.application.use_cases.exportar_reporte_bpa_pdf import ExportarReporteBPAPDFUseCase
-from src.application.use_cases.verificar_integridad_registro import VerificarIntegridadRegistroUseCase
+from src.application.use_cases.verificar_integridad_registro import (
+    ProteccionDegradacion,
+    VerificarIntegridadRegistroUseCase,
+)
 from src.infrastructure.database.models import ThermalAlertModel, ThermalReadingModel
 from src.infrastructure.database.repositories.accion_correctiva_repository import (
     SQLAlchemyAccionCorrectivaRepository,
@@ -211,6 +214,69 @@ async def test_el_reporte_lleva_el_hash_final_completo_y_cita_la_verificacion_de
     assert veredicto["digest_cadena"] in texto
     assert ultima["hash_eslabon"] in texto
     assert "Última verificación por dispositivo y periodo" in texto
+
+
+async def _verificar_y_citar(client, token, db_session_factory) -> dict:
+    desde, hasta = AHORA - timedelta(hours=1), AHORA + timedelta(minutes=1)
+    respuesta = client.get(
+        "/api/trazabilidad/verificar-dispositivo",
+        params={"device_id": DEVICE, "desde": desde.isoformat(), "hasta": hasta.isoformat()},
+        headers=auth_header(token),
+    )
+    assert respuesta.status_code == 200
+    return (await _reporte(db_session_factory, desde, hasta))["veredicto_integridad"]
+
+
+async def test_la_constancia_citada_declara_la_proteccion_limitada_contra_la_degradacion(
+    client, token_tecnico, token_farmaceutico, db_session_factory
+):
+    """D3: sin TRAZABILIDAD_V3_DESDE y con eslabones v2 admitidos, la
+    constancia encadenada (y el PDF que la cita) no queda como «íntegra» a
+    secas: lleva la protección limitada, como la respuesta en vivo."""
+    _ingestar(client, token_tecnico, 5.0, minutos_atras=30)  # sin clave: v2
+
+    veredicto = await _verificar_y_citar(client, token_farmaceutico, db_session_factory)
+
+    ultima = veredicto["ultima_verificacion"]
+    assert ultima["resultado"] == "integra"
+    assert ultima["proteccion_degradacion"] == ProteccionDegradacion.LIMITADA.value
+    assert ultima["trazabilidad_v3_desde"] is None
+    # Sin el alcance de la verificación en vivo: lo que se lee es la constancia.
+    texto = _textos(GeneradorReporteBPAPDF()._seccion_integridad({**veredicto, "alcance": None}))
+    assert "Última verificación por dispositivo y periodo" in texto
+    assert "Protección contra la degradación de versión limitada" in texto
+
+
+async def test_la_constancia_citada_declara_el_corte_externo(
+    client, token_tecnico, token_farmaceutico, db_session_factory, monkeypatch
+):
+    from src.infrastructure.config import get_settings
+
+    _ingestar(client, token_tecnico, 5.0, minutos_atras=30)  # sin clave: v2
+    corte = AHORA + timedelta(days=1)
+    monkeypatch.setattr(get_settings(), "trazabilidad_hmac_key", "k" * 40)
+    monkeypatch.setattr(get_settings(), "trazabilidad_v3_desde", corte)
+
+    veredicto = await _verificar_y_citar(client, token_farmaceutico, db_session_factory)
+
+    ultima = veredicto["ultima_verificacion"]
+    assert ultima["proteccion_degradacion"] == ProteccionDegradacion.CORTE_EXTERNO.value
+    assert datetime.fromisoformat(ultima["trazabilidad_v3_desde"]) == corte
+    texto = _textos(GeneradorReporteBPAPDF()._seccion_integridad({**veredicto, "alcance": None}))
+    assert "Protección contra la degradación de versión limitada" not in texto
+    assert f"TRAZABILIDAD_V3_DESDE = {corte.isoformat()}" in texto
+
+
+def test_una_constancia_anterior_a_d3_se_sigue_citando():
+    """Las constancias ya encadenadas no llevan las claves nuevas."""
+    texto = _textos(GeneradorReporteBPAPDF()._seccion_integridad(
+        {"estado": "integra", "integra": True, "total_registros": 3, "verificado_en": "x", "digest_cadena": "a" * 64,
+         "ultima_verificacion": {"resultado": "integra", "realizada_en": "y", "device_id": DEVICE,
+                                 "desde": "d", "hasta": "h", "total_bloques_verificados": 2,
+                                 "hash_eslabon": "b" * 64}}
+    ))
+    assert "Última verificación por dispositivo y periodo: <b>integra</b>" in texto
+    assert "degradación" not in texto
 
 
 def test_la_seccion_de_integridad_distingue_no_concluida_y_no_sobredeclara():

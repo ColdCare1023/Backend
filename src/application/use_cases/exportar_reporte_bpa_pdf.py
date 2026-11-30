@@ -11,6 +11,9 @@ from src.application.use_cases.exportar_reporte_bpa import (
     listar_detectando_truncamiento,
 )
 from src.application.use_cases.verificar_integridad_registro import (
+    ALCANCE_CORTE_V3,
+    ALCANCE_DEGRADACION_LIMITADA,
+    ProteccionDegradacion,
     VerificarIntegridadRegistroUseCase,
 )
 from src.application.use_cases.vigilar_sin_datos import N_INTERVALOS_SIN_DATOS, umbral_sin_datos
@@ -126,6 +129,17 @@ def _solapa(payload: dict, desde: datetime, hasta: datetime) -> bool:
     except ValueError:
         return False
     return inicio <= hasta and fin >= desde
+
+
+def _alcance_degradacion_constancia(payload: dict) -> str | None:
+    """D3: el límite frente a la degradación de versión que declaró la
+    verificación citada. None si no lo hubo o si la constancia es anterior."""
+    proteccion = payload.get("proteccion_degradacion")
+    if proteccion == ProteccionDegradacion.LIMITADA:
+        return ALCANCE_DEGRADACION_LIMITADA
+    if proteccion == ProteccionDegradacion.CORTE_EXTERNO and payload.get("trazabilidad_v3_desde"):
+        return ALCANCE_CORTE_V3.format(corte=payload["trazabilidad_v3_desde"])
+    return None
 
 
 class ExportarReporteBPAPDFUseCase:
@@ -410,6 +424,10 @@ class ExportarReporteBPAPDFUseCase:
                     "resultado": payload.get("resultado") or ("integra" if payload.get("integra") else "corrupta"),
                     "total_bloques_verificados": payload.get("total_bloques_verificados"),
                     "hash_eslabon": evento.hash_actual,
+                    # D3: ausentes en las constancias anteriores (None).
+                    "proteccion_degradacion": payload.get("proteccion_degradacion"),
+                    "trazabilidad_v3_desde": payload.get("trazabilidad_v3_desde"),
+                    "alcance_degradacion": _alcance_degradacion_constancia(payload),
                 }
             if len(eventos) < VERIFICACIONES_POR_PAGINA:
                 return None
