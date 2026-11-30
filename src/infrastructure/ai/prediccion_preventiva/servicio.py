@@ -10,6 +10,8 @@ Precedencia (docs/ml/06_BACKEND_INTEGRATION.md), evaluada por lectura:
    En modo activo, además, la versión y el SHA-256 configurados deben ser los
    de la versión ACTIVA del registro de la base (HU-16/HU-46): el modelo
    preventivo se gobierna desde ese registro, no solo por variables de entorno.
+3b. Conjunto con puerta y dispositivo sin MC-38 (mc38_status=not_installed)
+   → NO_APLICA_SIN_PUERTA (HU-04 esc. 4): estado explícito, no una falla.
 4. Historial suficiente (ventana de 15 min con cobertura ≥ 80 %, reloj
    sincronizado y, si el conjunto lo usa, el SHT31 en el punto actual) → si
    no, HISTORIAL_INSUFICIENTE con su motivo.
@@ -40,12 +42,14 @@ from src.infrastructure.ai.prediccion_preventiva.configuracion import (
     CALIDAD_FALLO_INFERENCIA,
     CALIDAD_HISTORIAL_INSUFICIENTE,
     CALIDAD_MODELO_NO_DISPONIBLE,
+    CALIDAD_NO_APLICA_SIN_PUERTA,
     CALIDAD_OK,
     CALIDAD_SENSOR_FAULT,
     CONFIGURACION_POR_DEFECTO,
     ESTADO_APROBADO,
     ESTADO_EXPERIMENTAL,
     ESTADO_VALIDADO_OFFLINE,
+    MOTIVO_SIN_MC38,
     configuracion_desde_manifiesto,
 )
 from src.infrastructure.ai.prediccion_preventiva.features import (
@@ -53,6 +57,7 @@ from src.infrastructure.ai.prediccion_preventiva.features import (
     CANAL_HUMEDAD,
     CANAL_PUERTA,
     CANALES_POR_CONJUNTO,
+    CONJUNTO_TERMICO_PUERTA,
     alcance_historial_s,
     evaluar_en_instante,
     nombres_features,
@@ -63,6 +68,8 @@ logger = logging.getLogger("infrastructure.ai.prediccion_preventiva.servicio")
 MODO_DESACTIVADO = "desactivado"
 MODO_SOMBRA = "sombra"
 MODO_ACTIVO = "activo"
+# Valor de LecturaTermica.mc38_status de un nodo configurado sin MC-38 (HU-04).
+MC38_NO_INSTALADO = "not_installed"
 MODOS = (MODO_DESACTIVADO, MODO_SOMBRA, MODO_ACTIVO)
 
 # En sombra el modelo no decide nada: se admite uno experimental para
@@ -590,6 +597,11 @@ class ServicioPrediccionPreventiva:
         self._cargar()
         if self._modelo is None:
             return self._resultado(lectura, CALIDAD_MODELO_NO_DISPONIBLE, "modelo_no_cargado")
+        if (
+            self._manifiesto["conjunto_features"] == CONJUNTO_TERMICO_PUERTA
+            and lectura.mc38_status == MC38_NO_INSTALADO
+        ):
+            return self._resultado(lectura, CALIDAD_NO_APLICA_SIN_PUERTA, MOTIVO_SIN_MC38)
         if lectura.time_quality == TIEMPO_NO_SINCRONIZADO:
             return self._resultado(lectura, CALIDAD_HISTORIAL_INSUFICIENTE, "reloj_no_sincronizado")
 
