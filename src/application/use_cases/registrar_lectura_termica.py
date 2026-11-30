@@ -158,6 +158,12 @@ class RegistrarLecturaTermicaUseCase:
         hace COMMIT los entrega al despachador DESPUÉS del commit (D2)."""
         return self._generar_alerta.avisos_pendientes
 
+    async def autorizar(self, lectura: LecturaTermica) -> None:
+        """HU-44 esc. 1: la misma comprobación con la que empieza `execute`,
+        expuesta para que el consumidor MQTT la haga ANTES de buscar duplicados
+        o conflictos. Lanza DispositivoNoAutorizadoError (o sus subclases)."""
+        await self._autorizar_dispositivo(lectura.device_id, es_manual=lectura.es_manual)
+
     async def _autorizar_dispositivo(self, device_id: str, *, es_manual: bool = False) -> None:
         if self._device_repository is None:
             return
@@ -283,7 +289,7 @@ class RegistrarLecturaTermicaUseCase:
         if lectura.received_at is None:
             lectura.received_at = datetime.now(tz=timezone.utc)
 
-        await self._autorizar_dispositivo(lectura.device_id, es_manual=lectura.es_manual)
+        await self.autorizar(lectura)
 
         # B-10: un instante implausible se rechaza ANTES de persistir. Aceptar
         # timestamps futuros permitiría insertar registros que alteran el orden
