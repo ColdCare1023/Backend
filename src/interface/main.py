@@ -63,6 +63,7 @@ from src.infrastructure.ai import gobierno
 from src.infrastructure.ai.prediccion_preventiva.servicio import obtener_servicio_preventivo
 from src.infrastructure.ai.random_forest_service import CODIGO_DESACTIVADO, get_random_forest_service
 from src.infrastructure.config import get_settings
+from src.infrastructure.database.exclusion_instancia import ExclusionInstancia
 from src.infrastructure.database.repositories.alerta_repository import SQLAlchemyAlertaRepository
 from src.infrastructure.database.repositories.audit_log_repository import (
     SQLAlchemyAuditLogRepository,
@@ -1591,8 +1592,13 @@ async def _ingesta_mqtt(app: FastAPI, settings) -> AsyncIterator[None]:
         # construir el cliente (configuración TLS, parámetros incompatibles con
         # la versión de aiomqtt) no es un MqttError y antes tumbaba el arranque
         # completo del backend en Railway.
+        # D10 (HU-12 esc. 4): con client_id fijo, conectar mientras otra
+        # instancia consume la expulsaría. El candado se toma dentro de la
+        # tarea (no bloquea el arranque) y se suelta DESPUÉS de desconectar.
+        exclusion = ExclusionInstancia(settings.database_url) if settings.mqtt_exclusion_instancia else None
+        app.state.exclusion_mqtt = exclusion
         try:
-            async with mqtt_session(settings, manejador) as tarea_mqtt:
+            async with mqtt_session(settings, manejador, exclusion) as tarea_mqtt:
                 app.state.mqtt = tarea_mqtt
                 yield
         except Exception as exc:
@@ -1601,8 +1607,12 @@ async def _ingesta_mqtt(app: FastAPI, settings) -> AsyncIterator[None]:
             )
             app.state.mqtt = None
             yield
+        finally:
+            if exclusion is not None:
+                await exclusion.liberar()
     else:
         app.state.mqtt = None
+        app.state.exclusion_mqtt = None
         yield
 
 
@@ -1724,6 +1734,10 @@ def create_app() -> FastAPI:
             await session.rollback()
             revision = None
         tarea_mqtt = getattr(request.app.state, "mqtt", None)
+        exclusion_mqtt = getattr(request.app.state, "exclusion_mqtt", None)
+        exclusion = exclusion_mqtt.estado() if exclusion_mqtt is not None else None
+        # D10: sin el candado esta instancia no consume MQTT (otra lo tiene).
+        sin_candado = exclusion is not None and not exclusion["lock_adquirido"]
         despachador = getattr(request.app.state, "notificaciones", None)
         vigilante = getattr(request.app.state, "vigilante_sin_datos", None)
         api_broker = getattr(request.app.state, "broker_api", None)
@@ -1740,7 +1754,10 @@ def create_app() -> FastAPI:
         # estado; uno simplemente ausente, no: la ingesta no depende de la IA.
         modelo_rechazado = bool(modelo_ia["motivo_rechazo"] or modelo_ia["preventivo"]["motivo_rechazo"])
         return {
-            "status": "ok" if db == "ok" and broker_api != "error" and not modelo_rechazado else "degradado",
+            "status": (
+                "ok" if db == "ok" and broker_api != "error" and not modelo_rechazado and not sin_candado
+                else "degradado"
+            ),
             "timestamp": datetime.now(tz=timezone.utc).isoformat(),
             "db": db,
             "alembic_revision": revision,
@@ -1759,6 +1776,9 @@ def create_app() -> FastAPI:
                 # reenvía (sin ACK); los eventos no, y se cuentan aparte.
                 "descartados_cola_llena": ESTADO_CONEXION.descartados_cola_llena,
                 "eventos_perdidos_cola_llena": ESTADO_CONEXION.eventos_perdidos_cola_llena,
+                # D10 / HU-12 esc. 4: candado de instancia del consumidor (None
+                # si la ingesta no arrancó o la exclusión está desactivada).
+                "exclusion_instancia": exclusion,
             },
             "notificaciones": {
                 "worker_activo": despachador is not None and despachador.activo,

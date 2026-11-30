@@ -149,6 +149,16 @@ reinicio. Los avisos de correo pendientes tampoco se pierden: al arrancar se rec
 abiertos aún sin notificar (`thermal_alerts.notificada_en IS NULL`). Escalar a varias instancias exigiría un
 almacén compartido (p. ej. Redis) para el resto, fuera del alcance del prototipo.
 
+**Una sola instancia del consumidor MQTT (D10, HU-12 esc. 4).** Antes de conectar al broker, el proceso toma un
+candado advisory de sesión en PostgreSQL (`pg_try_advisory_lock`, clave fija) en una conexión dedicada que
+mantiene mientras vive. Si otra instancia lo tiene (solape de un redeploy, un arranque manual equivocado), este
+proceso **no** se conecta al broker —con el `client_id` fijo expulsaría al consumidor activo—, lo deja en el log
+(WARNING) y en `/health/detalle` (`mqtt.exclusion_instancia.lock_adquirido=false`, `status=degradado`) y
+reintenta cada `MQTT_EXCLUSION_REINTENTO_SEGUNDOS`; al cerrarse la otra, toma el relevo. El candado se suelta
+después de desconectar del broker. Si la conexión del candado se corta y otra instancia lo toma, esta deja de
+consumir. Con SQLite (pruebas, desarrollo) es un no-op. Sigue siendo necesario `numReplicas: 1`: el candado
+protege el consumidor MQTT, no el resto del estado en memoria.
+
 **Reconexión MQTT (HU-12 esc. 3).** Si el broker cae, la ingesta reintenta con espera creciente (1, 2, 4… hasta
 60 s) mientras no logre conectar. Una sesión que llegó a conectar reinicia la espera a 1 s: un corte breve del
 broker no deja la ingesta parada un minuto aunque haya habido cortes antes.
@@ -172,6 +182,8 @@ broker no deja la ingesta parada un minuto aunque haya habido cortes antes.
 | `MQTT_USERNAME`, `MQTT_PASSWORD` | sí si MQTT | `backend_service` | |
 | `MQTT_TLS_ENABLED` | sí si MQTT | `true` | |
 | `MQTT_CA_FILE` | — | *(vacío)* | Vacío con EMQX Cloud (CA pública) |
+| `MQTT_EXCLUSION_INSTANCIA` | — | `true` | D10: candado de instancia en PostgreSQL antes de conectar el consumidor MQTT. `false` vuelve al comportamiento anterior (una segunda instancia expulsa a la activa) |
+| `MQTT_EXCLUSION_REINTENTO_SEGUNDOS` | — | `5` | Cada cuánto reintenta tomar el candado una instancia en espera y cada cuánto lo comprueba la activa |
 | `DEVICE_REGISTRY_ESTRICTO` | — | `true` | Solo dispositivos dados de alta |
 | `EMAIL_ENABLED` | — | `true` | `SMTP_ENABLED` se acepta como sinónimo |
 | `EMAIL_TRANSPORTE` | — | `apps_script` | `smtp`, `http_api` (API compatible con Resend) o `apps_script` (relé propio en Google Apps Script; es el de producción) |

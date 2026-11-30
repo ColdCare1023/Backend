@@ -6,6 +6,7 @@ import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from typing import Protocol
 
 import aiomqtt
 
@@ -416,6 +417,80 @@ async def consumir_con_reconexion(settings: Settings, manejador: MensajeHandler)
         espera = min(espera * 2, RECONEXION_ESPERA_MAXIMA_SEGUNDOS)
 
 
+class ExclusionDeInstancia(Protocol):
+    """D10: candado que impide que dos procesos del backend conecten a la vez
+    con el mismo client_id (ver infrastructure/database/exclusion_instancia)."""
+
+    async def adquirir(self) -> bool: ...
+
+    async def vigente(self) -> bool: ...
+
+
+async def consumir_con_exclusion(
+    settings: Settings, manejador: MensajeHandler, exclusion: ExclusionDeInstancia
+) -> None:
+    """D10 (HU-12 esc. 4): conecta al broker solo con el candado de instancia.
+
+    Sin él no hay conexión MQTT: otra instancia está consumiendo con el mismo
+    client_id y conectar la expulsaría. Se reintenta cada
+    `mqtt_exclusion_reintento_segundos`, de modo que en un redeploy la
+    instancia nueva toma el relevo en cuanto la anterior cierra. Mientras
+    consume se comprueba el candado con la misma cadencia: si su conexión se
+    cortó y otra instancia lo tomó, esta deja de consumir.
+    """
+    reintento = settings.mqtt_exclusion_reintento_segundos
+    avisado = False
+    while True:
+        try:
+            obtenido = await exclusion.adquirir()
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            # Sin poder comprobarlo no se conecta: otra instancia podría tenerlo.
+            logger.warning("No se pudo comprobar el candado de instancia (%s); reintento en %g s.",
+                           type(exc).__name__, reintento)
+            obtenido = False
+            avisado = False
+        if not obtenido:
+            if not avisado:
+                logger.warning(
+                    "El consumidor MQTT lo tiene otra instancia del backend (candado de instancia "
+                    "ocupado): este proceso NO se conecta al broker y reintenta cada %g s.", reintento
+                )
+                avisado = True
+            await asyncio.sleep(reintento)
+            continue
+        if avisado:
+            logger.warning("Candado de instancia obtenido: este proceso toma el consumidor MQTT.")
+        avisado = False
+        consumidor = asyncio.create_task(consumir_con_reconexion(settings, manejador))
+        try:
+            while True:
+                await asyncio.wait({consumidor}, timeout=reintento)
+                if consumidor.done():
+                    # consumir_con_reconexion no termina por sí sola: propagar.
+                    consumidor.result()
+                    return
+                if await exclusion.vigente():
+                    continue
+                try:
+                    recuperado = await exclusion.adquirir()
+                except Exception:
+                    # PostgreSQL inaccesible: tampoco otra instancia puede
+                    # tomar el candado ahora; se sigue consumiendo.
+                    continue
+                if not recuperado:
+                    logger.warning(
+                        "Se perdió el candado de instancia y otra instancia lo tomó: "
+                        "se desconecta el consumidor MQTT de este proceso."
+                    )
+                    break
+        finally:
+            consumidor.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await consumidor
+
+
 def _espera_tras_sesion(espera: float, sesiones_previas: int) -> float:
     """Espera antes del próximo intento: la inicial si el intento que acaba de
     terminar conectó y se sostuvo; si no, la que tocaba según el backoff."""
@@ -427,14 +502,20 @@ def _espera_tras_sesion(espera: float, sesiones_previas: int) -> float:
 
 
 @contextlib.asynccontextmanager
-async def mqtt_session(settings: Settings, manejador: MensajeHandler) -> AsyncIterator[asyncio.Task]:
+async def mqtt_session(
+    settings: Settings, manejador: MensajeHandler, exclusion: ExclusionDeInstancia | None = None
+) -> AsyncIterator[asyncio.Task]:
     """Ciclo de vida de la ingesta MQTT para el lifespan de FastAPI.
 
     Cede la tarea consumidora y no un cliente: con reconexión automática el
     cliente concreto cambia en cada reintento, así que guardar la referencia a
-    uno solo daría una idea falsa de sesión estable.
+    uno solo daría una idea falsa de sesión estable. Con `exclusion` (D10) la
+    tarea solo conecta mientras tiene el candado de instancia.
     """
-    task = asyncio.create_task(consumir_con_reconexion(settings, manejador))
+    if exclusion is None:
+        task = asyncio.create_task(consumir_con_reconexion(settings, manejador))
+    else:
+        task = asyncio.create_task(consumir_con_exclusion(settings, manejador, exclusion))
     try:
         yield task
     finally:

@@ -325,6 +325,12 @@ class Settings(BaseSettings):
     # lo correcto con EMQX Cloud (Let's Encrypt).
     mqtt_ca_file: str = ""
     mqtt_enabled: bool = True
+    # D10 (HU-12 esc. 4): antes de conectar el consumidor MQTT (client_id fijo)
+    # el proceso toma un candado advisory de PostgreSQL; sin él no conecta y
+    # reintenta cada `mqtt_exclusion_reintento_segundos`. Desactivarlo vuelve
+    # al comportamiento anterior (una segunda instancia expulsa a la activa).
+    mqtt_exclusion_instancia: bool = True
+    mqtt_exclusion_reintento_segundos: float = Field(default=5.0, gt=0, le=300)
 
     # Solo se aceptan entornos con semántica de seguridad conocida. Un valor
     # como "prod" no debe omitir silenciosamente los controles de production.
