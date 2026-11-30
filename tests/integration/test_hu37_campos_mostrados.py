@@ -221,3 +221,55 @@ async def test_hu37_eslabones_antiguos_sin_los_campos_nuevos_siguen_integros(
 
     assert cuerpo["estado"] == "integra", cuerpo["registros_del_dispositivo"]
     assert cuerpo["total_bloques_verificados"] == 2
+
+
+# --- Periodo de la hora reconstruida (revisión: la lectura no debe desaparecer) ----------------
+
+
+async def _drenada_horas_despues(fabrica, boot_id: int) -> tuple[ThermalReadingModel, datetime]:
+    """Una `unsynced` del buffer que se reancla 4 h antes de su llegada: su
+    eslabón y su `timestamp` quedan en la hora de recepción, lejos de la hora
+    con que la ubican dashboard y reportes."""
+    cuatro_horas = 4 * 3600
+    assert (await _enviar(_v1("telemetria_sin_hora", boot_id=boot_id, seq_no=1, uptime_s=100)))["status"] == "committed"
+    assert (
+        await _enviar(_v1("telemetria_normal", boot_id=boot_id, seq_no=2, uptime_s=100 + cuatro_horas))
+    )["status"] == "committed"
+    sin_hora = await _fila(fabrica, boot_id, 1)
+    assert sin_hora.timestamp_estimado is not None
+    estimada = sin_hora.timestamp_estimado.replace(tzinfo=sin_hora.timestamp_estimado.tzinfo or _ahora().tzinfo)
+    assert estimada < _ahora() - timedelta(hours=3)
+    return sin_hora, estimada
+
+
+async def test_hu37_null_detectado_en_el_periodo_de_la_hora_reconstruida(ingesta, client, token_farmaceutico):
+    """Sin la fila (su `timestamp_estimado` ya es NULL) ni eslabón en el periodo
+    de la hora reconstruida, la verificación lo daba por «integra». La hora
+    esperada sale solo de la cadena: base del ancla encadenada + uptime_ms."""
+    sin_hora, estimada = await _drenada_horas_despues(ingesta, 64)
+    desde, hasta = estimada - timedelta(minutes=10), estimada + timedelta(minutes=10)
+    assert _segmento(client, token_farmaceutico, desde, hasta)["estado"] == "integra"
+
+    await _alterar_fila(ingesta, sin_hora.id, timestamp_estimado=None)
+    cuerpo = _segmento(client, token_farmaceutico, desde, hasta)
+
+    assert cuerpo["estado"] == "corrupta", cuerpo["registros_del_dispositivo"]
+    corrupta = _por_lectura(cuerpo)[str(sin_hora.id)]
+    assert corrupta["estado"] == "corrupto"
+    assert corrupta["tipo_discrepancia"] == "lectura_difiere_de_cadena"
+    assert corrupta["campos_discrepantes"] == ["timestamp_estimado"]
+    assert corrupta["id"] and corrupta["timestamp"]
+
+
+async def test_hu37_hora_reconstruida_movida_fuera_de_su_periodo_es_corrupta(
+    ingesta, client, token_farmaceutico
+):
+    """Mismo caso con la hora reconstruida desplazada (no NULL) fuera del periodo."""
+    sin_hora, estimada = await _drenada_horas_despues(ingesta, 65)
+    desde, hasta = estimada - timedelta(minutes=10), estimada + timedelta(minutes=10)
+
+    await _alterar_fila(ingesta, sin_hora.id, timestamp_estimado=sin_hora.timestamp_estimado - timedelta(hours=2))
+    cuerpo = _segmento(client, token_farmaceutico, desde, hasta)
+
+    assert cuerpo["estado"] == "corrupta", cuerpo["registros_del_dispositivo"]
+    assert _por_lectura(cuerpo)[str(sin_hora.id)]["campos_discrepantes"] == ["timestamp_estimado"]
