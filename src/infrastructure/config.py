@@ -65,6 +65,20 @@ class Settings(BaseSettings):
         Normalizar aquí cubre a la vez la app y Alembic (env.py lee Settings)."""
         return normalizar_database_url(valor)
 
+    # D4: con PostgreSQL colgado (acepta TCP pero no responde) cada petición
+    # esperaba el timeout de conexión de asyncpg (60 s) y, con el pool lleno de
+    # conexiones pendientes, el de SQLAlchemy (30 s) antes de fallar. Acotados,
+    # /health/detalle informa la BD caída en segundos.
+    db_connect_timeout_s: float = Field(default=5.0, gt=0, le=60.0)
+    db_pool_timeout_s: float = Field(default=10.0, gt=0, le=60.0)
+    # D4 (decisión pendiente): código HTTP de /health/detalle con la BD
+    # inaccesible. Por defecto 200 con `status: "degradado"`, como los demás
+    # estados degradados del endpoint: el panel «Estado del servicio»
+    # desplegado descarta el cuerpo de cualquier respuesta no 2xx y seguiría
+    # mostrando el último «BD: ok». Activarlo (503 + Retry-After) solo cuando
+    # el frontend lea el cuerpo del 503.
+    health_detalle_bd_caida_503: bool = False
+
     jwt_secret_key: str = _SECRETO_POR_DEFECTO
     # BE-022: solo HMAC. Un valor arbitrario (p. ej. "none" o uno asimétrico
     # con la clave simétrica) se rechaza al arrancar, no al primer login.
@@ -362,6 +376,10 @@ class Settings(BaseSettings):
     # lo correcto con EMQX Cloud (Let's Encrypt).
     mqtt_ca_file: str = ""
     mqtt_enabled: bool = True
+    # HU-12 esc. 3 / D5: tope (s) de la espera entre reintentos de conexión al
+    # broker. Acota cuánto tarda la ingesta en volver cuando el broker vuelve.
+    # Mínimo 1 s (la espera inicial): menos sería reintentar en bucle cerrado.
+    mqtt_reconexion_espera_maxima_s: float = Field(default=10.0, ge=1.0, le=60.0)
 
     # Solo se aceptan entornos con semántica de seguridad conocida. Un valor
     # como "prod" no debe omitir silenciosamente los controles de production.

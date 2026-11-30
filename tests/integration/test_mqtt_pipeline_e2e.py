@@ -388,7 +388,6 @@ async def test_la_ingesta_se_reanuda_tras_una_caida_del_broker(monkeypatch):
 
     monkeypatch.setattr(mqtt_client, "build_client", build_client_falso)
     monkeypatch.setattr(mqtt_client, "RECONEXION_ESPERA_INICIAL_SEGUNDOS", 0.001)
-    monkeypatch.setattr(mqtt_client, "RECONEXION_ESPERA_MAXIMA_SEGUNDOS", 0.001)
 
     async def manejador(cliente, mensaje):
         recibidos.append(json.loads(mensaje.payload)["temperatura_interna"])

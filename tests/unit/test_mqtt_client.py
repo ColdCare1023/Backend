@@ -6,6 +6,7 @@ lanza TypeError antes de intentar conectarse siquiera.
 """
 
 import asyncio
+import itertools
 import ssl
 
 import aiomqtt
@@ -26,6 +27,11 @@ def _settings(**extra) -> Settings:
     }
     base.update(extra)
     return Settings(**base)
+
+
+def _sin_jitter(monkeypatch) -> None:
+    """Fija el sorteo del jitter en 0: la espera es exactamente la del backoff."""
+    monkeypatch.setattr(mqtt_client, "_aleatorio", lambda: 0.0)
 
 
 @pytest.mark.asyncio
@@ -121,7 +127,6 @@ async def test_la_ingesta_se_reconecta_tras_una_caida_del_broker(monkeypatch):
 
     monkeypatch.setattr(mqtt_client, "_sesion_una_vez", sesion_que_cae)
     monkeypatch.setattr(mqtt_client, "RECONEXION_ESPERA_INICIAL_SEGUNDOS", 0.001)
-    monkeypatch.setattr(mqtt_client, "RECONEXION_ESPERA_MAXIMA_SEGUNDOS", 0.001)
 
     async def manejador(mensaje):  # pragma: no cover - nunca llega a llamarse
         return None
@@ -147,7 +152,6 @@ async def test_la_reconexion_tambien_sobrevive_a_errores_no_mqtt(monkeypatch):
 
     monkeypatch.setattr(mqtt_client, "_sesion_una_vez", sesion_que_cae)
     monkeypatch.setattr(mqtt_client, "RECONEXION_ESPERA_INICIAL_SEGUNDOS", 0.001)
-    monkeypatch.setattr(mqtt_client, "RECONEXION_ESPERA_MAXIMA_SEGUNDOS", 0.001)
 
     async def manejador(mensaje):  # pragma: no cover
         return None
@@ -188,6 +192,7 @@ async def test_tras_una_sesion_que_conecto_la_espera_vuelve_a_1_s(monkeypatch):
 
     monkeypatch.setattr(mqtt_client, "_sesion_una_vez", sesion)
     monkeypatch.setattr(mqtt_client.asyncio, "sleep", dormir)
+    _sin_jitter(monkeypatch)
 
     async def manejador(mensaje):  # pragma: no cover
         return None
@@ -222,6 +227,7 @@ async def test_sesiones_que_caen_enseguida_no_reinician_la_espera(monkeypatch):
 
     monkeypatch.setattr(mqtt_client, "_sesion_una_vez", sesion)
     monkeypatch.setattr(mqtt_client.asyncio, "sleep", dormir)
+    _sin_jitter(monkeypatch)
 
     async def manejador(mensaje):  # pragma: no cover
         return None
@@ -235,7 +241,8 @@ async def test_sesiones_que_caen_enseguida_no_reinician_la_espera(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_sin_conectar_la_espera_crece_hasta_el_tope(monkeypatch):
-    """La espera sigue creciendo (1, 2, 4… 60 s) mientras no se conecte nunca."""
+    """La espera sigue creciendo (1, 2, 4, 8 s) mientras no se conecte nunca y
+    se queda en el tope (MQTT_RECONEXION_ESPERA_MAXIMA_S, 10 s por defecto)."""
     intentos = {"n": 0}
     esperas: list[float] = []
 
@@ -250,6 +257,7 @@ async def test_sin_conectar_la_espera_crece_hasta_el_tope(monkeypatch):
 
     monkeypatch.setattr(mqtt_client, "_sesion_una_vez", sesion)
     monkeypatch.setattr(mqtt_client.asyncio, "sleep", dormir)
+    _sin_jitter(monkeypatch)
 
     async def manejador(mensaje):  # pragma: no cover
         return None
@@ -257,7 +265,102 @@ async def test_sin_conectar_la_espera_crece_hasta_el_tope(monkeypatch):
     with pytest.raises(asyncio.CancelledError):
         await mqtt_client.consumir_con_reconexion(_settings(), manejador)
 
-    assert esperas == [1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 60.0, 60.0, 60.0]
+    assert esperas == [1.0, 2.0, 4.0, 8.0, 10.0, 10.0, 10.0, 10.0, 10.0]
+
+
+async def _esperas_sin_conectar(monkeypatch, settings, n: int) -> list[float]:
+    """Esperas de los `n` primeros reintentos con el broker siempre inaccesible."""
+    esperas: list[float] = []
+
+    async def sesion(settings, manejador):
+        raise aiomqtt.MqttError("broker inaccesible")
+
+    async def dormir(segundos):
+        esperas.append(segundos)
+        if len(esperas) >= n:
+            raise asyncio.CancelledError
+
+    monkeypatch.setattr(mqtt_client, "_sesion_una_vez", sesion)
+    monkeypatch.setattr(mqtt_client.asyncio, "sleep", dormir)
+
+    async def manejador(mensaje):  # pragma: no cover
+        return None
+
+    with pytest.raises(asyncio.CancelledError):
+        await mqtt_client.consumir_con_reconexion(settings, manejador)
+    return esperas
+
+
+@pytest.mark.asyncio
+async def test_d5_el_tope_de_la_espera_es_configurable(monkeypatch):
+    """D5: MQTT_RECONEXION_ESPERA_MAXIMA_S fija el tope del backoff."""
+    _sin_jitter(monkeypatch)
+    esperas = await _esperas_sin_conectar(monkeypatch, _settings(mqtt_reconexion_espera_maxima_s=5), 6)
+    assert esperas == [1.0, 2.0, 4.0, 5.0, 5.0, 5.0]
+
+
+@pytest.mark.parametrize("valor", [0, 0.5, 61, 300])
+def test_d5_el_tope_fuera_de_rango_se_rechaza_al_arrancar(valor):
+    """Un tope menor que la espera inicial (1 s) reintentaría en bucle cerrado; uno
+    mayor que 60 s vuelve a dejar la ingesta parada más de un minuto."""
+    from pydantic import ValidationError
+
+    with pytest.raises(ValidationError):
+        _settings(mqtt_reconexion_espera_maxima_s=valor)
+
+
+@pytest.mark.asyncio
+async def test_d5_el_jitter_solo_acorta_la_espera_y_nunca_supera_el_tope(monkeypatch):
+    """D5: el jitter resta hasta un 20 % a cada espera (no la alarga): con el
+    sorteo en su extremo la espera es el 80 % del backoff y sigue bajo el tope."""
+    monkeypatch.setattr(mqtt_client, "_aleatorio", lambda: 1.0)
+    esperas = await _esperas_sin_conectar(monkeypatch, _settings(), 7)
+    assert esperas == pytest.approx([0.8, 1.6, 3.2, 6.4, 8.0, 8.0, 8.0])
+
+    # Con el sorteo real, cada espera queda en [80 %, 100 %] del backoff.
+    monkeypatch.setattr(mqtt_client, "_aleatorio", mqtt_client.random.random)
+    esperas = await _esperas_sin_conectar(monkeypatch, _settings(), 50)
+    base = [min(2.0**i, 10.0) for i in range(50)]
+    assert all(0.8 * b <= e <= b for e, b in zip(esperas, base, strict=True))
+    assert max(esperas) <= 10.0
+    # Hay jitter de verdad: en el tramo del tope no son todas iguales.
+    assert len(set(esperas[10:])) > 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sorteo", [0.0, 1.0])
+async def test_d5_tras_volver_el_broker_la_ingesta_reconecta_dentro_del_tope(monkeypatch, sorteo):
+    """D5 (banco de integración g1): broker detenido 45 s. Con el tope de 60 s
+    los intentos caían en t = 0, 1, 3, 7, 15, 31 y 63 s: el backend reconectaba
+    18 s después de volver el broker (17,8 s medidos) y abría SIN_DATOS. Con el
+    tope de 10 s la ingesta reconecta, como mucho, 10 s después."""
+    monkeypatch.setattr(mqtt_client, "_aleatorio", lambda: sorteo)
+    reloj = {"t": 0.0}
+    vuelve_en = 45.0
+    intentos: list[float] = []
+
+    async def sesion(settings, manejador):
+        intentos.append(reloj["t"])
+        if reloj["t"] < vuelve_en:
+            raise aiomqtt.MqttError("broker inaccesible")
+        raise asyncio.CancelledError  # conectó: fin de la simulación
+
+    async def dormir(segundos):
+        reloj["t"] += segundos
+
+    monkeypatch.setattr(mqtt_client, "_sesion_una_vez", sesion)
+    monkeypatch.setattr(mqtt_client.asyncio, "sleep", dormir)
+
+    async def manejador(mensaje):  # pragma: no cover
+        return None
+
+    with pytest.raises(asyncio.CancelledError):
+        await mqtt_client.consumir_con_reconexion(_settings(), manejador)
+
+    assert intentos[-1] >= vuelve_en
+    assert intentos[-1] - vuelve_en <= 10.0
+    # Mientras el broker no está, no se reintenta en bucle cerrado.
+    assert all(b - a >= 0.8 for a, b in itertools.pairwise(intentos))
 
 
 @pytest.mark.asyncio
