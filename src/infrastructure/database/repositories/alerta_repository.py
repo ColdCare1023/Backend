@@ -236,8 +236,9 @@ class SQLAlchemyAlertaRepository(IAlertaRepository):
         """Filtros del periodo del reporte (HU-38/HU-51).
 
         El periodo se ancla en el instante de CAPTURA de la lectura que abrió
-        el episodio (`HORA_CAPTURA_INICIAL`), igual que el resto del reporte. Filtrar por `created_at` de la alerta (hora de inserción en
-        la BD) desalinea el conteo cuando la ingesta llega con retraso
+        el episodio (`HORA_CAPTURA_INICIAL`), igual que el resto del reporte.
+        Filtrar por `created_at` de la alerta (hora de inserción en la BD)
+        desalinea el conteo cuando la ingesta llega con retraso
         (buffer offline del ESP32, colas MQTT) y deja episodios fuera del
         periodo al que pertenecen. Requiere el JOIN de `_con_lectura_inicial`.
         """
