@@ -710,6 +710,18 @@ class SQLAlchemyLecturaRepository(ILecturaRepository):
             )
         return sorted(fallas, key=lambda t: (t.device_id, t.sensor))
 
+    async def contar_lecturas_con_falla_sensor(
+        self, device_id: str | None, desde: datetime, hasta: datetime
+    ) -> int:
+        """El mismo universo que `tramos_falla_sensor` más `fallas_sensor_sin_hora`
+        (con y sin hora de captura), contado por fila y no por magnitud."""
+        stmt = select(func.count()).where(
+            *self._filtro_captura(device_id, desde, hasta),
+            _T.origen == ORIGEN_DISPOSITIVO,
+            or_(*(columna.is_(None) for _, columna in _MAGNITUDES_SENSOR)),
+        )
+        return int((await self._session.execute(stmt)).scalar_one() or 0)
+
     async def ultima_hora_de_captura(self, device_id: str) -> datetime | None:
         stmt = select(func.max(_HORA_CAPTURA)).where(
             _T.device_id == device_id, _T.origen == ORIGEN_DISPOSITIVO, _CON_HORA

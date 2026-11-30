@@ -152,6 +152,14 @@ class ILecturaRepository(ABC):
         por dispositivo y sensor; `desde`/`hasta` son horas de LLEGADA."""
         raise NotImplementedError
 
+    async def contar_lecturas_con_falla_sensor(
+        self, device_id: str | None, desde: datetime, hasta: datetime
+    ) -> int:
+        """HU-38 esc. 3: lecturas distintas del nodo con al menos una magnitud
+        nula, con o sin hora de captura. Una falla del SHT31 deja nulas dos
+        magnitudes y aparece en dos tramos: aquí cuenta una sola vez."""
+        raise NotImplementedError
+
     async def ultima_hora_de_captura(self, device_id: str) -> datetime | None:
         """Hora de captura más reciente persistida del nodo (HU-48: los
         pendientes en LittleFS son posteriores a ella)."""

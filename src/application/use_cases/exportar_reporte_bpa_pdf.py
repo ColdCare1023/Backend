@@ -372,6 +372,11 @@ class ExportarReporteBPAPDFUseCase:
                 for t in tramos
             ],
             "resumen_fallas_sensor": list(resumen.values()),
+            # Título de la sección 6.2: lecturas afectadas, no la suma por
+            # magnitud (una falla del SHT31 anula temperatura y humedad).
+            "lecturas_con_falla_sensor": await self._lectura_repository.contar_lecturas_con_falla_sensor(
+                device_id, desde, hasta
+            ),
             # Lecturas `unsynced` sin reanclar: sin hora de captura no forman
             # tramos, pero tampoco se omiten (se declaran por hora de llegada).
             "fallas_sensor_sin_hora": [

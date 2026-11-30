@@ -366,6 +366,44 @@ async def test_hu38_esc3_las_fallas_de_sensor_sin_hora_de_captura_se_declaran_ap
     assert "sin hora de captura" in texto
 
 
+async def test_hu38_esc3_el_total_de_6_2_cuenta_lecturas_no_magnitudes(
+    client, token_admin, token_farmaceutico, db_session_factory
+):
+    """HU-38 esc. 3: una falla del SHT31 deja nulas temperatura y humedad
+    (contrato v1) y aparece en dos tramos, uno por magnitud. El título de la
+    sección 6.2 habla de lecturas: cada lectura afectada cuenta una vez,
+    aunque falle más de un sensor o no tenga hora de captura."""
+    _alta(client, token_admin)
+    captura = AHORA - timedelta(hours=3)
+    llegada = AHORA - timedelta(hours=2)
+    comunes = {"apertura_refrigerador": False, "estado_conectividad": "online", "boot_id": 1}
+    async with db_session_factory() as session:
+        session.add_all([
+            # Solo el SHT31: dos magnitudes nulas, una lectura.
+            ThermalReadingModel(
+                device_id=DEVICE, timestamp=captura, temperatura_interna=5.0,
+                temperatura_ambiental=None, humedad_ambiental=None, seq_no=1, **comunes,
+            ),
+            # SHT31 y DS18B20: tres magnitudes nulas, una lectura.
+            ThermalReadingModel(
+                device_id=DEVICE, timestamp=captura + timedelta(seconds=10), temperatura_interna=None,
+                temperatura_ambiental=None, humedad_ambiental=None, seq_no=2, **comunes,
+            ),
+            # Sin hora de captura y con el SHT31 en falla: una lectura más.
+            ThermalReadingModel(
+                device_id=DEVICE, timestamp=llegada, time_quality="unsynced", temperatura_interna=5.0,
+                temperatura_ambiental=None, humedad_ambiental=None, seq_no=3, **comunes,
+            ),
+        ])
+        await session.commit()
+
+    eventos = (await _reporte(db_session_factory, AHORA - timedelta(days=1), HASTA_FUTURO))["eventos_operativos"]
+
+    assert eventos["lecturas_con_falla_sensor"] == 3
+    texto = _textos(GeneradorReporteBPAPDF()._seccion_eventos_operativos(eventos))
+    assert "6.2 Lecturas con un sensor en falla (3)" in texto
+
+
 # ── Maquetación: todas las filas, en tablas paginadas ─────────────────────
 
 

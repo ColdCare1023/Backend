@@ -834,8 +834,10 @@ class GeneradorReporteBPAPDF:
         resumen = eventos.get("resumen_fallas_sensor") or []
         tramos = eventos.get("fallas_sensor") or []
         sin_hora = eventos.get("fallas_sensor_sin_hora") or []
-        total_fallas = sum(r.get("lecturas", 0) for r in resumen) + sum(f.get("lecturas", 0) for f in sin_hora)
-        subtitulo(f"6.2 Lecturas con un sensor en falla ({total_fallas})")
+        # Lecturas distintas: sumar los totales por sensor contaría dos veces
+        # una falla del SHT31 (temperatura y humedad nulas a la vez).
+        total_fallas = eventos.get("lecturas_con_falla_sensor")
+        subtitulo(f"6.2 Lecturas con un sensor en falla ({total_fallas if total_fallas is not None else '—'})")
         if not resumen and not sin_hora:
             bloques.append(Paragraph("Ninguna lectura del nodo llegó con un sensor en falla en el período.", e["cuerpo"]))
         if resumen:
@@ -865,7 +867,9 @@ class GeneradorReporteBPAPDF:
             )
             bloques.append(Paragraph(
                 "Un tramo agrupa lecturas consecutivas del nodo con la misma magnitud sin valor (SENSOR_FAULT "
-                "del contrato del firmware); la suma de sus lecturas es el total de cada sensor declarado arriba.",
+                "del contrato del firmware); la suma de sus lecturas es el total de cada sensor declarado arriba. "
+                "Una lectura con varias magnitudes sin valor figura en cada una, pero cuenta una sola vez en el "
+                "total del título.",
                 e["nota"],
             ))
         # HU-07: lecturas `unsynced` sin reanclar. Sin hora de captura no se
