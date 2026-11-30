@@ -32,7 +32,7 @@ import os
 import sys
 import threading
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "contrato"))
@@ -53,8 +53,14 @@ PERFILES: dict[str, list[dict]] = {
 }
 
 
-def construir(device_id: str, boot_id: int, seq: int, paso: dict, uptime: int) -> dict:
-    ahora = datetime.now(timezone.utc).replace(microsecond=0)
+def _ahora() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def construir(device_id: str, boot_id: int, seq: int, paso: dict, uptime: int, capturado: datetime) -> dict:
+    """`capturado`: hora de captura de ESTA lectura (D1). Al segundo, como el
+    firmware; junto con `uptime` mantiene la base época↔uptime del arranque."""
+    ahora = capturado.astimezone(timezone.utc).replace(microsecond=0)
     ds_ok = paso.get("t") is not None
     puerta = paso.get("puerta")
     mensaje = {
@@ -110,12 +116,16 @@ def main(argv: list[str] | None = None) -> int:
 
     boot_id = int(time.time())
     pasos = PERFILES[a.perfil]
-    mensajes = [construir(a.device_id, boot_id, i + 1, paso, int(i * a.intervalo)) for i, paso in enumerate(pasos)]
 
     if a.dry_run:
-        for m in mensajes:
+        # Horas previstas: una por lectura, separadas por --intervalo (lo que
+        # llevaría cada mensaje si se publicara ahora).
+        inicio = _ahora()
+        for i, paso in enumerate(pasos):
+            desfase = i * a.intervalo
+            m = construir(a.device_id, boot_id, i + 1, paso, int(desfase), inicio + timedelta(seconds=desfase))
             print(json.dumps(m, ensure_ascii=False))
-        print(f"\n{len(mensajes)} mensajes válidos (perfil '{a.perfil}', boot_id {boot_id}). No se publicó nada.")
+        print(f"\n{len(pasos)} mensajes válidos (perfil '{a.perfil}', boot_id {boot_id}). No se publicó nada.")
         return 0
 
     if not (a.host and a.token and a.ca):
@@ -161,10 +171,18 @@ def main(argv: list[str] | None = None) -> int:
     cliente.subscribe(f"farmacias/{a.device_id}/ack", qos=1)
     time.sleep(1.0)
 
-    print(f"Perfil '{a.perfil}' · {a.device_id} · boot_id {boot_id} · {len(mensajes)} lecturas SIMULADAS\n")
+    print(f"Perfil '{a.perfil}' · {a.device_id} · boot_id {boot_id} · {len(pasos)} lecturas SIMULADAS\n")
     print(f"{'seq':>4}  {'temp °C':>8}  {'estado':<13}  PUBACK  acuse lógico")
+    mensajes: list[dict] = []
+    # Instante 0 del «arranque» simulado: el uptime avanza con el reloj real.
+    arranque = time.monotonic()
     try:
-        for m in mensajes:
+        for i, paso in enumerate(pasos):
+            # D1: cada lectura se arma justo antes de publicarse, con su propia
+            # hora de captura (antes se armaban todas al principio y compartían
+            # el mismo captured_at).
+            m = construir(a.device_id, boot_id, i + 1, paso, int(time.monotonic() - arranque), _ahora())
+            mensajes.append(m)
             info = cliente.publish(f"farmacias/{a.device_id}/lecturas", json.dumps(m), qos=1)
             info.wait_for_publish(timeout=10)
             with llego:
@@ -177,8 +195,8 @@ def main(argv: list[str] | None = None) -> int:
     finally:
         cliente.loop_stop()
         cliente.disconnect()
-    sin_ack = sum(1 for m in mensajes if m["seq_no"] not in acks)
-    print(f"\nListo. Acuses recibidos: {len(mensajes) - sin_ack}/{len(mensajes)}.")
+    sin_ack = len(pasos) - sum(1 for m in mensajes if m["seq_no"] in acks)
+    print(f"\nListo. Acuses recibidos: {len(pasos) - sin_ack}/{len(pasos)}.")
     return 0 if sin_ack == 0 else 1
 
 
