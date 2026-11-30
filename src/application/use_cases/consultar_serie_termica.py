@@ -45,13 +45,28 @@ def _utc(instante: datetime) -> datetime:
     return instante.astimezone(timezone.utc) if instante.tzinfo else instante.replace(tzinfo=timezone.utc)
 
 
+def rango_en_utc(
+    desde: datetime | None, hasta: datetime | None
+) -> tuple[datetime | None, datetime | None]:
+    """HU-36 esc. 3: los extremos que se reciban, en UTC (sin zona = UTC), y un
+    rango invertido rechazado. Sin normalizar, comparar una fecha sin zona con
+    otra con zona lanza TypeError (HTTP 500) en vez de la validación 422.
+    Lo comparten /api/lecturas/serie y los demás endpoints con rango."""
+    desde = _utc(desde) if desde is not None else None
+    hasta = _utc(hasta) if hasta is not None else None
+    if desde is not None and hasta is not None and desde > hasta:
+        raise RangoSerieInvalidoError("desde no puede ser posterior a hasta")
+    return desde, hasta
+
+
 def normalizar_rango(
     desde: datetime | None, hasta: datetime | None, ahora: datetime
 ) -> tuple[datetime, datetime]:
     """Rango efectivo: sin `hasta`, ahora; sin `desde`, 24 h antes de `hasta`.
     HU-36 esc. 3: un rango invertido se rechaza también en el backend."""
-    hasta = _utc(hasta) if hasta is not None else ahora
-    desde = _utc(desde) if desde is not None else hasta - VENTANA_POR_DEFECTO
+    desde, hasta = rango_en_utc(desde, hasta)
+    hasta = hasta if hasta is not None else ahora
+    desde = desde if desde is not None else hasta - VENTANA_POR_DEFECTO
     if desde > hasta:
         raise RangoSerieInvalidoError("desde no puede ser posterior a hasta")
     if hasta - desde > RANGO_MAXIMO:

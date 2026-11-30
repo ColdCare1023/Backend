@@ -9,6 +9,7 @@ from src.application.use_cases.consultar_historial_termico import ConsultarHisto
 from src.application.use_cases.consultar_serie_termica import (
     ConsultarSerieTermicaUseCase,
     RangoSerieInvalidoError,
+    rango_en_utc,
 )
 from src.application.use_cases.registrar_lectura_termica import RegistrarLecturaTermicaUseCase
 from src.domain.entities.lectura_termica import ORIGEN_MANUAL, LecturaTermica
@@ -207,11 +208,11 @@ async def listar_historial(
 ) -> list[LecturaResponse]:
     # HU-36 criterio 3: la validación de rango invertido no puede depender
     # solo del frontend — una llamada directa a la API también se rechaza.
-    if desde is not None and hasta is not None and desde > hasta:
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail="desde no puede ser posterior a hasta",
-        )
+    # En UTC: una fecha sin zona y otra con zona no se pueden comparar.
+    try:
+        desde, hasta = rango_en_utc(desde, hasta)
+    except RangoSerieInvalidoError as exc:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)) from exc
     lectura_repository = SQLAlchemyLecturaRepository(session)
     use_case = ConsultarHistorialTermicoUseCase(lectura_repository)
     filtros = {
