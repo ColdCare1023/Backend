@@ -491,6 +491,9 @@ class EstadoRegistroSegmentoResponse(BaseModel):
     # campos encadenados en que difiere del eslabón.
     lectura_id: UUID | None = None
     campos_discrepantes: list[str] = Field(default_factory=list)
+    # Tabla a la que pertenece `id`: "eslabon" (traceability_records, el que
+    # se puede aislar) o "lectura" (fila de thermal_readings sin eslabón).
+    origen_id: Literal["eslabon", "lectura"] = "eslabon"
 
 
 class VerificacionSegmentoResponse(BaseModel):
@@ -502,7 +505,9 @@ class VerificacionSegmentoResponse(BaseModel):
     integra: bool
     total_bloques_verificados: int
     registros_del_dispositivo: list[EstadoRegistroSegmentoResponse]
+    # Solo eslabones de traceability_records; una fila sin eslabón va aparte.
     primer_registro_inconsistente: UUID | None = None
+    primer_lectura_sin_eslabon: UUID | None = None
     alcance: str
     # Resultado global: `integra` sigue siendo el booleano de siempre.
     estado: Literal["integra", "corrupta", "no_concluida"] = "integra"

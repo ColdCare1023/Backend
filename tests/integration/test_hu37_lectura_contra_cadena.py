@@ -143,6 +143,7 @@ async def test_temperatura_alterada_en_thermal_readings_es_corrupta_con_id_y_tim
     assert [r["estado"] for r in cuerpo["registros_del_dispositivo"]] == ["integro", "corrupto", "integro"]
     corrupta = cuerpo["registros_del_dispositivo"][1]
     assert corrupta["id"] == str(eslabones[1].id)
+    assert corrupta["origen_id"] == "eslabon"
     assert _instante(corrupta["timestamp"]) == BASE + timedelta(minutes=10)
     assert corrupta["tipo_discrepancia"] == "lectura_difiere_de_cadena"
     assert corrupta["lectura_id"] == str(filas[1].id)
@@ -205,12 +206,27 @@ async def test_lectura_sin_eslabon_en_la_cadena_es_corrupta(client, token_farmac
     assert cuerpo["total_corruptos"] == 1
     sin_eslabon = [r for r in cuerpo["registros_del_dispositivo"] if r["estado"] == "corrupto"]
     assert len(sin_eslabon) == 1
+    # El ID es el de la fila de thermal_readings, no el de un eslabón: se
+    # declara con `origen_id` para no usarlo como registro de trazabilidad.
     assert sin_eslabon[0]["id"] == str(falsa)
+    assert sin_eslabon[0]["origen_id"] == "lectura"
     assert sin_eslabon[0]["lectura_id"] == str(falsa)
     assert sin_eslabon[0]["tipo_discrepancia"] == "lectura_sin_eslabon"
     assert _instante(sin_eslabon[0]["timestamp"]) == BASE + timedelta(minutes=10)
     assert sin_eslabon[0]["chain_seq"] is None
-    assert cuerpo["primer_registro_inconsistente"] == str(falsa)
+    # primer_registro_inconsistente solo nombra eslabones (lo que se puede
+    # aislar con /trazabilidad/corrupcion/{registro_id}/aislar).
+    assert cuerpo["primer_registro_inconsistente"] is None
+    assert cuerpo["primer_lectura_sin_eslabon"] == str(falsa)
+    # La constancia encadenada (HU-37 esc. 3) distingue también eslabón y lectura.
+    async with db_session_factory() as session:
+        evento = (
+            await session.execute(
+                select(TraceabilityRecordModel).where(TraceabilityRecordModel.tipo_evento == "VERIFICACION_INTEGRIDAD")
+            )
+        ).scalar_one()
+    assert evento.payload["primer_registro_inconsistente"] is None
+    assert evento.payload["primer_lectura_sin_eslabon"] == str(falsa)
     # Los dos eslabones reales siguen íntegros.
     assert cuerpo["total_bloques_verificados"] == 2
     assert [r["estado"] for r in cuerpo["registros_del_dispositivo"]].count("integro") == 2

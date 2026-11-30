@@ -434,6 +434,10 @@ class EstadoRegistro(StrEnum):
     NO_VERIFICABLE = "no_verificable"
 
 
+ORIGEN_ID_ESLABON = "eslabon"
+ORIGEN_ID_LECTURA = "lectura"
+
+
 @dataclass(frozen=True, slots=True)
 class EstadoRegistroSegmento:
     id: UUID
@@ -449,6 +453,9 @@ class EstadoRegistroSegmento:
     # la propia fila, si no tiene eslabón) y campos en que difiere de él.
     lectura_id: UUID | None = None
     campos_discrepantes: tuple[str, ...] = ()
+    # A qué tabla pertenece `id`: un eslabón de traceability_records (lo que
+    # se puede aislar, HU-47) o, sin eslabón, la fila de thermal_readings.
+    origen_id: str = ORIGEN_ID_ESLABON
 
 
 EVENTO_LECTURA_TERMICA = "LECTURA_TERMICA"
@@ -546,6 +553,7 @@ class ResultadoVerificacionSegmento:
     integra: bool
     total_bloques_verificados: int
     registros_del_dispositivo: list[EstadoRegistroSegmento]
+    # Primer eslabón (traceability_records) inconsistente, en orden de cadena.
     primer_registro_inconsistente: UUID | None = None
     estado: EstadoSegmento = EstadoSegmento.INTEGRA
     total_corruptos: int = 0
@@ -554,6 +562,9 @@ class ResultadoVerificacionSegmento:
     # Hash del eslabón inmediatamente anterior al periodo (o génesis).
     hash_ancla: str = GENESIS_HASH
     alcance: str = ALCANCE_VERIFICACION
+    # HU-37 esc. 2: primera fila de thermal_readings sin eslabón (no es un
+    # registro de trazabilidad: no se mezcla con primer_registro_inconsistente).
+    primer_lectura_sin_eslabon: UUID | None = None
 
 
 class VerificarIntegridadPorDispositivoYPeriodoUseCase:
@@ -703,8 +714,9 @@ class VerificarIntegridadPorDispositivoYPeriodoUseCase:
         # HU-37 esc. 2: filas del periodo que ningún eslabón del periodo reclamó.
         sobrantes = self._lecturas_sin_eslabon_en_periodo(cadena, inicio, fin, filas_por_clave)
         corruptos += len(sobrantes)
-        if primer_inconsistente is None and sobrantes:
-            primer_inconsistente = sobrantes[0].id
+        if primer_inconsistente is None:
+            primer_inconsistente = next((r.id for r in sobrantes if r.origen_id == ORIGEN_ID_ESLABON), None)
+        primera_sin_eslabon = next((r.id for r in sobrantes if r.origen_id == ORIGEN_ID_LECTURA), None)
         registros_dispositivo.extend(sobrantes)
 
         if corruptos:
@@ -727,6 +739,7 @@ class VerificarIntegridadPorDispositivoYPeriodoUseCase:
             versiones_hash=tuple(sorted(versiones)),
             hash_ancla=ancla,
             alcance=alcance_para_versiones(versiones),
+            primer_lectura_sin_eslabon=primera_sin_eslabon,
         )
 
     @staticmethod
@@ -756,11 +769,13 @@ class VerificarIntegridadPorDispositivoYPeriodoUseCase:
                 campos = _campos_discrepantes(eslabon, lectura)
             else:
                 tipo, campos = TipoDiscrepancia.LECTURA_SIN_ESLABON, ()
+            # El ID es el del eslabón si lo hay (se puede aislar); si no, el
+            # de la fila, declarado como tal en `origen_id`.
             estados.append(
                 EstadoRegistroSegmento(
-                    id=lectura.id,
+                    id=eslabon.id if eslabon is not None else lectura.id,
                     tipo_evento=EVENTO_LECTURA_TERMICA,
-                    timestamp=lectura.timestamp,
+                    timestamp=eslabon.timestamp if eslabon is not None else lectura.timestamp,
                     device_id=lectura.device_id,
                     integro=False,
                     estado=EstadoRegistro.CORRUPTO,
@@ -768,6 +783,7 @@ class VerificarIntegridadPorDispositivoYPeriodoUseCase:
                     chain_seq=eslabon.chain_seq if eslabon is not None else None,
                     lectura_id=lectura.id,
                     campos_discrepantes=campos,
+                    origen_id=ORIGEN_ID_ESLABON if eslabon is not None else ORIGEN_ID_LECTURA,
                 )
             )
         return estados

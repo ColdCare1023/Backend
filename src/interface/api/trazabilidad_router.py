@@ -186,6 +186,11 @@ async def verificar_integridad_por_dispositivo(
             "primer_registro_inconsistente": (
                 str(resultado.primer_registro_inconsistente) if resultado.primer_registro_inconsistente else None
             ),
+            # HU-37 esc. 2: una fila de thermal_readings sin eslabón no es un
+            # registro de trazabilidad; se declara en su propio campo.
+            "primer_lectura_sin_eslabon": (
+                str(resultado.primer_lectura_sin_eslabon) if resultado.primer_lectura_sin_eslabon else None
+            ),
             "hash_ancla": resultado.hash_ancla,
             "usuario_id": str(usuario.id),
         },
@@ -211,10 +216,12 @@ async def verificar_integridad_por_dispositivo(
                 chain_seq=r.chain_seq,
                 lectura_id=r.lectura_id,
                 campos_discrepantes=list(r.campos_discrepantes),
+                origen_id=r.origen_id,
             )
             for r in resultado.registros_del_dispositivo
         ],
         primer_registro_inconsistente=resultado.primer_registro_inconsistente,
+        primer_lectura_sin_eslabon=resultado.primer_lectura_sin_eslabon,
         alcance=resultado.alcance,
         estado=resultado.estado.value,
         total_corruptos=resultado.total_corruptos,
