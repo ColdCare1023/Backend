@@ -1,10 +1,24 @@
 from datetime import datetime, timezone
+from ipaddress import ip_address
 from uuid import UUID
 
 from src.application.use_cases.registrar_hash_encadenado import RegistrarHashEncadenadoUseCase
 from src.domain.repositories.i_audit_log_repository import IAuditLogRepository
 from src.domain.repositories.i_trazabilidad_repository import ITrazabilidadRepository
 from src.domain.value_objects.resultado_auditoria import ResultadoAuditoria, resultado_de_accion
+
+
+def ip_canonica(ip: str | None) -> str | None:
+    """HU-50 esc. 3: la IP de origen se registra en forma canónica (IPv6 en
+    minúsculas y comprimida, sin espacios), la misma que usa el filtro exacto de
+    GET /api/auditoria. Detrás del proxy llega de X-Forwarded-For tal como la
+    escribió el cliente o el proxy. Lo que no es una IP se conserva igual."""
+    if ip is None:
+        return None
+    try:
+        return str(ip_address(ip.strip()))
+    except ValueError:
+        return ip
 
 
 class AuditarAccionCriticaUseCase:
@@ -50,6 +64,8 @@ class AuditarAccionCriticaUseCase:
         omite, se deriva de la acción. Va también dentro del payload
         encadenado, junto con el actor, para que ambos queden bajo el hash."""
         resultado_final = ResultadoAuditoria(resultado or resultado_de_accion(accion))
+        # La fila y el eslabón encadenado guardan la misma IP canónica.
+        ip_origen = ip_canonica(ip_origen)
         await self._audit_log_repository.registrar(
             usuario_id=usuario_id,
             accion=accion,

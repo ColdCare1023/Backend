@@ -14,9 +14,12 @@ from datetime import datetime, timedelta, timezone
 import pytest
 from sqlalchemy import select
 
+from src.application.use_cases.auditar_accion_critica import AuditarAccionCriticaUseCase
 from src.domain.value_objects.resultado_auditoria import ResultadoAuditoria, resultado_de_accion
 from src.domain.value_objects.rol import Rol
 from src.infrastructure.database.models import AuditLogModel, TraceabilityRecordModel
+from src.infrastructure.database.repositories.audit_log_repository import SQLAlchemyAuditLogRepository
+from src.infrastructure.database.repositories.trazabilidad_repository import SQLAlchemyTrazabilidadRepository
 from src.interface.api.auditoria_router import _celda
 from src.interface.limitador_auditoria import LIMITE_AUDITORIA
 from tests.conftest import auth_header
@@ -155,6 +158,28 @@ async def test_hu50_esc3_filtro_por_ip_de_origen(client, token_auditor, db_sessi
     assert [f["accion"] for f in _bitacora(client, token_auditor, ip_origen="203.0.113.7", resultado="denegado")] == [
         "RBAC_DENEGADO"
     ]
+
+
+async def test_hu50_esc3_la_ip_se_registra_en_forma_canonica(client, token_auditor, db_session_factory):
+    """HU-50 esc. 3: la IP que llega de X-Forwarded-For se guarda tal como
+    vino (IPv6 en mayúsculas o con ceros). Se registra en forma canónica, en la
+    fila y en el eslabón encadenado, para que el filtro exacto la encuentre."""
+    async with db_session_factory() as session:
+        auditoria = AuditarAccionCriticaUseCase(
+            SQLAlchemyAuditLogRepository(session), SQLAlchemyTrazabilidadRepository(session)
+        )
+        await auditoria.execute(None, "LOGIN_FALLIDO", "auth/login", {}, ip_origen="2001:0DB8:0000::00AB")
+        await auditoria.execute(None, "LOGIN_FALLIDO", "auth/login", {}, ip_origen=" 203.0.113.7 ")
+        # Lo que no es una IP (p. ej. el host del TestClient) se conserva igual.
+        await auditoria.execute(None, "LOGIN_FALLIDO", "auth/login", {}, ip_origen="testclient")
+        await session.commit()
+        eslabones = (
+            await session.execute(select(TraceabilityRecordModel).where(TraceabilityRecordModel.tipo_evento == "AUDIT_LOG"))
+        ).scalars().all()
+
+    assert [f["ip_origen"] for f in _bitacora(client, token_auditor, ip_origen="2001:db8::ab")] == ["2001:db8::ab"]
+    assert [f["ip_origen"] for f in _bitacora(client, token_auditor, ip_origen="203.0.113.7")] == ["203.0.113.7"]
+    assert {e.payload["ip_origen"] for e in eslabones} >= {"2001:db8::ab", "203.0.113.7", "testclient"}
 
 
 @pytest.mark.parametrize("ip", ["no-es-ip", "203.0.113", "203.0.113.7/24", "' OR 1=1 --"])

@@ -74,7 +74,8 @@ class SQLAlchemyAuditLogRepository(IAuditLogRepository):
             stmt = stmt.where(_condicion_resultado(ResultadoAuditoria(resultado)))
         if ip_origen is not None:
             # HU-50 esc. 3: coincidencia exacta (la IP llega ya validada y en
-            # forma canónica desde la API).
+            # forma canónica desde la API, y se registra también canónica:
+            # AuditarAccionCriticaUseCase / ip_canonica).
             stmt = stmt.where(AuditLogModel.ip_origen == ip_origen)
         stmt = stmt.order_by(AuditLogModel.created_at.desc()).limit(limite).offset(offset)
         result = await self._session.execute(stmt)
