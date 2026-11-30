@@ -217,8 +217,17 @@ def evento_alerta_actualizada(alerta: AlertaTermica, cambio: str, actor_id: UUID
     }
 
 
-def alerta_to_response(alerta: AlertaTermica, revisada_por_nombre: str | None = None) -> AlertaResponse:
+def alerta_to_response(
+    alerta: AlertaTermica, revisada_por_nombre: str | None = None, ahora: datetime | None = None
+) -> AlertaResponse:
+    # HU-21 esc. 3: el plazo se evalúa al consultar (no hay tarea periódica
+    # que pueda quedarse atrás), con el valor vigente de la configuración.
+    minutos = get_settings().alerta_sin_atencion_minutos
+    ahora = ahora or datetime.now(tz=timezone.utc)
     return AlertaResponse(
+        atencion_vencida=alerta.atencion_vencida(ahora, minutos),
+        atencion_vence_en=alerta.atencion_vence_en(minutos),
+        sin_atencion_minutos=minutos if minutos > 0 else None,
         revisada_por_nombre=revisada_por_nombre,
         id=alerta.id,
         reading_id=alerta.reading_id,

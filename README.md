@@ -241,6 +241,7 @@ no deja la ingesta parada aunque haya habido cortes antes.
 | `NOTIFICACION_COOLDOWN_MINUTOS` | — | `15` | Antiflood de Telegram; el correo se deduplica por episodio |
 | `ALERTA_VENTANA_NORMALIZACION_MINUTOS` | — | `15` | HU-20: reabrir dentro de la ventana es el mismo episodio (sin correo nuevo). HU-21 esc. 3: una alerta ya ATENDIDA nunca se reabre; la nueva excursión es otra alerta PENDIENTE, con su correo |
 | `ALERTA_PREVENTIVA_MINUTOS_NORMALES` | — | `10` | HU-20: minutos seguidos en Normal para resolver una alerta preventiva; `0` la cierra con la primera lectura normal |
+| `ALERTA_SIN_ATENCION_MINUTOS` | — | `30` | HU-21 esc. 3: tiempo operativo configurado. Una alerta no ATENDIDA tras N min desde que se abrió sale con `atencion_vencida: true` en `/api/alertas` (y su `atencion_vence_en`) y sigue pendiente de acción; el dashboard la marca «Vencida». `0` = sin plazo. Valor provisional, pendiente de ratificar con el asesor (ver [docs/operacion/DECISIONES_PROVISIONALES_R5.md](docs/operacion/DECISIONES_PROVISIONALES_R5.md)) |
 | `TELEGRAM_*` | si se habilita | | Canal opcional |
 | `SMS_*` | — | | **Retiradas** (HU-53 fuera del alcance): se ignoran sin impedir el arranque; se pueden borrar del entorno |
 | `BROKER_API_URL`, `BROKER_API_KEY`, `BROKER_API_SECRET` | — | `https://…/api/v5` | API de administración de EMQX: expulsa sesiones y, en modo `api`, crea y retira las credenciales de los nodos. Cada resultado queda en la bitácora (`BROKER_OPERACION_SINCRONIZADA`, `BROKER_OPERACION_PENDIENTE`, `BROKER_OPERACION_FALLIDA`) |

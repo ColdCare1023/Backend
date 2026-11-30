@@ -1,5 +1,5 @@
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from uuid import UUID
 
 from src.domain.exceptions import DomainError
@@ -65,6 +65,21 @@ class AlertaTermica:
     # la que ancla la alerta en el periodo de un reporte. La llenan las
     # consultas del reporte; None en el resto.
     capturada_en: datetime | None = None
+
+    def atencion_vence_en(self, minutos_sin_atencion: int) -> datetime | None:
+        """HU-21 esc. 3: instante a partir del cual la alerta, si sigue sin
+        atención, se considera vencida. None si no hay plazo (0), si ya fue
+        ATENDIDA o si no consta cuándo se abrió."""
+        if minutos_sin_atencion <= 0 or self.estado == EstadoAlerta.ATENDIDA or self.created_at is None:
+            return None
+        return _a_utc(self.created_at) + timedelta(minutes=minutos_sin_atencion)
+
+    def atencion_vencida(self, ahora: datetime, minutos_sin_atencion: int) -> bool:
+        """HU-21 esc. 3: sigue sin atención (PENDIENTE o RECONOCIDA sin acción
+        correctiva) más allá del tiempo operativo configurado. No cambia el
+        estado: la alerta sigue pendiente de acción."""
+        vence = self.atencion_vence_en(minutos_sin_atencion)
+        return vence is not None and _a_utc(ahora) >= vence
 
     def marcar_revisada(self, usuario_id: UUID) -> None:
         self.revisada = True

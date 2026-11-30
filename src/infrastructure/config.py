@@ -291,6 +291,13 @@ class Settings(BaseSettings):
     # anterior). Con los modos de IA por defecto no se abren preventivas, así
     # que este valor solo actúa con un modelo aprobado (o el legado «activo»).
     alerta_preventiva_minutos_normales: int = Field(default=10, ge=0, le=240)
+    # HU-21 esc. 3: «tiempo operativo configurado». Una alerta que sigue sin
+    # atención (no ATENDIDA) más allá de estos minutos desde que se abrió se
+    # marca como vencida en la API (`atencion_vencida`) y en el dashboard, y
+    # sigue pendiente de acción. Los documentos no fijan el valor: 30 es una
+    # decisión provisional, pendiente de ratificar con el asesor. 0 = sin
+    # plazo (la alerta queda pendiente sin marca de vencida).
+    alerta_sin_atencion_minutos: int = Field(default=30, ge=0, le=24 * 60)
 
     # HU-07: antigüedad máxima de una lectura del nodo (reenvío del buffer
     # LittleFS tras un corte). Más vieja que esto va a cuarentena como

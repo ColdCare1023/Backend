@@ -365,6 +365,13 @@ class AlertaResponse(BaseModel):
     # Aditivo (HU-38 esc. 3): hora de captura de la lectura inicial, la que
     # ancla la alerta en el periodo del reporte BPA. Solo en ese reporte.
     capturada_en: datetime | None = None
+    # HU-21 esc. 3: la alerta sigue sin atención (no ATENDIDA) más allá del
+    # tiempo operativo configurado (ALERTA_SIN_ATENCION_MINUTOS). Aditivo: un
+    # cliente anterior lo ignora. `atencion_vence_en` es None sin plazo (0) o
+    # si ya fue atendida.
+    atencion_vencida: bool = False
+    atencion_vence_en: datetime | None = None
+    sin_atencion_minutos: int | None = None
 
 
 class AccionCorrectivaCreateRequest(_PeticionEstricta):
