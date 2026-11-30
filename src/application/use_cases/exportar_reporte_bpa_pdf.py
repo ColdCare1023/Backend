@@ -342,6 +342,8 @@ class ExportarReporteBPAPDFUseCase:
                 registrado_en=_como_utc(d["created_at"]) if d.get("created_at") else None,
                 episodios=episodios_por_equipo.get(d["id"], []),
                 max_brechas=None,
+                # Un equipo sin ninguna lectura en el periodo es la brecha más larga.
+                sin_telemetria_es_brecha=True,
             )
             brechas.extend(  # sin catálogo, `dispositivos` está vacío
                 {

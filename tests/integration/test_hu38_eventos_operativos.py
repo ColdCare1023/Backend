@@ -22,6 +22,7 @@ from src.application.use_cases.consultar_serie_termica import CAUSA_BUFFER_AGOTA
 from src.application.use_cases.exportar_reporte_bpa_pdf import ExportarReporteBPAPDFUseCase
 from src.application.use_cases.verificar_integridad_registro import VerificarIntegridadRegistroUseCase
 from src.infrastructure.database.models import (
+    DeviceModel,
     EpisodioBufferSaturadoModel,
     IncidenteOperativoModel,
     ThermalReadingModel,
@@ -145,7 +146,7 @@ async def _sembrar_volumen_alto(fabrica) -> None:
         await session.commit()
 
 
-async def _reporte(fabrica, desde: datetime, hasta: datetime) -> dict:
+async def _reporte(fabrica, desde: datetime, hasta: datetime, device_id: str | None = DEVICE) -> dict:
     espia = _GeneradorEspia()
     async with fabrica() as session:
         trazabilidad = SQLAlchemyTrazabilidadRepository(session)
@@ -167,7 +168,7 @@ async def _reporte(fabrica, desde: datetime, hasta: datetime) -> dict:
             usuario_nombre="QF",
             fecha_desde=desde,
             fecha_hasta=hasta,
-            device_id=DEVICE,
+            device_id=device_id,
         )
         await session.rollback()
     return espia.datos
@@ -231,6 +232,60 @@ async def test_hu38_esc3_sin_eventos_el_reporte_lo_declara_vacio(
     texto = _textos(GeneradorReporteBPAPDF()._seccion_eventos_operativos(eventos))
     assert "Eventos operativos del período" in texto
     assert "No se registraron incidentes operativos" in texto
+
+
+DEVICE_MUDO = "FARM-HU38-EV-02"
+
+
+async def _registrado_hace(fabrica, device_id: str, antiguedad: timedelta) -> None:
+    async with fabrica() as session:
+        (await session.get(DeviceModel, device_id)).created_at = AHORA - antiguedad
+        await session.commit()
+
+
+async def _sembrar_lecturas(fabrica, device_id: str, inicio: datetime, n: int) -> None:
+    async with fabrica() as session:
+        session.add_all(
+            ThermalReadingModel(
+                device_id=device_id, timestamp=inicio + timedelta(seconds=10 * i),
+                temperatura_interna=5.0, temperatura_ambiental=21.0, humedad_ambiental=50.0,
+                apertura_refrigerador=False, estado_conectividad="online", boot_id=1, seq_no=i + 1,
+            )
+            for i in range(n)
+        )
+        await session.commit()
+
+
+async def test_hu38_esc3_un_equipo_sin_telemetria_en_todo_el_periodo_es_una_brecha(
+    client, token_admin, token_farmaceutico, db_session_factory
+):
+    """HU-38 esc. 3: el nodo registrado que no envió nada en todo el período es
+    la brecha más larga posible; el reporte sin dispositivo no puede decir que
+    la serie no presenta brechas."""
+    _alta(client, token_admin)
+    respuesta = client.post(
+        "/api/dispositivos",
+        json={"device_id": DEVICE_MUDO, "ubicacion": "Cámara 2", "sensores_habilitados": ["ds18b20"]},
+        headers=auth_header(token_admin),
+    )
+    assert respuesta.status_code == 201, respuesta.text
+    await _registrado_hace(db_session_factory, DEVICE, timedelta(hours=12))
+    await _registrado_hace(db_session_factory, DEVICE_MUDO, timedelta(hours=12))
+    await _sembrar_lecturas(db_session_factory, DEVICE, AHORA - timedelta(hours=12), 6)
+
+    eventos = (
+        await _reporte(db_session_factory, AHORA - timedelta(days=1), HASTA_FUTURO, device_id=None)
+    )["eventos_operativos"]
+
+    [mudo] = [b for b in eventos["brechas"] if b["device_id"] == DEVICE_MUDO]
+    assert mudo["desde"] == AHORA - timedelta(hours=12)  # desde el alta, no desde el inicio del período
+    assert mudo["hasta"] >= AHORA and mudo["abierta"] is True  # sigue sin datos
+    assert mudo["causa"] == "sin_datos"
+    [con_datos] = [b for b in eventos["brechas"] if b["device_id"] == DEVICE]
+    assert con_datos["desde"] == AHORA - timedelta(hours=12) + timedelta(seconds=50)  # tras su última lectura
+    texto = _textos(GeneradorReporteBPAPDF()._seccion_eventos_operativos(eventos))
+    assert "no presenta brechas" not in texto
+    assert DEVICE_MUDO in texto
 
 
 # ── Maquetación: todas las filas, en tablas paginadas ─────────────────────

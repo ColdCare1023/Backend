@@ -121,14 +121,23 @@ async def detectar_brechas(
     estado_nodo: IEstadoNodoRepository | None = None,
     episodios: list[EpisodioBufferSaturado] | None = None,
     max_brechas: int | None = MAX_BRECHAS,
+    sin_telemetria_es_brecha: bool = False,
 ) -> tuple[list[BrechaSerie], bool]:
     """HU-31/HU-48: tramos sin telemetría del periodo mayores que el umbral de
     silencio, clasificados por causa. Lo usan la serie en vivo (con tope
     `MAX_BRECHAS`) y el reporte PDF de HU-38 (`max_brechas=None`: todas, con
     los episodios de buffer ya consultados en `episodios`). Devuelve las
-    brechas y si se recortaron."""
+    brechas y si se recortaron.
+
+    `sin_telemetria_es_brecha` (HU-38 esc. 3): un nodo ya registrado que no
+    envió ninguna lectura en el periodo es una única brecha, del alta (o del
+    inicio) hasta el fin útil. La serie en vivo no lo activa: allí un periodo
+    sin lecturas es el estado vacío de HU-31 esc. 2."""
     huecos: list[tuple[datetime, datetime, bool]] = []
     truncadas = False
+    # Tiempo previo al alta del equipo: no cuenta como silencio.
+    inicio_util = max(desde, _utc(registrado_en)) if registrado_en else desde
+    fin_util = min(hasta, ahora)
     if resumen.lecturas:
         limite = None if max_brechas is None else max_brechas + 1
         internos = await lecturas.detectar_huecos(device_id, desde, hasta, umbral_segundos, limite)
@@ -136,14 +145,14 @@ async def detectar_brechas(
         # Bordes del periodo: antes de la primera lectura (sin contar el
         # tiempo previo al alta del equipo) y después de la última (hasta
         # ahora, si el periodo llega al presente: brecha en curso).
-        inicio_util = max(desde, _utc(registrado_en)) if registrado_en else desde
         primera, ultima = resumen.primera_lectura_en, resumen.ultima_lectura_en
         if primera is not None and (primera - inicio_util).total_seconds() > umbral_segundos:
             huecos.append((inicio_util, primera, False))
         huecos.extend((a, b, False) for a, b in internos[:max_brechas])
-        fin_util = min(hasta, ahora)
         if ultima is not None and (fin_util - ultima).total_seconds() > umbral_segundos:
             huecos.append((ultima, fin_util, hasta >= ahora))
+    elif sin_telemetria_es_brecha and (fin_util - inicio_util).total_seconds() > umbral_segundos:
+        huecos.append((inicio_util, fin_util, hasta >= ahora))
 
     if episodios is None:
         episodios = []
