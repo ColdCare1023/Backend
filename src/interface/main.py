@@ -16,6 +16,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.trustedhost import TrustedHostMiddleware
 from pydantic import ValidationError
 from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.application.use_cases.actualizar_conectividad import (
     ActualizarConectividadUseCase,
@@ -895,6 +896,145 @@ async def _rechazar_payload_invalido(
         )
 
 
+async def _atender_lectura_existente(
+    existente: LecturaTermica,
+    lectura: LecturaTermica,
+    session: AsyncSession,
+    payload: LecturaPayload,
+    message: aiomqtt.Message,
+    client: aiomqtt.Client | None,
+    broadcaster: SSEBroadcaster,
+    notificaciones: DespachadorNotificaciones | None,
+) -> None:
+    """HU-11 / HU-22 esc. 4: la identidad de la lectura ya está persistida.
+    Lo usan la consulta previa y la inserción que pierde una carrera
+    (`agregar_si_no_existe` con creada=False), para que ambas rutas comparen el
+    contenido y acusen igual: un duplicado no se trata como un COMMIT nuevo."""
+    logger.info("Lectura MQTT duplicada omitida: %s/%s", payload.device_id, payload.timestamp)
+    # HU-11: un reenvío idéntico es un duplicado inocuo; el mismo identificador
+    # con valores distintos es un CONFLICTO y no se puede descartar sin dejar
+    # rastro: la lectura original se conserva y la recibida queda auditada.
+    if _payload_en_conflicto(existente, lectura):
+        auditoria = AuditarAccionCriticaUseCase(
+            SQLAlchemyAuditLogRepository(session), SQLAlchemyTrazabilidadRepository(session)
+        )
+        await auditoria.execute(
+            usuario_id=None,
+            accion="LECTURA_CONFLICTO",
+            recurso="mqtt/lecturas",
+            detalle={
+                "device_id": payload.device_id,
+                "timestamp": payload.timestamp.isoformat(),
+                "reading_id_recibido": payload.reading_id,
+                "boot_id_recibido": payload.boot_id,
+                "seq_no_recibido": payload.seq_no,
+                "reading_id_existente": existente.reading_id,
+                "temperatura_interna_recibida": payload.temperatura_interna,
+                "temperatura_ambiental_recibida": payload.temperatura_ambiental,
+                "humedad_ambiental_recibida": payload.humedad_ambiental,
+            },
+            ip_origen=None,
+        )
+        colision = await abrir_incidente(
+            SQLAlchemyIncidenteRepository(session), auditoria, payload.device_id, TIPO_COLISION_CLAVE,
+            datetime.now(timezone.utc),
+            {"boot_id": payload.boot_id, "seq_no": payload.seq_no,
+             "reading_id": payload.reading_id, "timestamp": payload.timestamp.isoformat()},
+        )
+        await session.commit()
+        if colision is not None:
+            if notificaciones is not None:
+                notificaciones.encolar(colision[1])
+            await broadcaster.publicar(colision[0].como_evento_sse(), tipo_sse(colision[0]))
+        logger.warning(
+            "Conflicto de lectura MQTT %s/%s: mismo identificador, contenido distinto.",
+            payload.device_id, payload.timestamp,
+        )
+        await _publicar_ack_lectura(
+            client, payload.device_id, payload.reading_id, payload.timestamp,
+            estado="conflicto_payload", boot_id=payload.boot_id, seq_no=payload.seq_no,
+            contenido=message.payload,
+        )
+        return
+    # HU-07 Escenario 2: el nodo puede reenviar un bloque cuyo COMMIT
+    # ya ocurrió (el acuse anterior se perdió, o reanudó desde un
+    # archivo previo al último confirmado). Confirmar de nuevo permite
+    # que LittleFS lo borre en vez de reintentar indefinidamente.
+    await _publicar_ack_lectura(
+        client, payload.device_id, payload.reading_id or existente.reading_id, payload.timestamp,
+        estado="duplicado", boot_id=payload.boot_id, seq_no=payload.seq_no,
+        contenido=message.payload,
+    )
+
+
+async def _rechazar_lectura_no_autorizada(
+    exc: DispositivoNoAutorizadoError,
+    session: AsyncSession,
+    payload: LecturaPayload,
+    message: aiomqtt.Message,
+    client: aiomqtt.Client | None,
+    broadcaster: SSEBroadcaster,
+    notificaciones: DespachadorNotificaciones | None,
+) -> None:
+    """HU-44: rechazo de la telemetría de un dispositivo que ya no aporta
+    evidencia (dado de baja, credencial revocada o rotación por compromiso en
+    curso). Lo usan la comprobación previa a la búsqueda de duplicados y la de
+    `use_case.execute`, para que ambas auditen y acusen igual."""
+    if isinstance(exc, CredencialEnCuarentenaError):
+        suprimidos = LIMITE_AUDITORIA.permitir("lectura_retenida", payload.device_id)
+        if suprimidos is not None:
+            await AuditarAccionCriticaUseCase(
+                SQLAlchemyAuditLogRepository(session), SQLAlchemyTrazabilidadRepository(session)
+            ).execute(
+                usuario_id=None,
+                accion="LECTURA_RETENIDA_ROTACION_COMPROMISO",
+                recurso="mqtt/lecturas",
+                detalle={"device_id": payload.device_id, "suprimidos_desde_anterior": suprimidos},
+                ip_origen=None,
+            )
+            await session.commit()
+        logger.warning("Lectura retenida: rotación por compromiso en curso para %s", payload.device_id)
+        # HU-44: rechazo TRANSITORIO, sin acuse a propósito. El nodo legítimo
+        # conserva la lectura en LittleFS y la reenvía cuando prueba que tiene
+        # el token nuevo. La regla 2-8 °C se aplica igual (origen no verificado).
+        await _atender_retencion(
+            payload.device_id, client, broadcaster, notificaciones,
+            temperatura=payload.temperatura_interna, capturada_en=payload.timestamp,
+            origen="lectura_retenida", boot_id=payload.boot_id, seq_no=payload.seq_no,
+        )
+        return
+    revocada = isinstance(exc, CredencialRevocadaError)
+    # Revocada: tope de filas como en la retención; sin él cada reintento
+    # del nodo encadena una fila nueva sin límite.
+    suprimidos = LIMITE_AUDITORIA.permitir("lectura_revocada", payload.device_id) if revocada else 0
+    if suprimidos is not None:
+        await AuditarAccionCriticaUseCase(
+            SQLAlchemyAuditLogRepository(session), SQLAlchemyTrazabilidadRepository(session)
+        ).execute(
+            usuario_id=None,
+            accion="LECTURA_RECHAZADA_CREDENCIAL_REVOCADA" if revocada else "DISPOSITIVO_RECHAZADO",
+            recurso="mqtt/lecturas",
+            detalle={"device_id": payload.device_id}
+            | ({"suprimidos_desde_anterior": suprimidos} if revocada else {}),
+            ip_origen=None,
+        )
+        await session.commit()
+    logger.warning("Dispositivo no autorizado rechazado: %s (%s)", payload.device_id, exc)
+    # HU-07: rechazo PERMANENTE ya auditado — sin acuse, el firmware
+    # reintentaría este bloque para siempre y bloquearía toda la cola
+    # FIFO detrás de él. HU-44: el acuse sale ANTES de expulsar la
+    # sesión; si no, la desconexión se lo lleva y el nodo reintenta.
+    await _publicar_ack_lectura(
+        client, payload.device_id, payload.reading_id, payload.timestamp,
+        estado="dispositivo_no_autorizado", boot_id=payload.boot_id, seq_no=payload.seq_no,
+        contenido=message.payload,
+        # Revocada: `revoked` (el nodo conserva su cola). Dado de baja: `rejected`.
+        status=contrato_v1.STATUS_REVOCADO if revocada else None,
+    )
+    if revocada:
+        await _expulsar_sesion_revocada(payload.device_id)
+
+
 async def _procesar_lectura_mqtt(
     message: aiomqtt.Message,
     broadcaster: SSEBroadcaster,
@@ -1052,6 +1192,17 @@ async def _procesar_lectura_mqtt(
         )
         if telemetria_v1 is not None:
             lectura.payload = {**(lectura.payload or {}), **contrato_v1.evidencia_v1(telemetria_v1)}
+        # HU-44 esc. 1: la autorización va ANTES de buscar la lectura existente.
+        # Si no, un nodo revocado que reenvía una identidad ya guardada recibía
+        # `duplicate` sin auditarse como rechazo, y con otro contenido abría
+        # LECTURA_CONFLICTO, el incidente colision_clave y su correo.
+        try:
+            await use_case.autorizar(lectura)
+        except DispositivoNoAutorizadoError as exc:
+            await _rechazar_lectura_no_autorizada(
+                exc, session, payload, message, client, broadcaster, notificaciones
+            )
+            return
         # Reenvío QoS1: no publicar un segundo SSE lógico. El caso de uso
         # conserva misma garantía en BD; este guard evita notificación doble.
         # HU-11: con boot_id+seq_no (firmware nuevo) esa es la identidad real
@@ -1067,120 +1218,20 @@ async def _procesar_lectura_mqtt(
                 payload.device_id, payload.timestamp
             )
         if existente is not None:
-            logger.info("Lectura MQTT duplicada omitida: %s/%s", payload.device_id, payload.timestamp)
-            # HU-11: un reenvío idéntico es un duplicado inocuo; el mismo identificador
-            # con valores distintos es un CONFLICTO y no se puede descartar sin dejar
-            # rastro: la lectura original se conserva y la recibida queda auditada.
-            if _payload_en_conflicto(existente, lectura):
-                auditoria = AuditarAccionCriticaUseCase(
-                    SQLAlchemyAuditLogRepository(session), SQLAlchemyTrazabilidadRepository(session)
-                )
-                await auditoria.execute(
-                    usuario_id=None,
-                    accion="LECTURA_CONFLICTO",
-                    recurso="mqtt/lecturas",
-                    detalle={
-                        "device_id": payload.device_id,
-                        "timestamp": payload.timestamp.isoformat(),
-                        "reading_id_recibido": payload.reading_id,
-                        "boot_id_recibido": payload.boot_id,
-                        "seq_no_recibido": payload.seq_no,
-                        "reading_id_existente": existente.reading_id,
-                        "temperatura_interna_recibida": payload.temperatura_interna,
-                        "temperatura_ambiental_recibida": payload.temperatura_ambiental,
-                        "humedad_ambiental_recibida": payload.humedad_ambiental,
-                    },
-                    ip_origen=None,
-                )
-                colision = await abrir_incidente(
-                    SQLAlchemyIncidenteRepository(session), auditoria, payload.device_id, TIPO_COLISION_CLAVE,
-                    datetime.now(timezone.utc),
-                    {"boot_id": payload.boot_id, "seq_no": payload.seq_no,
-                     "reading_id": payload.reading_id, "timestamp": payload.timestamp.isoformat()},
-                )
-                await session.commit()
-                if colision is not None:
-                    if notificaciones is not None:
-                        notificaciones.encolar(colision[1])
-                    await broadcaster.publicar(colision[0].como_evento_sse(), tipo_sse(colision[0]))
-                logger.warning(
-                    "Conflicto de lectura MQTT %s/%s: mismo identificador, contenido distinto.",
-                    payload.device_id, payload.timestamp,
-                )
-                await _publicar_ack_lectura(
-                    client, payload.device_id, payload.reading_id, payload.timestamp,
-                    estado="conflicto_payload", boot_id=payload.boot_id, seq_no=payload.seq_no,
-                    contenido=message.payload,
-                )
-                return
-            # HU-07 Escenario 2: el nodo puede reenviar un bloque cuyo COMMIT
-            # ya ocurrió (el acuse anterior se perdió, o reanudó desde un
-            # archivo previo al último confirmado). Confirmar de nuevo permite
-            # que LittleFS lo borre en vez de reintentar indefinidamente.
-            await _publicar_ack_lectura(
-                client, payload.device_id, payload.reading_id or existente.reading_id, payload.timestamp,
-                estado="duplicado", boot_id=payload.boot_id, seq_no=payload.seq_no,
-                contenido=message.payload,
+            await _atender_lectura_existente(
+                existente, lectura, session, payload, message, client, broadcaster, notificaciones
             )
             return
 
         episodio_previo = await alerta_repository.obtener_episodio_abierto(payload.device_id)
         try:
             lectura_guardada = await use_case.execute(lectura)
-        except CredencialEnCuarentenaError:
-            suprimidos = LIMITE_AUDITORIA.permitir("lectura_retenida", payload.device_id)
-            if suprimidos is not None:
-                await AuditarAccionCriticaUseCase(
-                    SQLAlchemyAuditLogRepository(session), SQLAlchemyTrazabilidadRepository(session)
-                ).execute(
-                    usuario_id=None,
-                    accion="LECTURA_RETENIDA_ROTACION_COMPROMISO",
-                    recurso="mqtt/lecturas",
-                    detalle={"device_id": payload.device_id, "suprimidos_desde_anterior": suprimidos},
-                    ip_origen=None,
-                )
-                await session.commit()
-            logger.warning("Lectura retenida: rotación por compromiso en curso para %s", payload.device_id)
-            # HU-44: rechazo TRANSITORIO, sin acuse a propósito. El nodo legítimo
-            # conserva la lectura en LittleFS y la reenvía cuando prueba que tiene
-            # el token nuevo. La regla 2-8 °C se aplica igual (origen no verificado).
-            await _atender_retencion(
-                payload.device_id, client, broadcaster, notificaciones,
-                temperatura=payload.temperatura_interna, capturada_en=payload.timestamp,
-                origen="lectura_retenida", boot_id=payload.boot_id, seq_no=payload.seq_no,
-            )
-            return
         except DispositivoNoAutorizadoError as exc:
-            revocada = isinstance(exc, CredencialRevocadaError)
-            # Revocada: tope de filas como en la retención; sin él cada reintento
-            # del nodo encadena una fila nueva sin límite.
-            suprimidos = LIMITE_AUDITORIA.permitir("lectura_revocada", payload.device_id) if revocada else 0
-            if suprimidos is not None:
-                await AuditarAccionCriticaUseCase(
-                    SQLAlchemyAuditLogRepository(session), SQLAlchemyTrazabilidadRepository(session)
-                ).execute(
-                    usuario_id=None,
-                    accion="LECTURA_RECHAZADA_CREDENCIAL_REVOCADA" if revocada else "DISPOSITIVO_RECHAZADO",
-                    recurso="mqtt/lecturas",
-                    detalle={"device_id": payload.device_id}
-                    | ({"suprimidos_desde_anterior": suprimidos} if revocada else {}),
-                    ip_origen=None,
-                )
-                await session.commit()
-            logger.warning("Dispositivo no autorizado rechazado: %s (%s)", payload.device_id, exc)
-            # HU-07: rechazo PERMANENTE ya auditado — sin acuse, el firmware
-            # reintentaría este bloque para siempre y bloquearía toda la cola
-            # FIFO detrás de él. HU-44: el acuse sale ANTES de expulsar la
-            # sesión; si no, la desconexión se lo lleva y el nodo reintenta.
-            await _publicar_ack_lectura(
-                client, payload.device_id, payload.reading_id, payload.timestamp,
-                estado="dispositivo_no_autorizado", boot_id=payload.boot_id, seq_no=payload.seq_no,
-                contenido=message.payload,
-                # Revocada: `revoked` (el nodo conserva su cola). Dado de baja: `rejected`.
-                status=contrato_v1.STATUS_REVOCADO if revocada else None,
+            # Incluye la cuarentena (CredencialEnCuarentenaError): la credencial
+            # pudo cambiar entre la comprobación previa y esta.
+            await _rechazar_lectura_no_autorizada(
+                exc, session, payload, message, client, broadcaster, notificaciones
             )
-            if revocada:
-                await _expulsar_sesion_revocada(payload.device_id)
             return
         except LecturaInvalidaError as exc:
             # El caso de uso ya dejó el motivo del rechazo en audit_logs (p. ej.
@@ -1196,6 +1247,16 @@ async def _procesar_lectura_mqtt(
                 client, payload.device_id, payload.reading_id, payload.timestamp,
                 estado="lectura_invalida", boot_id=payload.boot_id, seq_no=payload.seq_no,
                 contenido=message.payload,
+            )
+            return
+        if use_case.lectura_existente is not None:
+            # HU-22 esc. 4 (carrera): otra entrega con la misma identidad pasó
+            # también la consulta previa y la persistió antes. Sin esto se acusaba
+            # `commit_confirmado` con la fila ganadora: el conflicto no quedaba
+            # auditado y el nodo borraba su copia.
+            await _atender_lectura_existente(
+                use_case.lectura_existente, lectura, session, payload, message, client, broadcaster,
+                notificaciones,
             )
             return
         # IOT-007: reloj del nodo adelantado o con saltos dentro del arranque

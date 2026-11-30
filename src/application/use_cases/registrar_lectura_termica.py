@@ -119,6 +119,10 @@ class RegistrarLecturaTermicaUseCase:
         self._incidentes = incidente_repository
         self._trazabilidad = trazabilidad_repository
         self.cambios_incidente: list[CambioIncidente] = []
+        # HU-22 esc. 4: lectura ya persistida con la misma identidad que `execute`
+        # devolvió en lugar de crear una (consulta previa o carrera perdida en la
+        # inserción). Quien acusa al nodo la compara con la recibida.
+        self.lectura_existente: LecturaTermica | None = None
         self.avisos_incidente: list[AvisoSinDatos] = []
         # La alerta crítica no depende de la IA: tope de tiempo y excepciones
         # absorbidas (None = sin tope, el comportamiento anterior).
@@ -157,6 +161,12 @@ class RegistrarLecturaTermicaUseCase:
         """HU-53: avisos de excursión crítica decididos en esta ejecución. Quien
         hace COMMIT los entrega al despachador DESPUÉS del commit (D2)."""
         return self._generar_alerta.avisos_pendientes
+
+    async def autorizar(self, lectura: LecturaTermica) -> None:
+        """HU-44 esc. 1: la misma comprobación con la que empieza `execute`,
+        expuesta para que el consumidor MQTT la haga ANTES de buscar duplicados
+        o conflictos. Lanza DispositivoNoAutorizadoError (o sus subclases)."""
+        await self._autorizar_dispositivo(lectura.device_id, es_manual=lectura.es_manual)
 
     async def _autorizar_dispositivo(self, device_id: str, *, es_manual: bool = False) -> None:
         if self._device_repository is None:
@@ -283,7 +293,7 @@ class RegistrarLecturaTermicaUseCase:
         if lectura.received_at is None:
             lectura.received_at = datetime.now(tz=timezone.utc)
 
-        await self._autorizar_dispositivo(lectura.device_id, es_manual=lectura.es_manual)
+        await self.autorizar(lectura)
 
         # B-10: un instante implausible se rechaza ANTES de persistir. Aceptar
         # timestamps futuros permitiría insertar registros que alteran el orden
@@ -337,6 +347,7 @@ class RegistrarLecturaTermicaUseCase:
                     lectura.device_id, lectura.timestamp
                 )
         if existente is not None:
+            self.lectura_existente = existente
             return existente
 
         # HU-17: solo lecturas capturadas antes de esta (una lectura reenviada
@@ -438,6 +449,7 @@ class RegistrarLecturaTermicaUseCase:
         if not creada:
             # Otra transacción persistió la misma lectura entre la consulta y
             # la inserción: ya tiene su eslabón y su alerta; esta no agrega nada.
+            self.lectura_existente = lectura_guardada
             return lectura_guardada
         if prediccion is not None and lectura_guardada.id is not None:
             await self._prediccion_preventiva.registrar(prediccion, lectura_guardada.id)
