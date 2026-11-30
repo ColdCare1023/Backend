@@ -1624,7 +1624,10 @@ async def _aplicar_version_activa() -> None:
 @contextlib.asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     settings = get_settings()
-    app.state.sse_broadcaster = SSEBroadcaster()
+    app.state.sse_broadcaster = SSEBroadcaster(
+        tam_buffer_reenvio=settings.sse_tam_buffer_reenvio,
+        segundos_retencion_sin_clientes=settings.sse_retencion_sin_clientes_s,
+    )
     if (
         settings.environment == "production"
         and settings.mqtt_enabled

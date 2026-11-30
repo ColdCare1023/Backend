@@ -25,8 +25,16 @@ TAM_COLA_SUSCRIPTOR = 100
 SEGUNDOS_ENTRE_AVISOS_DESCARTE = 60.0
 # HU-19 esc. 1: eventos que se retienen para reenviarlos a un cliente que
 # reconecta con Last-Event-ID. Mayor que la cola de un flujo, para que un
-# cliente cerrado por cola llena recupere todo lo que se le descartó.
-TAM_BUFFER_REENVIO = 500
+# cliente cerrado por cola llena recupere todo lo que se le descartó; 2000
+# cubre la ráfaga del banco de HU-12 (20 nodos x 50 lecturas = 1000 eventos).
+# Configurable con SSE_TAM_BUFFER_REENVIO.
+TAM_BUFFER_REENVIO = 2000
+# HU-19 esc. 1 con una sola pestaña: segundos, desde que se va el último
+# cliente, durante los que los eventos se siguen reteniendo (sin despacharse)
+# para reenviarlos cuando reconecte. Cubre el backoff del frontend (1 s a
+# 30 s). Pasado ese tiempo, HU-19 esc. 2: sin clientes ni se serializa.
+# Configurable con SSE_RETENCION_SIN_CLIENTES_S (0 = no retener).
+SEGUNDOS_RETENCION_SIN_CLIENTES = 60.0
 # Evento que pide al cliente recargar por la API REST: lo perdido no puede
 # reenviarse (otra instancia, id fuera del buffer o emitido sin clientes).
 EVENTO_RESINCRONIZAR = "resincronizar"
@@ -39,7 +47,12 @@ _ACTIVOS: "weakref.WeakSet[SSEBroadcaster]" = weakref.WeakSet()
 class SSEBroadcaster:
     """Difunde eventos de lecturas térmicas a todos los clientes SSE conectados."""
 
-    def __init__(self, reloj: Callable[[], float] = time.monotonic) -> None:
+    def __init__(
+        self,
+        reloj: Callable[[], float] = time.monotonic,
+        tam_buffer_reenvio: int = TAM_BUFFER_REENVIO,
+        segundos_retencion_sin_clientes: float = SEGUNDOS_RETENCION_SIN_CLIENTES,
+    ) -> None:
         self._subscribers: set[asyncio.Queue] = set()
         self.cerrado = False
         # HU-32 esc. 3: descartes desde el arranque del proceso.
@@ -59,7 +72,12 @@ class SSEBroadcaster:
         self._ultimo_n = 0
         # (n, mensaje) consecutivos; se vacía si un evento no se retuvo (sin
         # clientes), porque un reenvío con huecos ocultaría la pérdida.
-        self._retenidos: deque[tuple[int, str]] = deque(maxlen=TAM_BUFFER_REENVIO)
+        self._tam_buffer_reenvio = tam_buffer_reenvio
+        self._retenidos: deque[tuple[int, str]] = deque(maxlen=tam_buffer_reenvio)
+        # Momento (reloj) en que se fue el último cliente; None mientras haya
+        # alguno o si nunca hubo ninguno (desde el arranque no se retiene).
+        self._segundos_retencion = segundos_retencion_sin_clientes
+        self._sin_clientes_desde: float | None = None
         self._eventos_reenviados = 0
         self._reconexiones_con_reenvio = 0
         self._reconexiones_sin_reenvio = 0
@@ -68,12 +86,21 @@ class SSEBroadcaster:
     def subscribe(self) -> asyncio.Queue:
         queue: asyncio.Queue = asyncio.Queue(maxsize=TAM_COLA_SUSCRIPTOR)
         self._subscribers.add(queue)
+        self._sin_clientes_desde = None
         if self.cerrado:
             _avisar_fin(queue)
         return queue
 
     def unsubscribe(self, queue: asyncio.Queue) -> None:
         self._subscribers.discard(queue)
+        if not self._subscribers:
+            self._sin_clientes_desde = self._reloj()
+
+    def _reteniendo_sin_clientes(self) -> bool:
+        return (
+            self._sin_clientes_desde is not None
+            and self._reloj() - self._sin_clientes_desde < self._segundos_retencion
+        )
 
     def cerrar(self) -> int:
         """N1: apagado del proceso. Cada stream abierto (y el que abra después)
@@ -91,11 +118,14 @@ class SSEBroadcaster:
         estados IA sin obligar al cliente a inferirlos desde texto.
 
         HU-19 esc. 2: sin clientes conectados el despacho se omite (ni siquiera
-        se serializa); el dato ya quedó en PostgreSQL para consultas históricas."""
+        se serializa); el dato ya quedó en PostgreSQL para consultas históricas.
+        Excepción acotada (HU-19 esc. 1): durante SSE_RETENCION_SIN_CLIENTES_S
+        desde que se fue el último cliente el evento se serializa y se retiene,
+        sin despacharlo, para reenviarlo a la pestaña que está reconectando."""
         if self.cerrado:
             return
         self._ultimo_n += 1
-        if not self._subscribers:
+        if not self._subscribers and not self._reteniendo_sin_clientes():
             # El id se consume igual: quien reconecte sabrá que hubo un hueco.
             self._retenidos.clear()
             return
@@ -125,7 +155,7 @@ class SSEBroadcaster:
                 break
             pendientes += 1
         queue.put_nowait(CERRADO_POR_COLA_LLENA)
-        self._subscribers.discard(queue)
+        self.unsubscribe(queue)
         descartados = pendientes + 1
         self._eventos_descartados += descartados
         self._cerrados_por_cola_llena += 1
@@ -194,7 +224,8 @@ class SSEBroadcaster:
             "ultimo_descarte_en": self._ultimo_descarte_en.isoformat() if self._ultimo_descarte_en else None,
             # HU-19 esc. 1: reenvío tras reconexión (Last-Event-ID).
             "ultimo_id": f"{self._instancia}-{self._ultimo_n}" if self._ultimo_n else None,
-            "tam_buffer_reenvio": TAM_BUFFER_REENVIO,
+            "tam_buffer_reenvio": self._tam_buffer_reenvio,
+            "segundos_retencion_sin_clientes": self._segundos_retencion,
             "eventos_reenviados": self._eventos_reenviados,
             "reconexiones_con_reenvio": self._reconexiones_con_reenvio,
             "reconexiones_sin_reenvio": self._reconexiones_sin_reenvio,

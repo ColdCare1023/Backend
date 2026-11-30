@@ -14,7 +14,12 @@ from src.infrastructure.database.repositories.jti_repository import MOTIVO_TICKE
 from src.infrastructure.database.repositories.usuario_repository import SQLAlchemyUsuarioRepository
 from src.infrastructure.security.jwt_handler import TicketSSE
 from src.interface.api.deps import DbSessionDep, JWTHandlerDep, SettingsDep
-from src.interface.api.sse_broadcaster import CERRADO_POR_COLA_LLENA, EVENTO_RESINCRONIZAR, FIN_DEL_FLUJO
+from src.interface.api.sse_broadcaster import (
+    CERRADO_POR_COLA_LLENA,
+    EVENTO_RESINCRONIZAR,
+    FIN_DEL_FLUJO,
+    TAM_COLA_SUSCRIPTOR,
+)
 
 router = APIRouter(prefix="/api/sse", tags=["sse"])
 
@@ -133,17 +138,35 @@ async def _event_stream(
                     yield "event: sesion_expirada\ndata: {}\n\n"
                     break
             try:
-                mensaje = await asyncio.wait_for(queue.get(), timeout=15.0)
+                primero = await asyncio.wait_for(queue.get(), timeout=15.0)
+            except TimeoutError:
+                yield ": keep-alive\n\n"
+                continue
+            # HU-19 esc. 1 / HU-12: tras la comprobación de sesión se envía de
+            # una vez todo lo que ya espera en la cola (lote). Comprobar antes
+            # de CADA evento ataba el caudal del flujo a lo que tarda la base:
+            # en una ráfaga (banco HU-12, 1000 lecturas) la cola de 100 se
+            # llenaba y el flujo se cerraba con 9 eventos entregados.
+            lote = [primero]
+            while len(lote) < TAM_COLA_SUSCRIPTOR:
+                try:
+                    lote.append(queue.get_nowait())
+                except asyncio.QueueEmpty:
+                    break
+            terminar = False
+            for mensaje in lote:
                 if mensaje is FIN_DEL_FLUJO:
                     logger.debug("Stream SSE cerrado: el servidor se está apagando.")
+                    terminar = True
                     break
                 if mensaje is CERRADO_POR_COLA_LLENA:
                     # HU-32 esc. 3: el broadcaster ya lo registró y contó.
                     logger.debug("Stream SSE cerrado: el cliente no leía y su cola se llenó.")
+                    terminar = True
                     break
                 yield f"{mensaje}\n\n"
-            except TimeoutError:
-                yield ": keep-alive\n\n"
+            if terminar:
+                break
     except (asyncio.CancelledError, GeneratorExit):
         # D9: así termina un stream cuyo cliente se fue (pestaña cerrada,
         # navegación, red caída): un evento normal, no un error. Un fallo real

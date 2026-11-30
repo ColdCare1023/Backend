@@ -138,10 +138,11 @@ async def test_un_id_que_ya_salio_del_buffer_pide_resincronizar():
 
 
 async def test_eventos_emitidos_sin_clientes_no_se_retienen_y_piden_resincronizar():
-    """HU-19 esc. 2: sin clientes el despacho se omite (no se serializa). Un
+    """HU-19 esc. 2: sin clientes (y sin la retención breve tras irse el
+    último, aquí desactivada) el despacho se omite (no se serializa). Un
     cliente que vuelve después no recibe un reenvío incompleto: se le pide
-    resincronizar por la API."""
-    broadcaster = SSEBroadcaster()
+    resincronizar por la API. La retención breve: test_hu19_sse_rafaga_y_reconexion."""
+    broadcaster = SSEBroadcaster(segundos_retencion_sin_clientes=0)
     primera = _event_stream(_RequestFalsa(broadcaster))
     await primera.__anext__()
     await broadcaster.publicar({"n": 1}, "lectura")

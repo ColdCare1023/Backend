@@ -129,6 +129,13 @@ class Settings(BaseSettings):
     # las instancias» del cliente se actualicen: 10 cubre el uso real de una
     # cuenta (varias pestañas y dispositivos) sin anular la protección BE-019.
     sse_max_streams_por_usuario: int = Field(default=10, ge=1, le=100)
+    # HU-19 esc. 1: eventos que se retienen para reenviarlos a quien reconecta
+    # con Last-Event-ID (SSE_TAM_BUFFER_REENVIO) y segundos durante los que se
+    # siguen reteniendo, sin despacharse, cuando se fue el último cliente
+    # (SSE_RETENCION_SIN_CLIENTES_S; 0 = no retener). Decisión provisional:
+    # README, «Reconexión del tiempo real».
+    sse_tam_buffer_reenvio: int = Field(default=2000, ge=100, le=20000)
+    sse_retencion_sin_clientes_s: float = Field(default=60.0, ge=0, le=600)
 
     # Mínimo privilegio de dispositivos: en estricto, solo device_id
     # provisionados en la tabla `devices` pueden registrar lecturas.
