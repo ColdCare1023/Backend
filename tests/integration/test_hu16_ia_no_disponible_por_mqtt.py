@@ -23,7 +23,12 @@ from src.infrastructure.database.repositories.device_repository import SQLAlchem
 from src.infrastructure.mqtt import mqtt_client
 from src.interface import main
 from tests.conftest import auth_header
-from tests.integration.test_mqtt_pipeline_e2e import _BroadcasterEspia, _BrokerFalso, _MensajeFalso, _payload_firmware
+from tests.integration.test_mqtt_pipeline_e2e import (
+    _BroadcasterEspia,
+    _BrokerFalso,
+    _MensajeFalso,
+    _payload_firmware,
+)
 
 DEVICE = "FARM-HU16-MQTT"
 TOPIC = f"farmacias/{DEVICE}/lecturas"

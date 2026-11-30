@@ -16,8 +16,8 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 from sqlalchemy.pool import StaticPool
 
 from src.domain.entities.usuario import PRIVACY_POLICY_VERSION, Usuario
-from src.infrastructure.ai import random_forest_service
 from src.domain.value_objects.rol import Rol
+from src.infrastructure.ai import random_forest_service
 from src.infrastructure.database.base import Base
 from src.infrastructure.database.repositories.usuario_repository import SQLAlchemyUsuarioRepository
 from src.infrastructure.security.password_hasher import hash_password
