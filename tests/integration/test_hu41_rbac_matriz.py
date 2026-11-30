@@ -95,6 +95,8 @@ MATRIZ_ESPERADA: dict[tuple[str, str], frozenset[str] | str] = {
     ("GET", "/api/lecturas/serie"): frozenset({AU, F, T}),
     ("GET", "/api/reportes/bpa"): frozenset({AU, F}),
     ("GET", "/api/reportes/bpa/pdf"): frozenset({A, AU, F}),
+    # HU-38: CSV completo del periodo (mismos roles que el JSON).
+    ("GET", "/api/reportes/bpa/csv"): frozenset({AU, F}),
     # Autenticado por ticket SSE de un solo uso (EventSource no envía headers).
     ("GET", "/api/sse/lecturas"): PUBLICO,
     # HU-52 esc. 2: sin usuario; lo protege el secreto compartido del

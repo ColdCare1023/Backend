@@ -7,7 +7,9 @@ from fastapi.responses import StreamingResponse
 from src.application.use_cases.auditar_accion_critica import AuditarAccionCriticaUseCase
 from src.application.use_cases.consultar_serie_termica import RangoSerieInvalidoError, rango_en_utc
 from src.application.use_cases.exportar_reporte_bpa import ExportarReporteBPAUseCase
+from src.application.use_cases.exportar_reporte_bpa_csv import lineas_csv
 from src.application.use_cases.exportar_reporte_bpa_pdf import ExportarReporteBPAPDFUseCase
+from src.application.use_cases.ubicacion_periodo import equipos_del_periodo
 from src.application.use_cases.verificar_integridad_registro import (
     VerificarIntegridadRegistroUseCase,
 )
@@ -243,3 +245,85 @@ async def exportar_reporte_bpa_pdf(
         },
     )
 
+
+@router.get(
+    "/bpa/csv",
+    response_class=StreamingResponse,
+    responses={200: {"content": {"text/csv": {}}, "description": "Reporte BPA en CSV (completo)"}},
+    dependencies=[limitar_por_usuario("reportes_bpa_csv", 10, 60), limitar_concurrencia("reportes")],
+)
+async def exportar_reporte_bpa_csv(
+    fecha_desde: datetime,
+    fecha_hasta: datetime,
+    session: DbSessionDep,
+    request: Request,
+    usuario=Depends(require_roles(Rol.FARMACEUTICO, Rol.AUDITOR)),
+    device_id: str | None = _DEVICE_ID_REPORTE,
+    idioma: str = Query(default="es", pattern="^(es|en)$"),
+    zona: str | None = Query(default=None, max_length=64, pattern=r"^[A-Za-z0-9_+\-/]+$"),
+) -> StreamingResponse:
+    """HU-38 / RF-13: TODAS las lecturas y alertas del periodo en CSV. Las
+    lecturas se recorren con un cursor del servidor y se transmiten por lotes,
+    así que el archivo no se recorta ni carga el periodo en memoria."""
+    _validar_rango(fecha_desde, fecha_hasta)
+    usuarios = SQLAlchemyUsuarioRepository(session)
+
+    async def nombre_de_usuario(usuario_id) -> str | None:
+        return nombre_visible(await usuarios.obtener_por_id(usuario_id))
+
+    # HU-51 esc. 4: punto de medición vigente en cada lectura.
+    equipos = await equipos_del_periodo(
+        SQLAlchemyDeviceRepository(session), nombre_de_usuario, device_id, fecha_desde, fecha_hasta
+    )
+    nombre = f"reporte_bpa_{fecha_desde.date().isoformat()}_{fecha_hasta.date().isoformat()}.csv"
+    # La exportación queda registrada y auditada ANTES de transmitir: el
+    # cuerpo se escribe después de cerrar esta transacción.
+    await SQLAlchemyReporteRepository(session).registrar_exportacion(
+        usuario_id=usuario.id,
+        tipo_reporte="BPA_CSV",
+        fecha_desde=fecha_desde,
+        fecha_hasta=fecha_hasta,
+        archivo_url=nombre,
+    )
+    trazabilidad_repository = SQLAlchemyTrazabilidadRepository(session)
+    await AuditarAccionCriticaUseCase(
+        SQLAlchemyAuditLogRepository(session), trazabilidad_repository
+    ).execute(
+        usuario_id=usuario.id,
+        accion="EXPORTAR_REPORTE_BPA_CSV",
+        recurso="reportes/bpa/csv",
+        detalle={
+            "device_id": device_id,
+            "fecha_desde": fecha_desde.isoformat(),
+            "fecha_hasta": fecha_hasta.isoformat(),
+        },
+        ip_origen=request.client.host if request.client else None,
+        device_id=device_id,
+    )
+    await session.commit()
+
+    fabrica = request.app.state.session_factory
+
+    async def cuerpo():
+        # Sesión propia: la de la petición se cierra al responder.
+        async with fabrica() as sesion_csv:
+            async for bloque in lineas_csv(
+                SQLAlchemyLecturaRepository(sesion_csv),
+                SQLAlchemyAlertaRepository(sesion_csv),
+                device_id=device_id,
+                desde=fecha_desde,
+                hasta=fecha_hasta,
+                equipos=equipos,
+                idioma=idioma,
+                zona=zona,
+            ):
+                yield bloque.encode("utf-8")
+
+    return StreamingResponse(
+        cuerpo(),
+        media_type="text/csv; charset=utf-8",
+        headers={
+            "Content-Disposition": f'attachment; filename="{nombre}"',
+            "Access-Control-Expose-Headers": "Content-Disposition",
+        },
+    )
