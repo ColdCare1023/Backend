@@ -111,6 +111,7 @@ from src.interface.api.firmware_router import router as firmware_router
 from src.interface.api.ia_router import router as ia_router
 from src.interface.api.lecturas_router import router as lecturas_router
 from src.interface.api.mappers import evidencia_edge, lectura_to_response, tipo_sse_episodio, tipo_sse_lectura
+from src.interface.api.notificaciones_router import router as notificaciones_router
 from src.interface.api.reportes_router import router as reportes_router
 from src.interface.api.security_headers import instalar_security_headers
 from src.interface.api.sse_broadcaster import SSEBroadcaster
@@ -1841,6 +1842,7 @@ def create_app() -> FastAPI:
     app.include_router(dispositivos_router)
     app.include_router(firmware_router)
     app.include_router(checklist_router)
+    app.include_router(notificaciones_router)
 
     @app.get("/health", tags=["health"])
     async def health() -> dict:
