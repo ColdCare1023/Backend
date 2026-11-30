@@ -238,6 +238,8 @@ no deja la ingesta parada aunque haya habido cortes antes.
 | `SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`, `SMTP_PASSWORD` | sí si `smtp` | `smtp.gmail.com`, `587` | |
 | `SMTP_SEGURIDAD` | — | `starttls` | `ssl` (465) o `starttls` (587) |
 | `NOTIFICACION_MAX_INTENTOS` | — | `3` | Reintentos con espera de 30 s, 2 min y 5 min |
+| `NOTIFICACION_RECUPERACION_REINTENTOS_HORAS` | — | `24` | HU-52 esc. 2: un aviso con intentos fallidos y reintentos por hacer se recupera al arrancar si su episodio llegó en las últimas N h (0 = solo la hora de siempre). Decisión provisional ([DECISIONES_PROVISIONALES_R5.md](docs/operacion/DECISIONES_PROVISIONALES_R5.md)) |
+| `EMAIL_WEBHOOK_SECRETO` | — | *(vacío)* | HU-52 esc. 2: secreto (≥ 32 caracteres) de `POST /api/notificaciones/estado-entrega`, en la cabecera `X-ColdCare-Webhook-Secreto`. Audita rebotes (`NOTIFICACION_REBOTADA`) y fallas del proveedor (`NOTIFICACION_FALLIDA_PROVEEDOR`). Vacío = endpoint desactivado (404) |
 | `NOTIFICACION_COOLDOWN_MINUTOS` | — | `15` | Antiflood de Telegram; el correo se deduplica por episodio |
 | `ALERTA_VENTANA_NORMALIZACION_MINUTOS` | — | `15` | HU-20: reabrir dentro de la ventana es el mismo episodio (sin correo nuevo). HU-21 esc. 3: una alerta ya ATENDIDA nunca se reabre; la nueva excursión es otra alerta PENDIENTE, con su correo |
 | `ALERTA_PREVENTIVA_MINUTOS_NORMALES` | — | `10` | HU-20: minutos seguidos en Normal para resolver una alerta preventiva; `0` la cierra con la primera lectura normal |
