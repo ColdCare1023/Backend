@@ -264,6 +264,15 @@ class SQLAlchemyAlertaRepository(IAlertaRepository):
         )
         return {str(nivel): int(cantidad) for nivel, cantidad in (await self._session.execute(stmt)).all()}
 
+    async def _con_captura(self, stmt) -> list[AlertaTermica]:
+        """Entidades con `capturada_en` (hora de captura de la lectura inicial)."""
+        alertas = []
+        for model, capturada_en in (await self._session.execute(stmt)).all():
+            alerta = _to_entity(model)
+            alerta.capturada_en = capturada_en
+            alertas.append(alerta)
+        return alertas
+
     async def listar_del_periodo(
         self,
         device_id: str | None = None,
@@ -272,12 +281,12 @@ class SQLAlchemyAlertaRepository(IAlertaRepository):
         limite: int = 100,
     ) -> list[AlertaTermica]:
         stmt = (
-            self._con_lectura_inicial(select(ThermalAlertModel))
+            self._con_lectura_inicial(select(ThermalAlertModel, HORA_CAPTURA_INICIAL))
             .where(*self._filtros_periodo(device_id, desde, hasta))
             .order_by(HORA_CAPTURA_INICIAL.desc(), ThermalAlertModel.created_at.desc())
             .limit(limite)
         )
-        return [_to_entity(m) for m in (await self._session.execute(stmt)).scalars().all()]
+        return await self._con_captura(stmt)
 
     async def listar_por_nivel(
         self,
@@ -288,10 +297,10 @@ class SQLAlchemyAlertaRepository(IAlertaRepository):
         limite: int = 10_000,
     ) -> list[AlertaTermica]:
         stmt = (
-            self._con_lectura_inicial(select(ThermalAlertModel))
+            self._con_lectura_inicial(select(ThermalAlertModel, HORA_CAPTURA_INICIAL))
             .where(ThermalAlertModel.nivel_riesgo == nivel_riesgo, *self._filtros_periodo(device_id, desde, hasta))
             .order_by(HORA_CAPTURA_INICIAL.desc())
             .limit(limite)
         )
-        return [_to_entity(m) for m in (await self._session.execute(stmt)).scalars().all()]
+        return await self._con_captura(stmt)
 

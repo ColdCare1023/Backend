@@ -663,7 +663,10 @@ class GeneradorReporteBPAPDF:
         for alerta in en_orden:
             filas.append(
                 [
-                    _fmt_dt(alerta.get("created_at")),
+                    # HU-38 esc. 3: la apertura es la captura de la lectura
+                    # inicial (lo que ancla la alerta en el periodo), no la
+                    # llegada al backend (`created_at`), que puede ser posterior.
+                    _fmt_dt(alerta.get("capturada_en") or alerta.get("created_at")),
                     str(alerta.get("device_id") or "—"),
                     _ETIQUETA_RIESGO.get(alerta.get("nivel_riesgo"), str(alerta.get("nivel_riesgo"))),
                     Paragraph(_texto(alerta.get("mensaje")), e["celda"]),

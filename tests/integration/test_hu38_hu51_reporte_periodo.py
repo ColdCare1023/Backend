@@ -287,6 +287,7 @@ async def test_conteo_listado_y_acciones_se_anclan_en_la_captura_sin_recorte(
     assert datos["estadisticas"]["episodios_por_nivel"] == {"excursion_critica": 1}
     assert [a["mensaje"] for a in datos["alertas"]] == ["excursion_critica"]
     assert [a["descripcion"] for a in datos["acciones"]] == ["accion-excursion_critica"]
+    _apertura_dentro_del_periodo(datos["alertas"][0], AHORA - timedelta(minutes=30), recibida=AHORA)
 
     respuesta = client.get(
         "/api/reportes/bpa",
@@ -295,6 +296,20 @@ async def test_conteo_listado_y_acciones_se_anclan_en_la_captura_sin_recorte(
     )
     assert respuesta.status_code == 200, respuesta.text
     assert [a["mensaje"] for a in respuesta.json()["alertas"]] == ["excursion_critica"]
+    _capturada_en_json(respuesta.json()["alertas"][0], AHORA - timedelta(minutes=30))
+
+
+def _apertura_dentro_del_periodo(alerta: dict, captura: datetime, recibida: datetime) -> None:
+    """La tabla del PDF fecha la apertura por la CAPTURA de la lectura inicial
+    (dentro del periodo), no por la llegada (`created_at`, después de `hasta`)."""
+    assert alerta["capturada_en"].replace(tzinfo=timezone.utc) == captura
+    texto = _textos(GeneradorReporteBPAPDF()._seccion_alertas([alerta]))
+    assert captura.strftime("%Y-%m-%d %H:%M:%S") in texto
+    assert recibida.strftime("%Y-%m-%d %H:%M:%S") not in texto
+
+
+def _capturada_en_json(alerta: dict, captura: datetime) -> None:
+    assert datetime.fromisoformat(alerta["capturada_en"]).replace(tzinfo=timezone.utc) == captura
 
 
 async def test_una_unsynced_reanclada_se_ancla_en_su_hora_estimada(
@@ -335,6 +350,7 @@ async def test_una_unsynced_reanclada_se_ancla_en_su_hora_estimada(
     assert datos["estadisticas"]["episodios_por_nivel"] == {"excursion_critica": 1}
     assert [a["mensaje"] for a in datos["alertas"]] == ["drenada"]
     assert [a["descripcion"] for a in datos["acciones"]] == ["accion-drenada"]
+    _apertura_dentro_del_periodo(datos["alertas"][0], AHORA - timedelta(minutes=30), recibida=AHORA)
 
     respuesta = client.get(
         "/api/reportes/bpa",
@@ -343,6 +359,7 @@ async def test_una_unsynced_reanclada_se_ancla_en_su_hora_estimada(
     )
     assert respuesta.status_code == 200, respuesta.text
     assert [a["mensaje"] for a in respuesta.json()["alertas"]] == ["drenada"]
+    _capturada_en_json(respuesta.json()["alertas"][0], AHORA - timedelta(minutes=30))
 
 
 def test_las_acciones_correctivas_se_listan_todas_en_tablas_paginadas():

@@ -498,6 +498,8 @@ class ExportarReporteBPAPDFUseCase:
                 alertas=[
                     {
                         "created_at": a.created_at,
+                        # HU-38 esc. 3: la apertura del episodio es su captura.
+                        "capturada_en": a.capturada_en,
                         "device_id": a.device_id,
                         "nivel_riesgo": a.nivel_riesgo.value if a.nivel_riesgo is not None else None,
                         "mensaje": a.mensaje,

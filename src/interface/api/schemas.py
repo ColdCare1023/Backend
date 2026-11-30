@@ -362,6 +362,9 @@ class AlertaResponse(BaseModel):
     # HU-20 esc. 3: alerta preventiva abierta que ya volvió a Normal y espera
     # completar la ventana de normalización para resolverse (None = no).
     normalizacion_desde: datetime | None = None
+    # Aditivo (HU-38 esc. 3): hora de captura de la lectura inicial, la que
+    # ancla la alerta en el periodo del reporte BPA. Solo en ese reporte.
+    capturada_en: datetime | None = None
 
 
 class AccionCorrectivaCreateRequest(_PeticionEstricta):

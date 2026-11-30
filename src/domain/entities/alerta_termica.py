@@ -61,6 +61,10 @@ class AlertaTermica:
     # cuando el riesgo lleva la ventana de normalización completa en Normal;
     # cualquier lectura no normal la reinicia (None = no está normalizándose).
     normalizacion_desde: datetime | None = None
+    # HU-38 esc. 3 (no persistido): hora de captura de la lectura inicial,
+    # la que ancla la alerta en el periodo de un reporte. La llenan las
+    # consultas del reporte; None en el resto.
+    capturada_en: datetime | None = None
 
     def marcar_revisada(self, usuario_id: UUID) -> None:
         self.revisada = True
