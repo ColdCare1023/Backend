@@ -47,9 +47,10 @@ from src.interface.api.schemas import (
 router = APIRouter(prefix="/api/reportes", tags=["reportes"])
 
 # Un reporte BPA cubre como mucho un ejercicio anual. El techo no es cosmético:
-# cada exportación materializa en memoria hasta 10.000 lecturas, 10.000 alertas
-# y 10.000 registros de trazabilidad, y la instancia de Railway dispone de
-# 512 MB compartidos con el resto de la aplicación.
+# el JSON materializa en memoria hasta 10.000 lecturas, 10.000 alertas y
+# 10.000 registros de trazabilidad (el resumen y el CSV no: agregados SQL y
+# cursor por lotes), y la instancia de Railway dispone de 512 MB compartidos
+# con el resto de la aplicación.
 MAX_DIAS_RANGO_REPORTE = 366
 
 # BE-004: el device_id del reporte acaba en el PDF y en la bitácora; se acota
@@ -96,6 +97,7 @@ async def exportar_reporte_bpa(
     fecha_hasta: datetime,
     session: DbSessionDep,
     request: Request,
+    settings: SettingsDep,
     usuario=Depends(require_roles(Rol.FARMACEUTICO, Rol.AUDITOR)),
     device_id: str | None = _DEVICE_ID_REPORTE,
 ) -> ReporteBPAResponse:
@@ -116,6 +118,11 @@ async def exportar_reporte_bpa(
         # HU-51 esc. 4: ubicación vigente en el periodo, como en el PDF.
         device_repository=SQLAlchemyDeviceRepository(session),
         nombre_de_usuario=nombre_de_usuario,
+        # HU-38: resumen completo (acciones, incidentes y brechas del periodo).
+        accion_repository=SQLAlchemyAccionCorrectivaRepository(session),
+        incidente_repository=SQLAlchemyIncidenteRepository(session),
+        estado_nodo_repository=SQLAlchemyEstadoNodoRepository(session),
+        n_intervalos_sin_datos=settings.sin_datos_n_intervalos,
     )
     reporte = await use_case.execute(usuario.id, fecha_desde, fecha_hasta, device_id)
 
@@ -149,6 +156,8 @@ async def exportar_reporte_bpa(
         trazabilidad_truncada=reporte.trazabilidad_truncada,
         limite_por_coleccion=reporte.limite_aplicado,
         dispositivos=[_dispositivo_del_reporte(e) for e in reporte.equipos],
+        resumen=reporte.resumen,
+        resumen_completo=reporte.resumen_completo,
     )
 
 
@@ -233,3 +242,4 @@ async def exportar_reporte_bpa_pdf(
             "Access-Control-Expose-Headers": "Content-Disposition",
         },
     )
+

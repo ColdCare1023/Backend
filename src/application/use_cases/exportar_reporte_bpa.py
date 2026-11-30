@@ -3,27 +3,35 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from uuid import UUID
 
+from src.application.use_cases.resumen_periodo import resumen_del_periodo
 from src.application.use_cases.ubicacion_periodo import equipos_del_periodo
+from src.application.use_cases.vigilar_sin_datos import N_INTERVALOS_SIN_DATOS
 from src.domain.entities.alerta_termica import AlertaTermica
 from src.domain.entities.lectura_termica import LecturaTermica
 from src.domain.entities.registro_trazabilidad import RegistroTrazabilidad
+from src.domain.repositories.i_accion_correctiva_repository import IAccionCorrectivaRepository
 from src.domain.repositories.i_alerta_repository import IAlertaRepository
 from src.domain.repositories.i_device_repository import IDeviceRepository
+from src.domain.repositories.i_estado_nodo_repository import IEstadoNodoRepository
+from src.domain.repositories.i_incidente_repository import IIncidenteRepository
 from src.domain.repositories.i_lectura_repository import ILecturaRepository
 from src.domain.repositories.i_reporte_repository import IReporteRepository
 from src.domain.repositories.i_trazabilidad_repository import ITrazabilidadRepository
 
-# Tope de registros por colección en un reporte.
+# Tope de filas de los LISTADOS de detalle del JSON (lecturas, alertas y
+# registros de trazabilidad).
 #
 # Existe por memoria: 10.000 lecturas + 10.000 alertas + 10.000 registros de
 # trazabilidad convertidos a objetos de respuesta ocupan ~43 MB, y serializarlos
 # a JSON llega a un pico de ~81 MB. La instancia de Railway tiene 512 MB
 # compartidos con el modelo Random Forest, el pool de conexiones y las colas SSE.
 #
-# La consecuencia hay que decirla: a la cadencia de muestreo del firmware
-# (30 s → 2.880 lecturas/día) este tope cubre unos 3,5 días. Un reporte mensual
-# NO cabe entero, y por eso el reporte declara explícitamente que se truncó.
-# Un documento de cumplimiento que omite datos en silencio no es evidencia.
+# HU-38: el tope ya NO afecta al resumen. A 10 s de cadencia un mes son
+# ~268.000 lecturas; totales, mín/máx/media, fuera de rango, tiempo en rango,
+# curva, brechas, alertas, acciones e integridad se calculan con agregados SQL
+# sobre el periodo completo (`resumen_periodo.py`), y el CSV completo se
+# transmite fila a fila (GET /api/reportes/bpa/csv). Solo el detalle por fila
+# del JSON queda recortado, y lo declaran las banderas `*_truncadas`.
 LIMITE_REGISTROS_REPORTE = 10_000
 
 
@@ -47,6 +55,13 @@ class ReporteBPA:
     # HU-51 esc. 4: ubicación e instalación vigentes en el periodo, por equipo
     # (las mismas que el PDF). Vacía si no hay catálogo de dispositivos.
     equipos: list[dict] = field(default_factory=list)
+    # HU-38: resumen del periodo COMPLETO (agregados SQL). None solo si el
+    # repositorio no ofrece agregados: entonces el resumen sale del detalle.
+    resumen: dict | None = None
+
+    @property
+    def resumen_completo(self) -> bool:
+        return self.resumen is not None
 
     @property
     def truncado(self) -> bool:
@@ -80,7 +95,15 @@ class ExportarReporteBPAUseCase:
         reporte_repository: IReporteRepository,
         device_repository: IDeviceRepository | None = None,
         nombre_de_usuario: Callable[[UUID], Awaitable[str | None]] | None = None,
+        accion_repository: IAccionCorrectivaRepository | None = None,
+        incidente_repository: IIncidenteRepository | None = None,
+        estado_nodo_repository: IEstadoNodoRepository | None = None,
+        n_intervalos_sin_datos: int = N_INTERVALOS_SIN_DATOS,
     ) -> None:
+        self._accion_repository = accion_repository
+        self._incidente_repository = incidente_repository
+        self._estado_nodo_repository = estado_nodo_repository
+        self._n_intervalos_sin_datos = n_intervalos_sin_datos
         self._lectura_repository = lectura_repository
         self._alerta_repository = alerta_repository
         self._trazabilidad_repository = trazabilidad_repository
@@ -121,6 +144,20 @@ class ExportarReporteBPAUseCase:
             if self._device_repository is not None
             else []
         )
+        resumen = await resumen_del_periodo(
+            lecturas=self._lectura_repository,
+            alertas=self._alerta_repository,
+            trazabilidad=self._trazabilidad_repository,
+            device_id=device_id,
+            desde=fecha_desde,
+            hasta=fecha_hasta,
+            equipos=equipos,
+            catalogo_disponible=self._device_repository is not None,
+            acciones=self._accion_repository,
+            incidentes=self._incidente_repository,
+            estado_nodo=self._estado_nodo_repository,
+            n_intervalos_sin_datos=self._n_intervalos_sin_datos,
+        )
 
         await self._reporte_repository.registrar_exportacion(
             usuario_id=usuario_id,
@@ -141,4 +178,5 @@ class ExportarReporteBPAUseCase:
             trazabilidad_truncada=trazabilidad_truncada,
             limite_aplicado=LIMITE_REGISTROS_REPORTE,
             equipos=equipos,
+            resumen=resumen,
         )

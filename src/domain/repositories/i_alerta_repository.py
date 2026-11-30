@@ -82,6 +82,12 @@ class IAlertaRepository(ABC):
         None si el repositorio no lo soporta."""
         return None
 
+    async def contar_por_estado(
+        self, device_id: str | None, desde: datetime | None, hasta: datetime | None
+    ) -> dict[str, int] | None:
+        """HU-38: episodios del periodo por estado. None si no se soporta."""
+        return None
+
     async def listar_del_periodo(
         self,
         device_id: str | None = None,
