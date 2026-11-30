@@ -9,7 +9,16 @@ from datetime import timedelta
 import pytest
 
 from src.infrastructure.ai.features import FEATURE_NAMES
-from tests.integration.test_hu22_estados_sensor import _ahora, _enviar, _fila, _v1, ingesta  # noqa: F401
+from src.interface import main
+from tests.integration.test_hu22_estados_sensor import _ahora, _enviar, _fila, _v1
+
+
+@pytest.fixture
+def ingesta(db_session_factory, monkeypatch):
+    """La ingesta MQTT real (`_procesar_lectura_mqtt`) sobre la base de la prueba."""
+    monkeypatch.setattr(main, "_session_factory", db_session_factory)
+    return db_session_factory
+
 
 SHT31_FEATURES = {"temperatura_ambiental", "humedad_ambiental", "diferencia_sensores"}
 
