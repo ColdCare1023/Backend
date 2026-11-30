@@ -76,6 +76,26 @@ Sin migraciones; la API solo agrega rutas y campos.
   abierto (PENDIENTE nueva tras cerrar una ATENDIDA, escalamiento o cambio de
   nivel), el evento es `alerta` (antes `episodio_actualizado`). La ingesta HTTP
   usa el mismo criterio y también avisa cuando el modelo no clasificó.
+- SSE (D6, HU-23 esc. 3 / HU-32): evento nuevo `alerta_actualizada`, emitido
+  por `alertas_router.py` SOLO después del COMMIT de `PATCH
+  /api/alertas/{id}/revisar` (reconocer), `POST
+  /api/alertas/{id}/acciones-correctivas` (atender) y `POST
+  /api/alertas/acciones-correctivas/{id}/rectificar` (rectificar). Si el
+  COMMIT falla o la petición termina en 409, no se emite. Campos: `id` (UUID
+  de la ALERTA, a diferencia de `alerta`/`episodio_actualizado`/`recuperacion`,
+  donde `id` es el de la lectura y el episodio va en `episodio_alerta`),
+  `device_id`, `estado` (`reconocida` | `atendida`), `cambio`
+  (`reconocimiento` | `atencion` | `rectificacion`), `actor_id` (UUID de quien
+  lo hizo) y `timestamp` (ISO 8601 UTC). No lleva decisión, descripción,
+  justificación ni nombre o correo del actor: se leen por la API con su RBAC.
+  Llega a todos los flujos SSE abiertos de la instancia que atendió la
+  petición (el `SSEBroadcaster` vive en el proceso; con varias réplicas, los
+  tableros conectados a otra solo se enteran por su sondeo). Clientes
+  anteriores: EventSource descarta un evento con nombre sin oyente y el
+  frontend desplegado no define `onmessage`, así que lo ignoran sin romperse;
+  el frontend r2 con D6 relee la bandeja, el contador «Alertas pendientes (N)»
+  y la cronología abierta, y retira el formulario de acción si otra sesión ya
+  atendió la alerta.
 - Log: el rechazo del artefacto del modelo preventivo en modo activo es
   CRITICAL; sin versión activa (tras `/desactivar`) o en sombra es WARNING. El
   rechazo del artefacto legado es CRITICAL en cualquier modo en que se carga
