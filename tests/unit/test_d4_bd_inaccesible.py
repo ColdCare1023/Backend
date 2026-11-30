@@ -4,7 +4,14 @@
 otro error sigue su curso (500), para no ocultar fallos reales."""
 
 import pytest
-from sqlalchemy.exc import DBAPIError, IntegrityError, InterfaceError, OperationalError, ProgrammingError
+from sqlalchemy.exc import (
+    DBAPIError,
+    IntegrityError,
+    InterfaceError,
+    OperationalError,
+    ProgrammingError,
+)
+from sqlalchemy.exc import TimeoutError as TimeoutDelPool
 
 from src.infrastructure.database.session import es_bd_inaccesible
 
@@ -27,6 +34,11 @@ class _ErrorDbapi(Exception):
         DBAPIError("SELECT 1", {}, _ErrorDbapi("57P01")),  # terminating connection due to administrator command
         DBAPIError("SELECT 1", {}, _ErrorDbapi("08006")),  # connection_failure
         DBAPIError("SELECT 1", {}, Exception("x"), connection_invalidated=True),
+        # PostgreSQL colgado (acepta TCP pero no responde): las conexiones
+        # pendientes llenan el pool y la siguiente espera pool_timeout.
+        TimeoutDelPool("QueuePool limit of size 5 overflow 10 reached, connection timed out, timeout 30.00"),
+        # asyncpg.TooManyConnectionsError: el servidor no admite más conexiones.
+        DBAPIError("SELECT 1", {}, _ErrorDbapi("53300")),
     ],
 )
 def test_errores_de_conexion_cuentan_como_bd_inaccesible(exc):

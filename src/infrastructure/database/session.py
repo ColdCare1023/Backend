@@ -1,6 +1,7 @@
 from collections.abc import AsyncGenerator
 
 from sqlalchemy.exc import DBAPIError, InterfaceError, OperationalError
+from sqlalchemy.exc import TimeoutError as TimeoutDelPool
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker, create_async_engine
 
 from src.infrastructure.config import get_settings
@@ -25,9 +26,10 @@ async def get_session() -> AsyncGenerator[AsyncSession, None]:
 
 
 # SQLSTATE de PostgreSQL que significan «la base no está disponible»: clase 08
-# (excepciones de conexión) y el servidor apagándose, caído o arrancando
-# (57P01 admin_shutdown, 57P02 crash_shutdown, 57P03 cannot_connect_now).
-_SQLSTATE_BD_NO_DISPONIBLE = ("57P01", "57P02", "57P03")
+# (excepciones de conexión), el servidor apagándose, caído o arrancando
+# (57P01 admin_shutdown, 57P02 crash_shutdown, 57P03 cannot_connect_now) o sin
+# admitir más conexiones (53300 too_many_connections).
+_SQLSTATE_BD_NO_DISPONIBLE = ("57P01", "57P02", "57P03", "53300")
 
 
 def es_bd_inaccesible(exc: BaseException) -> bool:
@@ -38,8 +40,13 @@ def es_bd_inaccesible(exc: BaseException) -> bool:
     Con PostgreSQL detenido, asyncpg lanza `ConnectionRefusedError` sin
     envolver (es un OSError); un corte a mitad de consulta llega como
     `InterfaceError`/`OperationalError` o como DBAPIError con la conexión
-    invalidada; un servidor que arranca, con SQLSTATE 57P03."""
+    invalidada; un servidor que arranca, con SQLSTATE 57P03. Con PostgreSQL
+    colgado (acepta TCP pero no responde) las conexiones pendientes agotan el
+    pool y la siguiente petición recibe el TimeoutError de SQLAlchemy, que no
+    es un OSError ni un DBAPIError."""
     if isinstance(exc, OSError):  # ConnectionRefusedError, TimeoutError, DNS…
+        return True
+    if isinstance(exc, TimeoutDelPool):  # «QueuePool limit … reached»
         return True
     if isinstance(exc, (OperationalError, InterfaceError)):
         return True
