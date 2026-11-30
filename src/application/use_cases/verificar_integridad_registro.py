@@ -590,7 +590,11 @@ class VerificarIntegridadPorDispositivoYPeriodoUseCase:
     la ingesta. Recalcular solo el hash del eslabón no ve una fila alterada
     con el trigger de solo anexado desactivado. Cualquier diferencia, una
     lectura encadenada que falta o una fila sin eslabón se señala "corrupta"
-    con su ID y timestamp, y el resto del segmento se sigue evaluando.
+    con su ID y timestamp, y el resto del segmento se sigue evaluando. La
+    cadena no está en orden temporal (drenaje del buffer, HU-07; lecturas
+    manuales retroactivas): entre dos eslabones del periodo puede haber
+    eslabones con hora fuera de él, que no se contrastan con las filas del
+    periodo salvo que una de ellas tenga su identidad.
     """
 
     def __init__(
@@ -612,7 +616,10 @@ class VerificarIntegridadPorDispositivoYPeriodoUseCase:
             else []
         )
 
-        indices_en_rango = [i for i, r in enumerate(cadena) if desde <= _a_utc(r.timestamp) <= hasta]
+        def en_periodo(registro: RegistroTrazabilidad) -> bool:
+            return desde <= _a_utc(registro.timestamp) <= hasta
+
+        indices_en_rango = [i for i, r in enumerate(cadena) if en_periodo(r)]
         if not indices_en_rango and not lecturas:
             return ResultadoVerificacionSegmento(
                 device_id=device_id,
@@ -644,7 +651,6 @@ class VerificarIntegridadPorDispositivoYPeriodoUseCase:
 
         clave = clave_hmac_trazabilidad()
         registros_dispositivo: list[EstadoRegistroSegmento] = []
-        primer_inconsistente: UUID | None = None
         corruptos = no_verificables = 0
         versiones: set[int] = set()
         for indice in range(inicio, fin + 1):
@@ -672,7 +678,15 @@ class VerificarIntegridadPorDispositivoYPeriodoUseCase:
                 estado, tipo = EstadoRegistro.INTEGRO, None
             lectura_id: UUID | None = None
             campos: tuple[str, ...] = ()
-            if registro.tipo_evento == EVENTO_LECTURA_TERMICA and self._lectura_repository is not None:
+            # Solo los eslabones con hora en el periodo tienen su fila entre
+            # las cargadas: el drenaje del buffer (HU-07) y las lecturas
+            # manuales retroactivas encadenan, entre dos eslabones del
+            # periodo, lecturas con hora fuera de él (se contrastan aparte).
+            if (
+                registro.tipo_evento == EVENTO_LECTURA_TERMICA
+                and self._lectura_repository is not None
+                and en_periodo(registro)
+            ):
                 candidatas = filas_por_clave.get(_clave_eslabon(registro))
                 lectura = candidatas.pop(0) if candidatas else None
                 if lectura is None:
@@ -688,8 +702,6 @@ class VerificarIntegridadPorDispositivoYPeriodoUseCase:
                     estado, tipo = EstadoRegistro.CORRUPTO, discrepancia
             if estado == EstadoRegistro.CORRUPTO:
                 corruptos += 1
-                if primer_inconsistente is None:
-                    primer_inconsistente = registro.id
             elif estado == EstadoRegistro.NO_VERIFICABLE:
                 no_verificables += 1
             registros_dispositivo.append(
@@ -712,13 +724,50 @@ class VerificarIntegridadPorDispositivoYPeriodoUseCase:
             previous_hash = registro.hash_actual
 
         # HU-37 esc. 2: filas del periodo que ningún eslabón del periodo reclamó.
-        sobrantes = self._lecturas_sin_eslabon_en_periodo(cadena, inicio, fin, filas_por_clave)
-        corruptos += len(sobrantes)
-        if primer_inconsistente is None:
-            primer_inconsistente = next((r.id for r in sobrantes if r.origen_id == ORIGEN_ID_ESLABON), None)
-        primera_sin_eslabon = next((r.id for r in sobrantes if r.origen_id == ORIGEN_ID_LECTURA), None)
-        registros_dispositivo.extend(sobrantes)
+        restantes = sorted(
+            (lectura for filas in filas_por_clave.values() for lectura in filas),
+            key=lambda lectura: _a_utc(lectura.timestamp),
+        )
+        fuera_del_periodo = {
+            _clave_eslabon(r): r for r in cadena if r.tipo_evento == EVENTO_LECTURA_TERMICA and not en_periodo(r)
+        }
+        en_resultado = {r.id: i for i, r in enumerate(registros_dispositivo)}
+        primera_sin_eslabon: UUID | None = None
+        for lectura in restantes:
+            eslabon = fuera_del_periodo.get(_clave_lectura(lectura))
+            if eslabon is not None:
+                # Su eslabón tiene la hora fuera del periodo: la fila se movió
+                # hacia dentro y difiere de él.
+                campos = _campos_discrepantes(eslabon, lectura)
+                corruptos, no_verificables = self._marcar_eslabon_discrepante(
+                    registros_dispositivo, en_resultado, eslabon, lectura, campos, corruptos, no_verificables
+                )
+            else:
+                corruptos += 1
+                primera_sin_eslabon = primera_sin_eslabon or lectura.id
+                registros_dispositivo.append(
+                    EstadoRegistroSegmento(
+                        id=lectura.id,
+                        tipo_evento=EVENTO_LECTURA_TERMICA,
+                        timestamp=lectura.timestamp,
+                        device_id=lectura.device_id,
+                        integro=False,
+                        estado=EstadoRegistro.CORRUPTO,
+                        tipo_discrepancia=TipoDiscrepancia.LECTURA_SIN_ESLABON,
+                        lectura_id=lectura.id,
+                        origen_id=ORIGEN_ID_LECTURA,
+                    )
+                )
 
+        primer_inconsistente = min(
+            (
+                r.id
+                for r in registros_dispositivo
+                if r.estado == EstadoRegistro.CORRUPTO and r.origen_id == ORIGEN_ID_ESLABON
+            ),
+            key=lambda id_eslabon: posicion[str(id_eslabon)],
+            default=None,
+        )
         if corruptos:
             estado_segmento = EstadoSegmento.CORRUPTA
         elif no_verificables:
@@ -743,50 +792,42 @@ class VerificarIntegridadPorDispositivoYPeriodoUseCase:
         )
 
     @staticmethod
-    def _lecturas_sin_eslabon_en_periodo(
-        cadena: list[RegistroTrazabilidad],
-        inicio: int,
-        fin: int,
-        filas_por_clave: dict[tuple, list[LecturaTermica]],
-    ) -> list[EstadoRegistroSegmento]:
-        """Una fila cuyo eslabón está fuera del periodo (su hora se movió hacia
-        dentro) difiere de la cadena; sin eslabón en toda la cadena del
-        dispositivo, o repetida sobre uno ya reclamado, no tiene eslabón."""
-        fuera_del_periodo = {
-            _clave_eslabon(r): r
-            for i, r in enumerate(cadena)
-            if r.tipo_evento == EVENTO_LECTURA_TERMICA and not inicio <= i <= fin
-        }
-        sobrantes = sorted(
-            (lectura for filas in filas_por_clave.values() for lectura in filas),
-            key=lambda lectura: _a_utc(lectura.timestamp),
+    def _marcar_eslabon_discrepante(
+        registros: list[EstadoRegistroSegmento],
+        en_resultado: dict[UUID, int],
+        eslabon: RegistroTrazabilidad,
+        lectura: LecturaTermica,
+        campos: tuple[str, ...],
+        corruptos: int,
+        no_verificables: int,
+    ) -> tuple[int, int]:
+        """Eslabón con hora fuera del periodo cuya fila aparece en él con otros
+        valores: se señala sobre el propio eslabón (una sola entrada por ID),
+        o se agrega si quedó fuera del rango de bloques recorrido."""
+        marcado = EstadoRegistroSegmento(
+            id=eslabon.id,
+            tipo_evento=eslabon.tipo_evento,
+            timestamp=eslabon.timestamp,
+            device_id=eslabon.device_id,
+            integro=False,
+            estado=EstadoRegistro.CORRUPTO,
+            tipo_discrepancia=TipoDiscrepancia.LECTURA_DIFIERE_DE_CADENA,
+            chain_seq=eslabon.chain_seq,
+            lectura_id=lectura.id,
+            campos_discrepantes=campos,
         )
-        estados: list[EstadoRegistroSegmento] = []
-        for lectura in sobrantes:
-            eslabon = fuera_del_periodo.get(_clave_lectura(lectura))
-            if eslabon is not None:
-                tipo = TipoDiscrepancia.LECTURA_DIFIERE_DE_CADENA
-                campos = _campos_discrepantes(eslabon, lectura)
-            else:
-                tipo, campos = TipoDiscrepancia.LECTURA_SIN_ESLABON, ()
-            # El ID es el del eslabón si lo hay (se puede aislar); si no, el
-            # de la fila, declarado como tal en `origen_id`.
-            estados.append(
-                EstadoRegistroSegmento(
-                    id=eslabon.id if eslabon is not None else lectura.id,
-                    tipo_evento=EVENTO_LECTURA_TERMICA,
-                    timestamp=eslabon.timestamp if eslabon is not None else lectura.timestamp,
-                    device_id=lectura.device_id,
-                    integro=False,
-                    estado=EstadoRegistro.CORRUPTO,
-                    tipo_discrepancia=tipo,
-                    chain_seq=eslabon.chain_seq if eslabon is not None else None,
-                    lectura_id=lectura.id,
-                    campos_discrepantes=campos,
-                    origen_id=ORIGEN_ID_ESLABON if eslabon is not None else ORIGEN_ID_LECTURA,
-                )
-            )
-        return estados
+        indice = en_resultado.get(eslabon.id)
+        if indice is None:
+            en_resultado[eslabon.id] = len(registros)
+            registros.append(marcado)
+            return corruptos + 1, no_verificables
+        previo = registros[indice]
+        if previo.estado == EstadoRegistro.CORRUPTO:
+            # Un enlace roto o un sello alterado ya lo explican.
+            registros[indice] = replace(previo, lectura_id=lectura.id, campos_discrepantes=campos)
+            return corruptos, no_verificables
+        registros[indice] = marcado
+        return corruptos + 1, no_verificables - (previo.estado == EstadoRegistro.NO_VERIFICABLE)
 
     @staticmethod
     def _anclaje_del_sistema(

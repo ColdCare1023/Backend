@@ -269,3 +269,55 @@ async def test_el_evento_de_verificacion_cuenta_la_lectura_alterada(
         ).scalar_one()
     assert evento.payload["resultado"] == "corrupta"
     assert evento.payload["registros_corruptos"] == 1
+
+
+async def test_drenaje_del_buffer_intercalado_no_es_lectura_ausente(client, token_farmaceutico, db_session_factory):
+    """HU-37 esc. 2 + HU-07: el drenaje FIFO del buffer encadena lecturas
+    antiguas DESPUÉS de las en vivo. El eslabón drenado queda entre dos
+    eslabones del periodo, con su hora fuera de él: no se contrasta con las
+    filas del periodo ni se da por ausente."""
+    await _ingestar_telemetria(db_session_factory, 10, 60)
+    await _ingestar_telemetria(db_session_factory, 2, 0)  # drenaje del buffer offline
+    await _ingestar_telemetria(db_session_factory, 11, 61)
+    desde, hasta = BASE + timedelta(minutes=55), BASE + timedelta(minutes=65)
+
+    intacto = _segmento(client, token_farmaceutico, desde, hasta)
+
+    assert intacto["estado"] == "integra", intacto["registros_del_dispositivo"]
+    assert intacto["total_bloques_verificados"] == 3
+
+    # Si la fila drenada se mueve DENTRO del periodo, difiere de su eslabón.
+    drenada = next(f for f in await _filas(db_session_factory) if f.seq_no == 2)
+    await _alterar_fila(db_session_factory, drenada.id, timestamp=BASE + timedelta(minutes=62))
+    eslabon = next(e for e in await _eslabones(db_session_factory) if e.payload["seq_no"] == 2)
+
+    cuerpo = _segmento(client, token_farmaceutico, desde, hasta)
+
+    assert cuerpo["estado"] == "corrupta"
+    assert cuerpo["total_corruptos"] == 1
+    corruptas = [r for r in cuerpo["registros_del_dispositivo"] if r["estado"] == "corrupto"]
+    assert len(corruptas) == 1
+    assert corruptas[0]["id"] == str(eslabon.id)
+    assert corruptas[0]["origen_id"] == "eslabon"
+    assert corruptas[0]["lectura_id"] == str(drenada.id)
+    assert corruptas[0]["tipo_discrepancia"] == "lectura_difiere_de_cadena"
+    assert corruptas[0]["campos_discrepantes"] == ["timestamp"]
+    # El eslabón no aparece dos veces en el resultado.
+    assert [r["id"] for r in cuerpo["registros_del_dispositivo"]].count(str(eslabon.id)) == 1
+    assert cuerpo["primer_registro_inconsistente"] == str(eslabon.id)
+
+
+async def test_lectura_manual_retroactiva_intercalada_no_es_lectura_ausente(
+    client, token_farmaceutico, db_session_factory
+):
+    """HU-37 esc. 2: una lectura manual retroactiva (hasta 24 h) se encadena
+    entre dos lecturas en vivo con una hora fuera del periodo verificado."""
+    await _ingestar_telemetria(db_session_factory, 10, 60)
+    _ingestar_manual(client, token_farmaceutico, 0)
+    await _ingestar_telemetria(db_session_factory, 11, 61)
+
+    cuerpo = _segmento(client, token_farmaceutico, BASE + timedelta(minutes=55), BASE + timedelta(minutes=65))
+
+    assert cuerpo["estado"] == "integra", cuerpo["registros_del_dispositivo"]
+    assert cuerpo["total_bloques_verificados"] == 3
+
