@@ -905,6 +905,11 @@ class PrediccionPreventivaEvidenciaResponse(BaseModel):
     inferido_en: datetime | None = None
     probabilidades: dict[str, float] | None = None
     motivo: str | None = None
+    # Estado de la versión en el registro de gobierno (historial.json) en el
+    # instante de la inferencia; None si no constaba.
+    estado_registro: str | None = None
+    # aprobada / no_aprobada / sin_aprobacion_registrada (vigente al inferir).
+    politica_operativa: str | None = None
 
 
 class InferenciaLecturaResponse(BaseModel):

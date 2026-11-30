@@ -349,6 +349,22 @@ def evidencia_prediccion_preventiva(p: PrediccionPreventiva) -> dict:
     }
 
 
+# HU-18 esc. 4: estado de gobierno de la versión preventiva en el instante de
+# la inferencia → política operativa de la evidencia.
+ESTADO_PREVENTIVO_APROBADO = "APPROVED_FOR_DEPLOYMENT"
+EstadoRegistroPreventivo = Callable[[str, datetime, str | None], str | None]
+
+
+def politica_preventiva(estado_registro: str | None) -> str:
+    """«aprobada» solo con APPROVED_FOR_DEPLOYMENT vigente al inferir;
+    «no_aprobada» con cualquier otro estado registrado (experimental,
+    validado offline, rechazado); «sin_aprobacion_registrada» si el registro no
+    tiene la versión (o su artefacto) en ese momento."""
+    if estado_registro is None:
+        return "sin_aprobacion_registrada"
+    return "aprobada" if estado_registro == ESTADO_PREVENTIVO_APROBADO else "no_aprobada"
+
+
 class ConsultarInferenciaLecturaUseCase:
     """HU-47: consulta de solo lectura de la evidencia completa de la
     inferencia asociada a una lectura térmica concreta."""
@@ -358,10 +374,14 @@ class ConsultarInferenciaLecturaUseCase:
         lectura_repository: ILecturaRepository,
         modelo_repository: IModeloIARepository,
         prediccion_repository: IPrediccionPreventivaRepository | None = None,
+        estado_registro_preventivo: EstadoRegistroPreventivo | None = None,
     ) -> None:
+        """estado_registro_preventivo(version, instante, sha256): estado de la
+        versión preventiva en el registro de gobierno en ese instante."""
         self._lectura_repository = lectura_repository
         self._modelo_repository = modelo_repository
         self._prediccion_repository = prediccion_repository
+        self._estado_registro_preventivo = estado_registro_preventivo
 
     async def execute(self, lectura_id: UUID) -> dict:
         lectura = await self._lectura_repository.obtener_por_id(lectura_id)
@@ -436,5 +456,21 @@ class ConsultarInferenciaLecturaUseCase:
                 version_vigente_en_ese_momento.feature_schema_version if version_vigente_en_ese_momento else None
             ),
             "politica_operativa": politica,
-            "prediccion_preventiva": evidencia_prediccion_preventiva(prediccion) if prediccion else None,
+            "prediccion_preventiva": self._evidencia_preventiva(prediccion) if prediccion else None,
+        }
+
+    def _evidencia_preventiva(self, p: PrediccionPreventiva) -> dict:
+        """HU-18 esc. 4: además de la predicción, la política operativa vigente
+        al inferir según el registro de gobierno de esa versión. Solo evidencia:
+        en sombra no decide nada, y nada de esto cambia el riesgo efectivo."""
+        instante = p.inferido_en or p.creado_en
+        estado = (
+            self._estado_registro_preventivo(p.modelo_version, instante, p.modelo_sha256)
+            if self._estado_registro_preventivo is not None and p.modelo_version and instante is not None
+            else None
+        )
+        return {
+            **evidencia_prediccion_preventiva(p),
+            "estado_registro": estado,
+            "politica_operativa": politica_preventiva(estado),
         }

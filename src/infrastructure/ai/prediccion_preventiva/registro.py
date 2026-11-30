@@ -138,6 +138,50 @@ def sha256_manifiesto_en_historial(version: str, raiz: Path = RAIZ_REGISTRO) -> 
     return None
 
 
+def _instante(valor) -> datetime | None:
+    try:
+        instante = datetime.fromisoformat(str(valor))
+    except ValueError:
+        return None
+    return instante.replace(tzinfo=timezone.utc) if instante.tzinfo is None else instante
+
+
+def estado_en_historial(
+    version: str, cuando: datetime, sha256_artefacto: str | None = None, raiz: Path | None = None
+) -> str | None:
+    """HU-18 esc. 4: estado de gobierno (EXPERIMENTAL, VALIDATED_OFFLINE,
+    APPROVED_FOR_DEPLOYMENT...) que tenía `version` en el instante `cuando`,
+    según la bitácora de solo anexado `historial.json`: el último registro o
+    cambio de estado anterior o igual a ese instante. Una aprobación posterior
+    no cambia lo que regía al inferir.
+
+    None si la bitácora no existe o no se puede leer, si la versión no estaba
+    registrada en ese momento o si `sha256_artefacto` no es el artefacto que la
+    bitácora registró (no se le atribuye el estado de otro archivo). `raiz` se
+    resuelve al llamar (por omisión, RAIZ_REGISTRO)."""
+    ruta = (raiz if raiz is not None else RAIZ_REGISTRO) / ARCHIVO_HISTORIAL
+    try:
+        historial = json.loads(ruta.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(historial, list):
+        return None
+    instante = cuando.replace(tzinfo=timezone.utc) if cuando.tzinfo is None else cuando
+    estado = None
+    for entrada in historial:
+        if not isinstance(entrada, dict) or entrada.get("version") != version:
+            continue
+        momento = _instante(entrada.get("cuando"))
+        if momento is None or momento > instante:
+            continue
+        if entrada.get("evento") == "registrado":
+            coincide = sha256_artefacto is None or entrada.get("sha256_artefacto") == sha256_artefacto
+            estado = entrada.get("estado") if coincide else None
+        elif entrada.get("evento") == "cambio_estado" and estado is not None:
+            estado = entrada.get("estado_nuevo")
+    return estado
+
+
 def version_en_historial(version: str, raiz: Path = RAIZ_REGISTRO) -> bool:
     """True si `historial.json` tiene alguna entrada de `version`, aunque su
     directorio ya no exista. Una versión anotada no se vuelve a registrar: la

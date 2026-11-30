@@ -479,11 +479,13 @@ async def consultar_inferencia_lectura(
 
     HU-18 esc. 4: incluye la predicción del modelo preventivo de esa lectura
     (`prediccion_preventiva`: versión, H, esquema de features, clase,
-    probabilidad y modo), si se registró."""
+    probabilidad, modo y la política vigente al inferir según el registro de
+    gobierno de esa versión), si se registró."""
     use_case = ConsultarInferenciaLecturaUseCase(
         SQLAlchemyLecturaRepository(session),
         SQLAlchemyModeloIARepository(session),
         SQLAlchemyPrediccionPreventivaRepository(session),
+        lambda version, instante, sha256: registro_preventivo.estado_en_historial(version, instante, sha256),
     )
     try:
         resultado = await use_case.execute(lectura_id)

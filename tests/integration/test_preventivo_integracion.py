@@ -346,3 +346,47 @@ async def test_hu18_esc4_prediccion_sin_clase_tambien_consta_en_la_evidencia(
     assert sombra["estado"] == "HISTORIAL_INSUFICIENTE"
     assert sombra["clase"] is None and sombra["puntuacion"] is None and sombra["probabilidades"] is None
     assert sombra["modo"] == MODO_SOMBRA
+
+
+async def test_hu18_esc4_la_evidencia_por_lectura_dice_la_politica_vigente_al_inferir(
+    client, token_farmaceutico, db_session_factory, tmp_path, monkeypatch
+):
+    """HU-18 esc. 4: la evidencia de la predicción preventiva identifica la
+    política operativa vigente EN ESE MOMENTO, según el registro de gobierno de
+    la versión (historial.json): aprobarla después no reescribe lo que regía
+    cuando se infirió. La política no cambia el riesgo efectivo."""
+    monkeypatch.setattr(registro, "RAIZ_REGISTRO", tmp_path)
+    _registrar_modelo(tmp_path, aprobado=False)
+    servicio = ServicioPrediccionPreventiva(MODO_SOMBRA, VERSION, raiz=tmp_path)
+    temps = [5.0] * 20 + [5.0 + 0.12 * i for i in range(1, 6)]
+    lecturas = await _ingestar_serie(db_session_factory, "ESP32-PREV-POL", servicio, temps)
+    url = f"/api/ia/inferencia/{lecturas[-1].id}"
+
+    antes = client.get(url, headers=auth_header(token_farmaceutico)).json()
+    sombra = antes["prediccion_preventiva"]
+    assert sombra["estado_registro"] == "EXPERIMENTAL"
+    assert sombra["politica_operativa"] == "no_aprobada"
+
+    # Aprobada después de la inferencia: la evidencia de esa lectura no cambia.
+    registro.cambiar_estado(VERSION, ESTADO_VALIDADO_OFFLINE, "prueba", "qa", None, tmp_path)
+    evidencia = tmp_path / "exp_d.json"
+    evidencia.write_text("{}", encoding="utf-8")
+    registro.cambiar_estado(VERSION, ESTADO_APROBADO, "prueba", "qa", evidencia, tmp_path)
+    despues = client.get(url, headers=auth_header(token_farmaceutico)).json()
+    assert despues["prediccion_preventiva"]["estado_registro"] == "EXPERIMENTAL"
+    assert despues["prediccion_preventiva"]["politica_operativa"] == "no_aprobada"
+    assert despues["riesgo_efectivo"] == antes["riesgo_efectivo"] == NivelRiesgo.NORMAL.value
+
+    # Una inferencia posterior a la aprobación sí consta como aprobada.
+    nuevas = await _ingestar_serie(
+        db_session_factory, "ESP32-PREV-POL-2", ServicioPrediccionPreventiva(MODO_SOMBRA, VERSION, raiz=tmp_path), temps
+    )
+    aprobada = client.get(f"/api/ia/inferencia/{nuevas[-1].id}", headers=auth_header(token_farmaceutico)).json()
+    assert aprobada["prediccion_preventiva"]["estado_registro"] == "APPROVED_FOR_DEPLOYMENT"
+    assert aprobada["prediccion_preventiva"]["politica_operativa"] == "aprobada"
+
+    # Sin registro de la versión (otro despliegue, bitácora ausente): no se inventa.
+    monkeypatch.setattr(registro, "RAIZ_REGISTRO", tmp_path / "vacio")
+    sin_registro = client.get(url, headers=auth_header(token_farmaceutico)).json()["prediccion_preventiva"]
+    assert sin_registro["estado_registro"] is None
+    assert sin_registro["politica_operativa"] == "sin_aprobacion_registrada"
