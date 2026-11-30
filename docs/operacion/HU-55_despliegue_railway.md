@@ -75,7 +75,7 @@ observación del 29/11 leyó solo los nombres de las variables, no sus valores.
 |---|---|---|---|
 | `FORWARDED_ALLOW_IPS` | `100.64.0.0/10` | **No existe** en el servicio. Los logs muestran la IP de cliente `100.64.0.x`, de la red del proxy de Railway | Sin ella, el backend ve la IP del proxy: la cuota de login por IP (HU-39) la comparten todos y la bitácora (HU-42/HU-50) no permite correlacionar por IP. `/health/detalle` → `proxy` debe pasar a `https` y a la IP pública del navegador (ver «Proxy») |
 | `RAILWAY_DEPLOYMENT_DRAINING_SECONDS` | `30` | No figura entre los nombres citados en la observación; hay que confirmarlo en *Variables* (o en *Settings → Deploy → Draining seconds*) | Railway da 0 s por defecto entre SIGTERM y SIGKILL. Con 30 s el apagado ordenado (README, «Apagado ordenado») cierra MQTT, los correos y el candado de instancia antes del SIGKILL |
-| `TRAZABILIDAD_V3_DESDE` | opcional (D3). Recomendada y pendiente: ver «Variables de producción recomendadas» |
+| `TRAZABILIDAD_V3_DESDE` | Fecha-hora ISO 8601 con zona horaria (p. ej. `2026-12-01T00:00:00-05:00`). La fecha es una decisión de producto pendiente (`docs/operacion/HASH_CANONICO.md`, «Degradación de versión») | No figura entre los nombres citados en la observación; la fecha de producción está pendiente | Corte D3 contra la degradación a v1/v2: desde esa hora todo eslabón de trazabilidad debe ser v3. Sin ella, la verificación informa `proteccion_degradacion = limitada`. Exige `TRAZABILIDAD_HMAC_KEY` (sin ella, o sin zona horaria, el arranque falla) |
 
 Después de cambiar una variable, Railway redespliega. Compruebe `/health/detalle`
 (`proxy`, `status`) y deje la evidencia con `scripts.evidencia_despliegue`.
@@ -87,7 +87,7 @@ Después de cambiar una variable, Railway redespliega. Compruebe `/health/detall
 | `ENVIRONMENT` | `production` |
 | `DATABASE_URL` | referencia `${{Postgres.DATABASE_URL}}` |
 | `JWT_SECRET_KEY`, `TRAZABILIDAD_HMAC_KEY` | dos secretos aleatorios distintos de ≥ 32 bytes |
-| `TRAZABILIDAD_V3_DESDE` | opcional (D3). Fecha-hora ISO 8601 con zona horaria, p. ej. `2026-12-01T00:00:00-05:00`: desde esa hora todo eslabón de trazabilidad debe ser v3 (HMAC). Exige `TRAZABILIDAD_HMAC_KEY`; sin zona horaria el arranque falla. Vacía o ausente = sin corte (la verificación informa `proteccion_degradacion = limitada` si hay eslabones v2 legados). **Hoy no está definida en producción; la fecha está pendiente**. Cómo elegirla: `docs/operacion/HASH_CANONICO.md`, «Degradación de versión» |
+| `TRAZABILIDAD_V3_DESDE` | opcional (D3). Fecha-hora ISO 8601 con zona horaria, p. ej. `2026-12-01T00:00:00-05:00`: desde esa hora todo eslabón de trazabilidad debe ser v3 (HMAC). Exige `TRAZABILIDAD_HMAC_KEY`; sin zona horaria el arranque falla. Vacía o ausente = sin corte (la verificación informa `proteccion_degradacion = limitada` si hay eslabones v2 legados). **No figura entre los nombres citados en la observación del 29/11; la fecha está pendiente**. Cómo elegirla: `docs/operacion/HASH_CANONICO.md`, «Degradación de versión» |
 | `CORS_ORIGINS` | `["https://<frontend>.vercel.app"]` |
 | `ALLOWED_HOSTS` | `["<servicio>.up.railway.app"]` |
 | `MQTT_HOST`, `MQTT_PORT=8883`, `MQTT_USERNAME`, `MQTT_PASSWORD`, `MQTT_TLS_ENABLED=true` | instancia EMQX Cloud Serverless |

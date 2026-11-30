@@ -68,3 +68,14 @@ def test_la_guia_recomienda_las_variables_de_produccion_pendientes():
     assert "`RAILWAY_DEPLOYMENT_DRAINING_SECONDS`" in pendientes and "`30`" in pendientes
     assert "`TRAZABILIDAD_V3_DESDE`" in pendientes
     assert "sin aplicar" in pendientes
+
+def test_cada_fila_de_las_variables_recomendadas_tiene_sus_cuatro_celdas():
+    """Variable, valor recomendado, situación observada y por qué, sin remitir
+    a la misma sección."""
+    pendientes = _seccion(GUIA.read_text(encoding="utf-8"), "## Variables de producción recomendadas")
+    filas = [linea for linea in pendientes.splitlines() if linea.startswith("| `")]
+    assert len(filas) == 3
+    for fila in filas:
+        celdas = [c.strip() for c in fila.strip().strip("|").split("|")]
+        assert len(celdas) == 4 and all(celdas), fila
+        assert "Variables de producción recomendadas" not in fila, fila
