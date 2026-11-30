@@ -1,8 +1,10 @@
 import asyncio
+import logging
 from collections.abc import AsyncGenerator, Awaitable, Callable
 from datetime import datetime, timezone
 from uuid import UUID
 
+import anyio
 from fastapi import APIRouter, HTTPException, Request, status
 from fastapi.responses import StreamingResponse
 from starlette.background import BackgroundTask
@@ -14,6 +16,8 @@ from src.infrastructure.security.jwt_handler import TicketSSE
 from src.interface.api.deps import DbSessionDep, JWTHandlerDep, SettingsDep
 
 router = APIRouter(prefix="/api/sse", tags=["sse"])
+
+logger = logging.getLogger("interface.api.sse_router")
 
 # Devuelve False en cuanto la sesión que abrió el stream deja de ser válida.
 SesionVigente = Callable[[], Awaitable[bool]]
@@ -70,22 +74,40 @@ async def _event_stream(
         yield ": connected\n\n"
         while True:
             if await request.is_disconnected():
+                logger.debug("Stream SSE cerrado: el cliente se desconectó.")
                 break
             # La sesión se comprueba en CADA vuelta, no solo al abrir el stream.
             # Un stream SSE vive horas: si solo se validara al principio, cerrar
             # sesión dejaría el caudal de datos térmicos fluyendo hasta que el
             # navegador se cerrase, contradiciendo la revocación de JWT que el
             # sistema declara como control de seguridad (RF-17).
-            if sesion_vigente is not None and not await sesion_vigente():
-                # El navegador reconecta con un ticket nuevo; si la sesión ya
-                # no vale, ese ticket se rechaza y el cliente vuelve al login.
-                yield "event: sesion_expirada\ndata: {}\n\n"
-                break
+            if sesion_vigente is not None:
+                # D9: detrás del BaseHTTPMiddleware el cierre del cliente se
+                # descubre al enviar el fragmento anterior y llega como
+                # cancelación justo cuando esta consulta ya está en vuelo.
+                # Cancelada a medias, SQLAlchemy invalidaba la conexión y su
+                # cierre (cancelado también) dejaba un ERROR con traceback en
+                # cada cierre de pestaña. Protegida, la consulta termina (dura
+                # milisegundos), la conexión vuelve sana al pool y la
+                # cancelación se entrega en la espera siguiente.
+                with anyio.CancelScope(shield=True):
+                    vigente = await sesion_vigente()
+                if not vigente:
+                    # El navegador reconecta con un ticket nuevo; si la sesión ya
+                    # no vale, ese ticket se rechaza y el cliente vuelve al login.
+                    yield "event: sesion_expirada\ndata: {}\n\n"
+                    break
             try:
                 mensaje = await asyncio.wait_for(queue.get(), timeout=15.0)
                 yield f"{mensaje}\n\n"
             except TimeoutError:
                 yield ": keep-alive\n\n"
+    except (asyncio.CancelledError, GeneratorExit):
+        # D9: así termina un stream cuyo cliente se fue (pestaña cerrada,
+        # navegación, red caída): un evento normal, no un error. Un fallo real
+        # (p. ej. de la BD al comprobar la sesión) no pasa por aquí y se propaga.
+        logger.debug("Stream SSE cerrado: el cliente se desconectó.")
+        raise
     finally:
         broadcaster.unsubscribe(queue)
         if al_cerrar is not None:
