@@ -14,6 +14,7 @@ from uuid import UUID
 import pytest
 
 from src.domain.value_objects.rol import Rol
+from src.infrastructure.ai.random_forest_service import get_random_forest_service
 from src.infrastructure.database.models import ThermalReadingModel
 from tests.api_postgres import api_postgres, usuario_con_token
 from tests.postgres import base_migrada
@@ -41,6 +42,10 @@ def _payload(minutos_atras: float, **cambios) -> dict:
 
 
 def _ejecutar(dsn):
+    # Como el arranque real (lifespan): el modelo cargado antes de la primera
+    # lectura, para que su primera carga no consuma el tope de inferencia.
+    assert get_random_forest_service().modelo_disponible is True
+
     async def flujo():
         async with api_postgres(dsn) as (cliente, fabrica):
             tecnico = await usuario_con_token(cliente, fabrica, "tecnico.hu22@farmacia.example.org", Rol.TECNICO)
