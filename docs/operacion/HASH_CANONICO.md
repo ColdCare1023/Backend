@@ -111,7 +111,9 @@ además la clave, que no está en la base.
 El hash se escribe en hexadecimal en minúsculas (64 caracteres). La versión de
 la fórmula va en cada eslabón (`hash_version`) y la elige el eslabón, no la
 cadena: el enlace `previous_hash → hash_actual` entre un eslabón v2 y el v3
-siguiente es válido porque `previous_hash` es el `hash_actual` almacenado.
+siguiente es válido porque `previous_hash` es el `hash_actual` almacenado. El
+paso inverso no: tras un v3, la cadena no admite versiones menores (ver
+«Degradación de versión»).
 
 ## Recalcular un eslabón
 
@@ -153,8 +155,71 @@ Para verificar una cadena: ordenar sus eslabones por `chain_seq`, comprobar
 que el primero tiene `previous_hash == GENESIS_HASH` (o el ancla), que cada
 `previous_hash` es el `hash_actual` del anterior y que
 `recalcular(...)` coincide con `hash_actual` usando
-`timestamp_canonico(timestamp)` del eslabón. Es lo que hace
-`VerificarIntegridadRegistroUseCase` (`/api/trazabilidad/verificar`).
+`timestamp_canonico(timestamp)` del eslabón, y aplicar además las dos reglas
+de versión de la sección siguiente. Es lo que hace
+`VerificarIntegridadRegistroUseCase` (`/api/trazabilidad/verificar`) y, por
+dispositivo y periodo, `VerificarIntegridadPorDispositivoYPeriodoUseCase`
+(`/api/trazabilidad/verificar-dispositivo`).
+
+## Degradación de versión (D3)
+
+`hash_version` lo guarda cada eslabón, y quien tiene escritura en la base
+puede cambiarlo. Sin más reglas, reescribir los eslabones v3 como v2 (SHA-256
+sin clave, fórmula pública) desde cualquier punto, recalculando los enlaces,
+daba una cadena «íntegra» sin conocer la clave (banco de integración del
+29/11/2026, paso T3). La verificación aplica dos reglas:
+
+1. **Monotonía por cadena.** Tras el primer eslabón v3 de una cadena (en orden
+   de `chain_seq`), todo eslabón posterior con versión menor es una ruptura,
+   aunque su SHA-256 y su enlace cuadren. No necesita la clave.
+2. **Corte externo `TRAZABILIDAD_V3_DESDE`.** Fecha-hora ISO 8601 con zona
+   horaria (p. ej. `2026-12-01T00:00:00-05:00`), en las variables del
+   servicio, nunca en la base. Todo eslabón v1/v2 con `timestamp` igual o
+   posterior al corte es una ruptura. Sin zona horaria, o sin
+   `TRAZABILIDAD_HMAC_KEY`, el arranque falla.
+
+Una ruptura por degradación se informa con el `tipo_discrepancia` de siempre
+(`payload_alterado` si el enlace cuadra, `enlace_roto` si no) y un campo
+nuevo, `motivo`: `degradacion_version_hash` (regla 1) o
+`version_hash_tras_corte` (regla 2). `hash_esperado` es entonces el HMAC (v3)
+que correspondería a lo almacenado. Se mantuvo `tipo_discrepancia` para no
+romper el frontend desplegado, que traduce sus valores.
+
+Cada verificación (completa y por periodo) devuelve también
+`proteccion_degradacion` y `trazabilidad_v3_desde`:
+
+| `proteccion_degradacion` | Cuándo | Qué añade el `alcance` |
+|---|---|---|
+| `no_aplica` | Todos los eslabones admitidos son v3 | Nada |
+| `corte_externo` | Hay v1/v2 admitidos, todos anteriores al corte | El corte y su límite residual |
+| `limitada` | Hay v1/v2 admitidos y no hay corte configurado | Que la protección contra la degradación es limitada |
+
+Con la clave configurada y sin corte, una cadena con v1/v2 anteriores a su
+primer v3 (cadena legada que pasó a HMAC) se informa como `integra`, pero con
+`proteccion_degradacion = limitada` y esa advertencia en el `alcance`, nunca
+como «íntegra» a secas.
+
+**Límite residual.** Ninguna de las dos reglas detecta la reescritura
+**completa** de una cadena como v1/v2, sin dejar ningún eslabón v3 y con todas
+sus horas anteriores al corte (o sin corte configurado): no se distingue de
+una cadena legada anterior a BE-007. El `alcance` lo declara en ambos casos.
+Lo acota el corte, que debe ser lo más temprano posible: después de la
+activación de `TRAZABILIDAD_HMAC_KEY` y antes del `timestamp` de cualquier
+eslabón que haya nacido v3. Un corte anterior a eslabones v2 legítimos los
+informaría como rupturas.
+
+**Creación.** Con clave, todo eslabón nuevo es v3. En producción, o con el
+corte configurado, `RegistrarHashEncadenadoUseCase` rechaza escribir un
+eslabón sin clave (`config.py` ya impide arrancar así). Fuera de producción y
+sin corte, quitar la clave de una base con eslabones v3 produce eslabones v2
+que la verificación informará como degradación: es lo esperado.
+
+**Pendiente (decisión de producto):** la fecha de `TRAZABILIDAD_V3_DESDE` en
+producción no está decidida, y producción sigue sin corte, por lo que
+informará `limitada` en las cadenas con eslabones v2 legados. Para elegirla,
+se puede usar el primer eslabón v3 de cada cadena:
+`SELECT chain_id, min(timestamp) FROM traceability_records WHERE hash_version >= 3 GROUP BY chain_id;`
+y comprobar que ningún eslabón v1/v2 tiene una hora igual o posterior.
 
 ## Gestión de la clave `TRAZABILIDAD_HMAC_KEY`
 

@@ -163,6 +163,7 @@ broker no deja la ingesta parada un minuto aunque haya habido cortes antes.
 | `DATABASE_URL` | sí | `${{Postgres.DATABASE_URL}}` | Se normaliza a `postgresql+asyncpg://` (`sslmode` → `ssl`) |
 | `JWT_SECRET_KEY` | sí | 64 hex | ≥ 32 bytes |
 | `TRAZABILIDAD_HMAC_KEY` | sí | 64 hex | Clave HMAC de la cadena de trazabilidad (eslabones v3). ≥ 32 bytes, distinta de `JWT_SECRET_KEY`; fuera de la base de datos. Sin ella los eslabones v3 no se pueden verificar. Ver [docs/operacion/HASH_CANONICO.md](docs/operacion/HASH_CANONICO.md) |
+| `TRAZABILIDAD_V3_DESDE` | — | `2026-12-01T00:00:00-05:00` | Corte externo a la base (D3): desde esa hora todo eslabón debe ser v3; uno v1/v2 posterior es ruptura. ISO 8601 con zona horaria; exige `TRAZABILIDAD_HMAC_KEY`. Vacía = sin corte (protección contra la degradación de versión limitada). Fecha de producción pendiente. Ver [docs/operacion/HASH_CANONICO.md](docs/operacion/HASH_CANONICO.md) |
 | `FORWARDED_ALLOW_IPS` | — | `100.64.0.0/10` | Red del proxy de Railway en la que confía uvicorn (`--forwarded-allow-ips`). Por defecto `127.0.0.1`: el backend vería la IP del proxy. Ver «IP real del cliente» |
 | `PORT` | — | *(lo asigna Railway)* | Puerto de uvicorn; 8000 si falta |
 | `ALLOWED_HOSTS` | sí | `["coldcare-api.up.railway.app","healthcheck.railway.app"]` | JSON |
