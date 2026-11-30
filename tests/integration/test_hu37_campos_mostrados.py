@@ -4,8 +4,10 @@ estado_conectividad, los estados de sensor (HU-22, migración 0047) y otros
 campos que la API de lecturas muestra no se encadenaban: alterarlos en
 thermal_readings no se detectaba; tampoco un `timestamp_estimado` puesto a
 NULL. Los eslabones NUEVOS los encadenan y la verificación por dispositivo y
-periodo los contrasta; los antiguos (sin esas claves) se verifican igual que
-antes.
+periodo los contrasta. Los antiguos (sin esas claves o sin uptime_ms) no se
+dan por íntegros: lo encadenado se contrasta igual, y lo no encadenado se
+informa «no_verificable» (decisión provisional R5, pendiente de ratificar con
+el asesor).
 """
 
 from datetime import datetime, timedelta, timezone
@@ -196,15 +198,8 @@ def _payload_antiguo(fila: ThermalReadingModel) -> dict:
     }
 
 
-@pytest.mark.parametrize("version", [2, 3])
-async def test_hu37_eslabones_antiguos_sin_los_campos_nuevos_siguen_integros(
-    db_session_factory, client, token_farmaceutico, monkeypatch, version
-):
-    """Filas con las columnas nuevas en NULL, `timestamp_estimado` NULL en una
-    `unsynced` con ancla y eslabones sin las claves nuevas: la verificación
-    no cambia para ellos (sin falsos positivos)."""
+async def _eslabones_antiguos(db_session_factory, monkeypatch, version, base, **alterar_primera):
     monkeypatch.setattr(get_settings(), "trazabilidad_hmac_key", "k" * 40 if version == 3 else None)
-    base = _ahora() - timedelta(minutes=20)
     async with db_session_factory() as session:
         await SQLAlchemyDeviceRepository(session).obtener_o_crear(DEV)
         filas = [
@@ -232,6 +227,8 @@ async def test_hu37_eslabones_antiguos_sin_los_campos_nuevos_siguen_integros(
                 timestamp=fila.timestamp,
             )
         await session.commit()
+    if alterar_primera:
+        await _alterar_fila(db_session_factory, filas[0].id, **alterar_primera)
     async with db_session_factory() as session:
         versiones = (
             await session.execute(
@@ -240,11 +237,64 @@ async def test_hu37_eslabones_antiguos_sin_los_campos_nuevos_siguen_integros(
         ).scalars().all()
         assert set(versiones) == {version}
         assert (await SQLAlchemyLecturaRepository(session).obtener_por_device_boot_seq(DEV, 70, 1)).timestamp_estimado is None
+    return filas
+
+
+@pytest.mark.parametrize("version", [2, 3])
+async def test_hu37_eslabones_antiguos_sin_los_campos_nuevos_son_no_verificables(
+    db_session_factory, client, token_farmaceutico, monkeypatch, version
+):
+    """Filas con las columnas nuevas en NULL, `timestamp_estimado` NULL en una
+    `unsynced` con ancla y eslabones sin las claves nuevas ni uptime_ms: no
+    hay falsos positivos (nada «corrupto»), pero tampoco se informan
+    «íntegros»: lo que la cadena no cubre queda «no_verificable», campo a
+    campo, y el segmento no concluye."""
+    base = _ahora() - timedelta(minutes=20)
+    filas = await _eslabones_antiguos(db_session_factory, monkeypatch, version, base)
 
     cuerpo = _segmento(client, token_farmaceutico, base - timedelta(minutes=1), base + timedelta(minutes=6))
 
-    assert cuerpo["estado"] == "integra", cuerpo["registros_del_dispositivo"]
     assert cuerpo["total_bloques_verificados"] == 2
+    assert cuerpo["estado"] == "no_concluida", cuerpo["registros_del_dispositivo"]
+    assert cuerpo["integra"] is False
+    assert cuerpo["total_corruptos"] == 0
+    assert cuerpo["total_no_verificables"] == 2
+    registros = _por_lectura(cuerpo)
+    for fila in filas:
+        registro = registros[str(fila.id)]
+        assert registro["estado"] == "no_verificable"
+        assert registro["tipo_discrepancia"] == "campos_no_encadenados"
+        assert registro["campos_discrepantes"] == []
+        assert {"uptime_ms", "estado_conectividad", "mc38_status", "received_at"} <= set(
+            registro["campos_no_verificables"]
+        )
+    # La hora reanclada de la `unsynced` no se puede juzgar sin uptime_ms encadenado.
+    assert "timestamp_estimado" in registros[str(filas[0].id)]["campos_no_verificables"]
+    assert "timestamp_estimado" not in registros[str(filas[1].id)]["campos_no_verificables"]
+
+
+async def test_hu37_eslabon_antiguo_con_campo_encadenado_alterado_sigue_siendo_corrupto(
+    db_session_factory, client, token_farmaceutico, monkeypatch
+):
+    """Lo que el eslabón antiguo sí encadena se sigue contrastando: alterar la
+    temperatura es «corrupto», no «no_verificable»."""
+    base = _ahora() - timedelta(minutes=20)
+    filas = await _eslabones_antiguos(db_session_factory, monkeypatch, 3, base, temperatura_interna=9.9)
+
+    cuerpo = _segmento(client, token_farmaceutico, base - timedelta(minutes=1), base + timedelta(minutes=6))
+
+    assert cuerpo["estado"] == "corrupta"
+    registro = _por_lectura(cuerpo)[str(filas[0].id)]
+    assert registro["estado"] == "corrupto"
+    assert registro["campos_discrepantes"] == ["temperatura_interna"]
+    assert "uptime_ms" in registro["campos_no_verificables"]
+
+
+async def test_hu37_eslabon_nuevo_no_tiene_campos_no_verificables(ingesta, client, token_farmaceutico):
+    assert (await _enviar(_v1("telemetria_normal", boot_id=71, seq_no=1, uptime_s=50)))["status"] == "committed"
+    cuerpo = _segmento(client, token_farmaceutico, *_periodo())
+    assert cuerpo["estado"] == "integra", cuerpo["registros_del_dispositivo"]
+    assert all(r["campos_no_verificables"] == [] for r in cuerpo["registros_del_dispositivo"])
 
 
 # --- Periodo de la hora reconstruida (revisión: la lectura no debe desaparecer) ----------------

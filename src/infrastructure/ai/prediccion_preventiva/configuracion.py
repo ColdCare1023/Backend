@@ -107,3 +107,10 @@ CALIDAD_EXCURSION_EN_CURSO = "EXCURSION_EN_CURSO"
 CALIDAD_MODELO_NO_DISPONIBLE = "MODELO_NO_DISPONIBLE"
 CALIDAD_HISTORIAL_INSUFICIENTE = "HISTORIAL_INSUFICIENTE"
 CALIDAD_FALLO_INFERENCIA = "FALLO_INFERENCIA"
+# HU-04 esc. 4 (decisión provisional R5, pendiente de ratificar con el asesor):
+# el conjunto de features usa la puerta y el dispositivo se configuró sin MC-38
+# (mc38_status=not_installed). No es una falla ni falta de historial: el modelo
+# no aplica a ese nodo. Sin clase ni puntuación; en modo activo se conserva la
+# clasificación del legado (que no requiere puerta).
+CALIDAD_NO_APLICA_SIN_PUERTA = "NO_APLICA_SIN_PUERTA"
+MOTIVO_SIN_MC38 = "dispositivo_sin_mc38"

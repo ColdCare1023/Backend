@@ -10,7 +10,9 @@ from src.domain.repositories.i_lectura_repository import ILecturaRepository
 from src.domain.repositories.i_modelo_ia_repository import IModeloIARepository
 from src.domain.repositories.i_prediccion_preventiva_repository import IPrediccionPreventivaRepository
 from src.domain.value_objects.motivo_bloqueo import MotivoBloqueo, codigo_de
-from src.infrastructure.ai.random_forest_service import ESTADO_COMPLETADA
+from src.domain.value_objects.nivel_riesgo import NivelRiesgo
+from src.infrastructure.ai.features import ESQUEMA_FEATURES_LEGADO
+from src.infrastructure.ai.random_forest_service import ESTADO_COMPLETADA, ORIGEN_MODELO
 
 # HU-46 / HU-18 Escenario 4: los dos juegos de criterios que figuran en la
 # documentación. El principal lo fija IA_CRITERIO_PRINCIPAL (decisión con el
@@ -315,6 +317,29 @@ class DesactivarVersionModeloUseCase:
         return desactivada
 
 
+# HU-18 esc. 4: el modelo (legado o preventivo) es binario. excursion_critica es
+# exclusiva de la regla determinista 2-8 °C y nunca se presenta como clase del
+# modelo ni como probabilidad de una clase del modelo.
+CLASES_DEL_MODELO = frozenset({NivelRiesgo.NORMAL.value, NivelRiesgo.RIESGO_PREVENTIVO.value})
+MODELO_LEGADO = "legado"
+# Mismo valor que prediccion_preventiva.servicio.MODO_ACTIVO (no se importa
+# para no cargar pandas/numpy en este caso de uso).
+MODO_PREVENTIVO_ACTIVO = "activo"
+MODELO_PREVENTIVO = "preventivo"
+# Decisión provisional R5 (pendiente de ratificar con el asesor): el legado
+# clasifica el instante actual, sin horizonte de predicción; se declara así en
+# la evidencia en vez de dejar `horizonte_min` vacío sin explicación.
+HORIZONTE_DECLARADO = "con_horizonte"
+SIN_HORIZONTE = "sin_horizonte"
+HORIZONTE_NO_CONSTA = "no_consta"
+
+
+def _probabilidades_del_modelo(probabilidades: dict | None) -> dict | None:
+    if probabilidades is None:
+        return None
+    return {clase: valor for clase, valor in probabilidades.items() if clase in CLASES_DEL_MODELO}
+
+
 def _probabilidades_calibradas(lectura) -> bool | None:
     if lectura.probabilidades_ia is None:
         return None
@@ -425,13 +450,49 @@ class ConsultarInferenciaLecturaUseCase:
             else None
         )
 
+        # HU-18 esc. 4: qué modelo clasificó y con qué H y esquema. Los de la
+        # versión registrada solo si es la MISMA que clasificó; si no, los del
+        # propio modelo: el preventivo activo los lleva en su predicción y el
+        # legado no tiene horizonte (se declara) y su esquema lo fija el código.
+        modelo_tipo = horizonte = esquema = declaracion = None
+        if hubo_inferencia:
+            clasifico_el_preventivo = (
+                prediccion is not None
+                and prediccion.modo == MODO_PREVENTIVO_ACTIVO
+                and prediccion.modelo_version == lectura.modelo_version
+            )
+            modelo_tipo = MODELO_PREVENTIVO if clasifico_el_preventivo else MODELO_LEGADO
+            if coincide_con_version_activa_historica:
+                horizonte = version_vigente_en_ese_momento.horizonte_min
+                esquema = version_vigente_en_ese_momento.feature_schema_version
+            elif clasifico_el_preventivo:
+                horizonte, esquema = prediccion.horizonte_min, prediccion.conjunto_features
+            else:
+                esquema = ESQUEMA_FEATURES_LEGADO
+            if horizonte is not None:
+                declaracion = HORIZONTE_DECLARADO
+            else:
+                declaracion = SIN_HORIZONTE if modelo_tipo == MODELO_LEGADO else HORIZONTE_NO_CONSTA
+        clase_modelo = (
+            lectura.nivel_riesgo.value
+            if hubo_inferencia
+            and lectura.origen_clasificacion == ORIGEN_MODELO
+            and lectura.nivel_riesgo is not None
+            and lectura.nivel_riesgo.value in CLASES_DEL_MODELO
+            else None
+        )
+
         return {
             "lectura_id": lectura.id,
             "device_id": lectura.device_id,
             "timestamp_inferencia": lectura.inferido_en or lectura.timestamp,
             "modelo_version": lectura.modelo_version,
             "vector_features": lectura.vector_features_ia,
-            "probabilidades_por_clase": lectura.probabilidades_ia,
+            "probabilidades_por_clase": _probabilidades_del_modelo(lectura.probabilidades_ia),
+            # HU-18 esc. 4: clase que produjo el modelo (nunca excursion_critica,
+            # que solo decide la regla); None si la clase final no es del modelo.
+            "clase_modelo": clase_modelo,
+            "modelo_tipo": modelo_tipo,
             # True/False: el modelo preventivo declaró (o no) su salida
             # predict_proba como calibrada. None: no consta (modelo legado o
             # lectura anterior a este campo).
@@ -451,10 +512,9 @@ class ConsultarInferenciaLecturaUseCase:
             "estado_riesgo": lectura.estado_riesgo(),
             "ia_experimental": experimental,
             # HU-18 esc. 4: horizonte, esquema de características y política vigentes.
-            "horizonte_min": version_vigente_en_ese_momento.horizonte_min if version_vigente_en_ese_momento else None,
-            "feature_schema_version": (
-                version_vigente_en_ese_momento.feature_schema_version if version_vigente_en_ese_momento else None
-            ),
+            "horizonte_min": horizonte,
+            "horizonte_declaracion": declaracion,
+            "feature_schema_version": esquema,
             "politica_operativa": politica,
             "prediccion_preventiva": self._evidencia_preventiva(prediccion) if prediccion else None,
         }

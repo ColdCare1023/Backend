@@ -176,6 +176,11 @@ class TipoDiscrepancia(StrEnum):
     # Una fila de thermal_readings sin eslabón: toda lectura válida se encadena
     # en la misma transacción en que se persiste (RegistrarLecturaTermicaUseCase).
     LECTURA_SIN_ESLABON = "lectura_sin_eslabon"
+    # HU-37 esc. 2 (decisión provisional R5): eslabón LECTURA_TERMICA anterior
+    # a encadenar los campos que hoy muestra la API (migración 0047) o
+    # uptime_ms. Lo que sí encadena cuadra con la fila, pero el resto no se
+    # puede contrastar: no se da por íntegro.
+    CAMPOS_NO_ENCADENADOS = "campos_no_encadenados"
 
 
 def _a_utc(valor: datetime) -> datetime:
@@ -582,6 +587,9 @@ class EstadoRegistroSegmento:
     # A qué tabla pertenece `id`: un eslabón de traceability_records (lo que
     # se puede aislar, HU-47) o, sin eslabón, la fila de thermal_readings.
     origen_id: str = ORIGEN_ID_ESLABON
+    # HU-37 esc. 2: campos que la fila muestra y este eslabón (antiguo) no
+    # encadena, así que no se pudieron contrastar.
+    campos_no_verificables: tuple[str, ...] = ()
 
 
 EVENTO_LECTURA_TERMICA = "LECTURA_TERMICA"
@@ -797,6 +805,20 @@ def _campos_discrepantes(
     return tuple(sorted(distintos))
 
 
+def _campos_no_encadenados(registro: RegistroTrazabilidad, lectura: LecturaTermica) -> tuple[str, ...]:
+    """HU-37 esc. 2 (decisión provisional R5): campos de la fila que el eslabón
+    no encadena (eslabones anteriores a la migración 0047 o a encadenar
+    uptime_ms). La ingesta actual escribe todas las claves de
+    `_CAMPOS_ENCADENADOS`, así que en un eslabón nuevo la tupla es vacía. Sin
+    uptime_ms encadenado tampoco se puede juzgar la hora reanclada de una
+    `unsynced` (`timestamp_estimado`)."""
+    payload = registro.payload or {}
+    faltan = [campo for campo in _CAMPOS_ENCADENADOS if campo not in payload]
+    if "uptime_ms" not in payload and lectura.time_quality == "unsynced":
+        faltan.append("timestamp_estimado")
+    return tuple(sorted(faltan))
+
+
 def _clave(
     boot_id: object, seq_no: object, origen: object, reading_id: object, timestamp: datetime
 ) -> tuple:
@@ -994,6 +1016,7 @@ class VerificarIntegridadPorDispositivoYPeriodoUseCase:
                 estado, tipo = EstadoRegistro.INTEGRO, None
             lectura_id: UUID | None = None
             campos: tuple[str, ...] = ()
+            no_encadenados: tuple[str, ...] = ()
             # Solo los eslabones con hora en el periodo tienen su fila entre
             # las cargadas: el drenaje del buffer (HU-07) y las lecturas
             # manuales retroactivas encadenan, entre dos eslabones del
@@ -1010,12 +1033,17 @@ class VerificarIntegridadPorDispositivoYPeriodoUseCase:
                 else:
                     lectura_id = lectura.id
                     campos = _campos_discrepantes(registro, lectura, arranques)
+                    no_encadenados = _campos_no_encadenados(registro, lectura)
                     discrepancia = TipoDiscrepancia.LECTURA_DIFIERE_DE_CADENA if campos else None
                 # Un enlace roto o un sello alterado ya explican el registro;
                 # si no, la diferencia con la fila basta para darlo por
                 # corrupto, aunque el sello v3 no se pueda comprobar sin clave.
                 if discrepancia is not None and estado != EstadoRegistro.CORRUPTO:
                     estado, tipo = EstadoRegistro.CORRUPTO, discrepancia
+                elif no_encadenados and estado == EstadoRegistro.INTEGRO:
+                    # Decisión provisional R5: lo encadenado cuadra, pero la
+                    # fila muestra campos que este eslabón no cubre.
+                    estado, tipo = EstadoRegistro.NO_VERIFICABLE, TipoDiscrepancia.CAMPOS_NO_ENCADENADOS
             if estado == EstadoRegistro.CORRUPTO:
                 corruptos += 1
             elif estado == EstadoRegistro.NO_VERIFICABLE:
@@ -1033,6 +1061,7 @@ class VerificarIntegridadPorDispositivoYPeriodoUseCase:
                     motivo=motivo,
                     lectura_id=lectura_id,
                     campos_discrepantes=campos,
+                    campos_no_verificables=no_encadenados,
                 )
             )
             # La cadena sigue su curso real independientemente de si el bloque
@@ -1060,6 +1089,26 @@ class VerificarIntegridadPorDispositivoYPeriodoUseCase:
                 # movió hacia dentro (difiere), o entró por su hora reanclada.
                 campos = _campos_discrepantes(eslabon, lectura, arranques)
                 if not campos:
+                    no_encadenados = _campos_no_encadenados(eslabon, lectura)
+                    if no_encadenados and eslabon.id not in en_resultado:
+                        # Entró por su hora reanclada con un eslabón antiguo:
+                        # lo no encadenado tampoco se puede contrastar.
+                        en_resultado[eslabon.id] = len(registros_dispositivo)
+                        no_verificables += 1
+                        registros_dispositivo.append(
+                            EstadoRegistroSegmento(
+                                id=eslabon.id,
+                                tipo_evento=eslabon.tipo_evento,
+                                timestamp=eslabon.timestamp,
+                                device_id=eslabon.device_id,
+                                integro=False,
+                                estado=EstadoRegistro.NO_VERIFICABLE,
+                                tipo_discrepancia=TipoDiscrepancia.CAMPOS_NO_ENCADENADOS,
+                                chain_seq=eslabon.chain_seq,
+                                lectura_id=lectura.id,
+                                campos_no_verificables=no_encadenados,
+                            )
+                        )
                     continue
                 corruptos, no_verificables = self._marcar_eslabon_discrepante(
                     registros_dispositivo, en_resultado, eslabon, lectura, campos, corruptos, no_verificables

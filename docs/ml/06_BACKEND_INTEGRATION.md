@@ -32,6 +32,13 @@ El entrenamiento es **offline** (CLI). No hay rutas HTTP para entrenar ni subir 
    `riesgo_efectivo = excursion_critica` y la alerta salen del flujo existente.
 3. Modelo no cargado, alterado o incompatible → `MODELO_NO_DISPONIBLE` (en modo activo se conserva
    la clasificación legada: la ingesta nunca se detiene).
+3b. Conjunto con puerta (`termico_puerta`) y dispositivo configurado sin MC-38
+   (`mc38_status = not_installed`, `door_open = null`, HU-04 esc. 4) → `NO_APLICA_SIN_PUERTA` con el
+   motivo `dispositivo_sin_mc38`: no es una falla ni falta de historial, el modelo no aplica a ese
+   nodo. No hay clase ni puntuación; en modo activo se conserva la clasificación del legado, que no
+   requiere puerta (usa `apertura_refrigerador = False` neutro). La captura, el ACK MQTT, la regla
+   2–8 °C y el dashboard no cambian. Decisión provisional, pendiente de ratificar con el asesor
+   (alternativa: retirar el esc. 4 si el MC-38 pasa a ser obligatorio).
 4. Reloj no sincronizado, ventana de 15 min con menos de 80 % de cobertura o, si el conjunto usa el
    SHT31 (`termico_ambiente`), sin temperatura ambiental o humedad en t → `HISTORIAL_INSUFICIENTE`,
    con el motivo `reloj_no_sincronizado`, `ventana_15min_sin_cobertura_suficiente` o

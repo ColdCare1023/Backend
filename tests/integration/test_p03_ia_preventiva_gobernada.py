@@ -341,6 +341,10 @@ async def test_la_evidencia_de_la_version_preventiva_activa_dice_aprobada(
     assert cuerpo["politica_operativa"] == "aprobada"
     assert cuerpo["ia_experimental"] is False
     assert cuerpo["horizonte_min"] == 30 and cuerpo["feature_schema_version"] == "termico_minimo"
+    # HU-18 esc. 4: clasificó el preventivo, con H declarado y clase binaria.
+    assert cuerpo["modelo_tipo"] == "preventivo"
+    assert cuerpo["horizonte_declaracion"] == "con_horizonte"
+    assert cuerpo["clase_modelo"] == cuerpo["clasificacion_final"] == "riesgo_preventivo"
     # HU-18 esc. 1 / HU-47 esc. 1: probabilidades de ambas clases, aunque el
     # manifiesto no las declare calibradas (y la evidencia lo dice).
     probabilidades = cuerpo["probabilidades_por_clase"]

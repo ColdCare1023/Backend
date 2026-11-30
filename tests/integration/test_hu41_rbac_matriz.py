@@ -97,6 +97,9 @@ MATRIZ_ESPERADA: dict[tuple[str, str], frozenset[str] | str] = {
     ("GET", "/api/reportes/bpa/pdf"): frozenset({A, AU, F}),
     # Autenticado por ticket SSE de un solo uso (EventSource no envía headers).
     ("GET", "/api/sse/lecturas"): PUBLICO,
+    # HU-52 esc. 2: sin usuario; lo protege el secreto compartido del
+    # proveedor de correo (EMAIL_WEBHOOK_SECRETO) y sin él responde 404.
+    ("POST", "/api/notificaciones/estado-entrega"): PUBLICO,
     ("GET", "/api/trazabilidad"): frozenset({AU, F, T}),
     ("GET", "/api/trazabilidad/verificar"): frozenset({AU, F, T}),
     ("GET", "/api/trazabilidad/verificar-dispositivo"): frozenset({AU, F, T}),

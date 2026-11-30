@@ -308,6 +308,19 @@ class Settings(BaseSettings):
 
     # HU-53: reintentos del aviso ante fallo del proveedor (backoff 30 s, 2 min, 5 min).
     notificacion_max_intentos: int = 3
+    # HU-52 esc. 2 (decisión provisional R5): un aviso con al menos un intento
+    # fallido y reintentos por hacer es estado persistente (intentos en su
+    # fila). Al arrancar se recupera si su episodio llegó en las últimas N
+    # horas, aunque supere la hora de VENTANA_RECUPERACION. 0 = solo esa hora.
+    notificacion_recuperacion_reintentos_horas: int = Field(default=24, ge=0, le=168)
+    # HU-52 esc. 2: secreto compartido del endpoint de avisos de estado del
+    # proveedor (rebote/falla). Vacío o de menos de 32 caracteres = endpoint
+    # desactivado (404). Se envía en la cabecera X-ColdCare-Webhook-Secreto.
+    email_webhook_secreto: str = ""
+    # HU-52 esc. 2: secreto de firma del webhook de Resend («whsec_…», firma
+    # Svix en svix-id/svix-timestamp/svix-signature). Con él, Resend llama
+    # directamente al endpoint, sin relé. Vacío = no se acepta esa firma.
+    email_webhook_svix_secreto: str = ""
 
     telegram_enabled: bool = False
     telegram_bot_token: str = ""
@@ -338,6 +351,13 @@ class Settings(BaseSettings):
     # preventivo con origen `proximidad_limite` y su correo. 0 = desactivado.
     # Menos de 3 °C: con 3 todo el rango quedaría «cerca del límite».
     alerta_proximidad_margen_c: float = Field(default=0.5, ge=0, lt=3)
+    # HU-21 esc. 3: «tiempo operativo configurado». Una alerta que sigue sin
+    # atención (no ATENDIDA) más allá de estos minutos desde que se abrió se
+    # marca como vencida en la API (`atencion_vencida`) y en el dashboard, y
+    # sigue pendiente de acción. Los documentos no fijan el valor: 30 es una
+    # decisión provisional, pendiente de ratificar con el asesor. 0 = sin
+    # plazo (la alerta queda pendiente sin marca de vencida).
+    alerta_sin_atencion_minutos: int = Field(default=30, ge=0, le=24 * 60)
 
     # HU-07: antigüedad máxima de una lectura del nodo (reenvío del buffer
     # LittleFS tras un corte). Más vieja que esto va a cuarentena como

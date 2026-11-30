@@ -368,6 +368,13 @@ class AlertaResponse(BaseModel):
     # Aditivo (HU-38 esc. 3): hora de captura de la lectura inicial, la que
     # ancla la alerta en el periodo del reporte BPA. Solo en ese reporte.
     capturada_en: datetime | None = None
+    # HU-21 esc. 3: la alerta sigue sin atención (no ATENDIDA) más allá del
+    # tiempo operativo configurado (ALERTA_SIN_ATENCION_MINUTOS). Aditivo: un
+    # cliente anterior lo ignora. `atencion_vence_en` es None sin plazo (0) o
+    # si ya fue atendida.
+    atencion_vencida: bool = False
+    atencion_vence_en: datetime | None = None
+    sin_atencion_minutos: int | None = None
 
 
 class AccionCorrectivaCreateRequest(_PeticionEstricta):
@@ -509,6 +516,9 @@ class EstadoRegistroSegmentoResponse(BaseModel):
         "lectura_difiere_de_cadena",
         "lectura_ausente",
         "lectura_sin_eslabon",
+        # Eslabón antiguo: lo encadenado cuadra, pero no cubre todo lo que la
+        # fila muestra (`campos_no_verificables`). Decisión provisional R5.
+        "campos_no_encadenados",
     ] | None = None
     chain_seq: int | None = None
     # D3: ver DetalleInconsistenciaResponse.motivo.
@@ -520,6 +530,9 @@ class EstadoRegistroSegmentoResponse(BaseModel):
     # Tabla a la que pertenece `id`: "eslabon" (traceability_records, el que
     # se puede aislar) o "lectura" (fila de thermal_readings sin eslabón).
     origen_id: Literal["eslabon", "lectura"] = "eslabon"
+    # Campos que la fila muestra y el eslabón (antiguo) no encadena: no se
+    # pudieron contrastar. Vacío en los eslabones actuales.
+    campos_no_verificables: list[str] = Field(default_factory=list)
 
 
 class VerificacionSegmentoResponse(BaseModel):
@@ -879,6 +892,10 @@ class RevocacionCredencialResponse(BaseModel):
     broker_pendiente_motivo: str | None = None
     # Instrucción cuando el broker no confirmó todo.
     mensaje_broker: str | None = None
+    # HU-44 esc. 3: resultado global en el broker y eslabón del evento
+    # unificado (OPERACION_CREDENCIAL_DISPOSITIVO) que lo registra.
+    resultado_broker: Literal["sincronizado", "broker_pendiente", "error"] | None = None
+    evento_id: UUID | None = None
 
 
 class CredencialDispositivoResponse(BaseModel):
@@ -901,6 +918,23 @@ class CredencialDispositivoResponse(BaseModel):
     # HU-44: rotación por compromiso con la consola pendiente: la ingesta
     # retiene la telemetría (sin acuse) hasta que se confirme la consola.
     telemetria_retenida: bool = False
+    # HU-44 esc. 3: lo que quedó pendiente en el broker, el resultado global y
+    # el eslabón del evento unificado (aditivos).
+    broker_pendiente: Literal["aprovisionar", "retirar", "expulsar_sesion"] | None = None
+    broker_pendiente_motivo: str | None = None
+    resultado_broker: Literal["sincronizado", "broker_pendiente", "error"] | None = None
+    evento_id: UUID | None = None
+
+
+class DispositivoBajaResponse(DispositivoResponse):
+    """HU-44 esc. 3: la baja revoca la credencial; como en la revocación, la
+    respuesta dice qué hizo el broker y enlaza el evento unificado (aditivo)."""
+
+    credencial_broker_retirada: bool | None = None
+    sesion_broker_cerrada: bool | None = None
+    mensaje_broker: str | None = None
+    resultado_broker: Literal["sincronizado", "broker_pendiente", "error"] | None = None
+    evento_id: UUID | None = None
 
 
 class DispositivoAltaResponse(DispositivoResponse):
@@ -1035,10 +1069,19 @@ class InferenciaLecturaResponse(BaseModel):
     riesgo_efectivo: NivelRiesgo | None = None
     # HU-34 esc. 4: ver LecturaResponse.estado_riesgo.
     estado_riesgo: str | None = None
-    # HU-18 esc. 4: contexto de la inferencia.
+    # HU-18 esc. 4: contexto de la inferencia. `modelo_tipo`: «legado» o
+    # «preventivo» (None sin inferencia). `horizonte_declaracion`:
+    # «con_horizonte» (H en `horizonte_min`), «sin_horizonte» (el legado
+    # clasifica el instante, no predice a H minutos) o «no_consta».
     horizonte_min: int | None = None
+    horizonte_declaracion: Literal["con_horizonte", "sin_horizonte", "no_consta"] | None = None
     feature_schema_version: str | None = None
     politica_operativa: str | None = None
+    modelo_tipo: Literal["legado", "preventivo"] | None = None
+    # HU-18 esc. 4: clase producida por el modelo, solo normal o
+    # riesgo_preventivo; None si la clase final la decidió la regla (p. ej.
+    # excursion_critica) o no hubo inferencia.
+    clase_modelo: Literal["normal", "riesgo_preventivo"] | None = None
     # HU-20: la clase la produjo el modelo legado (datos sintéticos).
     ia_experimental: bool = False
     # HU-18 esc. 4: predicción del modelo preventivo para esta lectura, si

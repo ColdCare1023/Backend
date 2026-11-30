@@ -111,6 +111,7 @@ from src.interface.api.firmware_router import router as firmware_router
 from src.interface.api.ia_router import router as ia_router
 from src.interface.api.lecturas_router import router as lecturas_router
 from src.interface.api.mappers import evidencia_edge, lectura_to_response, tipo_sse_episodio, tipo_sse_lectura
+from src.interface.api.notificaciones_router import router as notificaciones_router
 from src.interface.api.reportes_router import router as reportes_router
 from src.interface.api.security_headers import instalar_security_headers
 from src.interface.api.sse_broadcaster import SSEBroadcaster
@@ -464,6 +465,7 @@ async def _procesar_evento_v1(
         evento = contrato_v1.EventoV1.model_validate(crudo)
     except ValidationError as exc:
         logger.warning("Evento v1.0 inválido en tópico %s: %s", message.topic, exc.error_count())
+        await _rechazar_evento_invalido_de_revocado(message, "esquema_v1")
         return
     device_topic = _device_id_del_topic(str(message.topic), sufijo="eventos")
     if device_topic is None or device_topic != evento.device_id:
@@ -655,6 +657,34 @@ async def _registrar_estado_nodo(evento: contrato_v1.EventoV1) -> bool:
     return False
 
 
+async def _rechazar_evento_invalido_de_revocado(message: aiomqtt.Message, motivo: str) -> None:
+    """HU-44 esc. 1: «rechaza y audita toda telemetría y todo evento posterior».
+    Un evento que no supera el tamaño o el esquema se descarta; si su tópico es
+    el de un equipo con la credencial revocada, además se audita como tal y se
+    expulsa la sesión, igual que una lectura inválida (`_rechazar_payload_invalido`).
+    El tópico es fiable: el ACL del broker solo deja publicar en el propio."""
+    device_id = _device_id_del_topic(str(message.topic), sufijo="eventos")
+    if device_id is None:
+        return
+    async with _session_factory() as session:
+        if not await credencial_revocada(SQLAlchemyDeviceRepository(session), device_id):
+            return
+        suprimidos = LIMITE_AUDITORIA.permitir("evento_revocado", device_id)
+        if suprimidos is not None:
+            await AuditarAccionCriticaUseCase(
+                SQLAlchemyAuditLogRepository(session), SQLAlchemyTrazabilidadRepository(session)
+            ).execute(
+                usuario_id=None,
+                accion="EVENTO_CREDENCIAL_REVOCADA",
+                recurso="mqtt/eventos",
+                detalle={"device_id": device_id, "evento_invalido": True, "motivo_descarte": motivo,
+                         "suprimidos_desde_anterior": suprimidos},
+                ip_origen=None,
+            )
+            await session.commit()
+    await _expulsar_sesion_revocada(device_id)
+
+
 async def _procesar_evento_mqtt(
     message: aiomqtt.Message,
     broadcaster: SSEBroadcaster,
@@ -667,6 +697,7 @@ async def _procesar_evento_mqtt(
             "Descartado: evento MQTT de %d bytes en %s (máximo %d).",
             len(message.payload), message.topic, MAX_BYTES_PAYLOAD_MQTT,
         )
+        await _rechazar_evento_invalido_de_revocado(message, "tamano")
         return
     try:
         crudo = json.loads(message.payload)
@@ -679,6 +710,7 @@ async def _procesar_evento_mqtt(
         evento = EventoDispositivoPayload.model_validate_json(message.payload)
     except ValidationError as exc:
         logger.warning("Evento MQTT inválido en tópico %s: %s", message.topic, exc.error_count())
+        await _rechazar_evento_invalido_de_revocado(message, "esquema")
         return
 
     # Mismo control anti-suplantación que en las lecturas: el device_id del
@@ -897,7 +929,38 @@ async def _rechazar_payload_invalido(
                 and type(seq) is int and 1 <= seq <= contrato_v1.UINT32):
             boot_id, seq_no = boot, seq
 
+    con_identidad = (isinstance(reading_id, str) and reading_id) or (boot_id is not None and seq_no is not None)
     async with _session_factory() as session:
+        # HU-44 esc. 1 (decisión provisional R5): la autorización precede al
+        # esquema también en el rechazo. Un equipo revocado (o dado de baja)
+        # recibe `dispositivo_no_autorizado` aunque su payload sea inválido,
+        # se audita como tal y se expulsa su sesión; no `payload_rechazado`.
+        credencial = await SQLAlchemyDeviceRepository(session).obtener_credencial(device_id)
+        revocada = bool(credencial and credencial["mqtt_token_hash"] and not credencial["mqtt_token_activo"])
+        dado_de_baja = bool(credencial and not credencial["activo"])
+        if revocada or dado_de_baja:
+            suprimidos = LIMITE_AUDITORIA.permitir("lectura_revocada", device_id) if revocada else 0
+            if suprimidos is not None:
+                await AuditarAccionCriticaUseCase(
+                    SQLAlchemyAuditLogRepository(session), SQLAlchemyTrazabilidadRepository(session)
+                ).execute(
+                    usuario_id=None,
+                    accion="LECTURA_RECHAZADA_CREDENCIAL_REVOCADA" if revocada else "DISPOSITIVO_RECHAZADO",
+                    recurso="mqtt/lecturas",
+                    detalle={"device_id": device_id, "payload_invalido": True, "errores": errores}
+                    | ({"suprimidos_desde_anterior": suprimidos} if revocada else {}),
+                    ip_origen=None,
+                )
+                await session.commit()
+            if con_identidad:
+                await _publicar_ack_lectura(
+                    client, device_id, reading_id, datetime.now(timezone.utc), estado="dispositivo_no_autorizado",
+                    boot_id=boot_id, seq_no=seq_no, contenido=message.payload,
+                    status=contrato_v1.STATUS_REVOCADO if revocada else None,
+                )
+            if revocada:
+                await _expulsar_sesion_revocada(device_id)
+            return
         await AuditarAccionCriticaUseCase(
             SQLAlchemyAuditLogRepository(session), SQLAlchemyTrazabilidadRepository(session)
         ).execute(
@@ -912,7 +975,7 @@ async def _rechazar_payload_invalido(
         )
         await session.commit()
 
-    if (isinstance(reading_id, str) and reading_id) or (boot_id is not None and seq_no is not None):
+    if con_identidad:
         await _publicar_ack_lectura(
             client, device_id, reading_id, datetime.now(timezone.utc), estado="payload_rechazado",
             boot_id=boot_id, seq_no=seq_no,
@@ -1813,6 +1876,7 @@ def create_app() -> FastAPI:
     app.include_router(dispositivos_router)
     app.include_router(firmware_router)
     app.include_router(checklist_router)
+    app.include_router(notificaciones_router)
 
     @app.get("/health", tags=["health"])
     async def health() -> dict:
