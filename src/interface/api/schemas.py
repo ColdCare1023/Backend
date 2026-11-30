@@ -476,8 +476,21 @@ class EstadoRegistroSegmentoResponse(BaseModel):
     # HU-37 esc. 2: el registro alterado se rotula "corrupto" con su ID y
     # timestamp; sin clave HMAC, "no_verificable" (no se da por íntegro).
     estado: Literal["integro", "corrupto", "no_verificable"] = "integro"
-    tipo_discrepancia: Literal["payload_alterado", "enlace_roto", "no_verificable"] | None = None
+    # HU-37 esc. 2: los tres últimos vienen del contraste de thermal_readings
+    # con el payload LECTURA_TERMICA encadenado.
+    tipo_discrepancia: Literal[
+        "payload_alterado",
+        "enlace_roto",
+        "no_verificable",
+        "lectura_difiere_de_cadena",
+        "lectura_ausente",
+        "lectura_sin_eslabon",
+    ] | None = None
     chain_seq: int | None = None
+    # Fila de thermal_readings contrastada (o la propia fila sin eslabón) y
+    # campos encadenados en que difiere del eslabón.
+    lectura_id: UUID | None = None
+    campos_discrepantes: list[str] = Field(default_factory=list)
 
 
 class VerificacionSegmentoResponse(BaseModel):

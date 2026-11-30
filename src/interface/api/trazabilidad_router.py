@@ -21,6 +21,7 @@ from src.infrastructure.database.repositories.audit_log_repository import (
     SQLAlchemyAuditLogRepository,
 )
 from src.infrastructure.database.repositories.corrupcion_repository import SQLAlchemyCorrupcionRepository
+from src.infrastructure.database.repositories.lectura_repository import SQLAlchemyLecturaRepository
 from src.infrastructure.database.repositories.trazabilidad_repository import (
     SQLAlchemyTrazabilidadRepository,
 )
@@ -163,7 +164,8 @@ async def verificar_integridad_por_dispositivo(
             detail="desde no puede ser posterior a hasta",
         )
     repositorio = SQLAlchemyTrazabilidadRepository(session)
-    use_case = VerificarIntegridadPorDispositivoYPeriodoUseCase(repositorio)
+    # HU-37 esc. 2: también contrasta las filas de thermal_readings del periodo.
+    use_case = VerificarIntegridadPorDispositivoYPeriodoUseCase(repositorio, SQLAlchemyLecturaRepository(session))
     resultado = await use_case.execute(device_id, desde, hasta)
 
     # HU-37 criterio 3: constancia verificable de la revisión, append-only,
@@ -207,6 +209,8 @@ async def verificar_integridad_por_dispositivo(
                 estado=r.estado.value,
                 tipo_discrepancia=r.tipo_discrepancia.value if r.tipo_discrepancia else None,
                 chain_seq=r.chain_seq,
+                lectura_id=r.lectura_id,
+                campos_discrepantes=list(r.campos_discrepantes),
             )
             for r in resultado.registros_del_dispositivo
         ],

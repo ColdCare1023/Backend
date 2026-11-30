@@ -227,6 +227,23 @@ class SQLAlchemyLecturaRepository(ILecturaRepository):
         result = await self._session.execute(stmt)
         return [_to_entity(m) for m in result.scalars().all()]
 
+    async def listar_por_device_y_periodo(
+        self, device_id: str, desde: datetime, hasta: datetime
+    ) -> list[LecturaTermica]:
+        # HU-37 esc. 2: por `timestamp` (no por la hora reanclada), que es la
+        # hora con la que se encadenó el eslabón de cada lectura.
+        stmt = (
+            select(ThermalReadingModel)
+            .where(
+                ThermalReadingModel.device_id == device_id,
+                ThermalReadingModel.timestamp >= desde,
+                ThermalReadingModel.timestamp <= hasta,
+            )
+            .order_by(ThermalReadingModel.timestamp, ThermalReadingModel.seq_no, ThermalReadingModel.id)
+        )
+        result = await self._session.execute(stmt)
+        return [_to_entity(m) for m in result.scalars().all()]
+
     async def ultima_recibida_por_device(self, device_id: str) -> LecturaTermica | None:
         """Última lectura que LLEGÓ al backend (por `received_at`, no por la hora
         declarada): es la que dice si el nodo sigue reportando."""
