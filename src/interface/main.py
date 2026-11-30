@@ -1865,6 +1865,9 @@ def create_app() -> FastAPI:
             # si la ingesta no arrancó o la exclusión está desactivada).
             "mqtt": {**_estado_mqtt(request), "exclusion_instancia": exclusion},
             "notificaciones": _estado_notificaciones(request),
+            # HU-32 esc. 3: flujos SSE abiertos, tope de cola por flujo y
+            # eventos descartados (flujos cerrados por cola llena).
+            "sse": request.app.state.sse_broadcaster.estado(),
             # HU-55 / HU-12 esc. 4: con qué comando arrancó el proceso. Lo deja
             # scripts/arrancar_api.py (1 worker, proxy de confianza); None si el
             # panel de la plataforma arrancó uvicorn con otro comando.

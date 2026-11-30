@@ -136,7 +136,8 @@ en `infra-local/` (backend en `http://localhost:8001`, mismos validadores que en
 `GET /health` es solo *liveness* (no consulta la base de datos, para que una caída de PostgreSQL no provoque
 reinicios en bucle). `GET /health/detalle` (solo administrador) informa base de datos, revisión de Alembic
 (`alembic_revision`) y la última migración que trae el código desplegado (`alembic_head`; si no coinciden, el
-*pre-deploy* `alembic upgrade head` no se aplicó y `scripts.evidencia_despliegue` lo marca), estado de la conexión MQTT, la cola de notificaciones, `arranque` (lanzador y workers), `proxy` (esquema e IP
+*pre-deploy* `alembic upgrade head` no se aplicó y `scripts.evidencia_despliegue` lo marca), estado de la conexión MQTT, la cola de notificaciones, `sse` (HU-32: flujos abiertos, tope de 100 eventos por
+cola y eventos descartados al cerrar un flujo cuya cola se llenó), `arranque` (lanzador y workers), `proxy` (esquema e IP
 que ve el backend) y `modelo_ia` (HU-16): si el modelo está disponible,
 su versión, el motivo del rechazo cuando el artefacto no supera la verificación (checksum, hash de la versión
 activa o compatibilidad), la versión de scikit-learn con que se entrenó frente a la instalada y el modo del

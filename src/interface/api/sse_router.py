@@ -14,7 +14,7 @@ from src.infrastructure.database.repositories.jti_repository import MOTIVO_TICKE
 from src.infrastructure.database.repositories.usuario_repository import SQLAlchemyUsuarioRepository
 from src.infrastructure.security.jwt_handler import TicketSSE
 from src.interface.api.deps import DbSessionDep, JWTHandlerDep, SettingsDep
-from src.interface.api.sse_broadcaster import FIN_DEL_FLUJO
+from src.interface.api.sse_broadcaster import CERRADO_POR_COLA_LLENA, FIN_DEL_FLUJO
 
 router = APIRouter(prefix="/api/sse", tags=["sse"])
 
@@ -124,6 +124,10 @@ async def _event_stream(
                 mensaje = await asyncio.wait_for(queue.get(), timeout=15.0)
                 if mensaje is FIN_DEL_FLUJO:
                     logger.debug("Stream SSE cerrado: el servidor se está apagando.")
+                    break
+                if mensaje is CERRADO_POR_COLA_LLENA:
+                    # HU-32 esc. 3: el broadcaster ya lo registró y contó.
+                    logger.debug("Stream SSE cerrado: el cliente no leía y su cola se llenó.")
                     break
                 yield f"{mensaje}\n\n"
             except TimeoutError:
