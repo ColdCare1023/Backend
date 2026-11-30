@@ -24,6 +24,9 @@ def _to_entity(model: IncidenteOperativoModel) -> IncidenteOperativo:
         notificado_en=model.notificado_en,
         notificacion_intentos=model.notificacion_intentos or 0,
         detalle=model.detalle,
+        # D7: la hora real de detección es la del registro; no se duplica.
+        detectado_real_en=model.created_at,
+        ausencia_estimada_desde=model.ausencia_estimada_desde,
     )
 
 
@@ -49,11 +52,17 @@ class SQLAlchemyIncidenteRepository(IIncidenteRepository):
     async def abrir(
         self, device_id: str, abierto_en: datetime, ultimo_reporte_en: datetime | None, umbral_segundos: int,
         tipo: str = TIPO_SIN_DATOS, detalle: dict | None = None,
+        detectado_real_en: datetime | None = None, ausencia_estimada_desde: datetime | None = None,
     ) -> IncidenteOperativo:
         model = IncidenteOperativoModel(
             device_id=device_id, tipo=tipo, abierto_en=abierto_en,
             ultimo_reporte_en=ultimo_reporte_en, umbral_segundos=umbral_segundos, detalle=detalle,
+            ausencia_estimada_desde=ausencia_estimada_desde,
         )
+        if detectado_real_en is not None:
+            # El vigilante registra en el mismo instante que detecta; se fija
+            # explícito para que la hora sea la de su pasada y no la del flush.
+            model.created_at = detectado_real_en
         self._session.add(model)
         await self._session.flush()
         return _to_entity(model)
@@ -77,6 +86,22 @@ class SQLAlchemyIncidenteRepository(IIncidenteRepository):
         stmt = select(IncidenteOperativoModel).order_by(IncidenteOperativoModel.abierto_en.desc()).limit(limite)
         if device_id is not None:
             stmt = stmt.where(IncidenteOperativoModel.device_id == device_id)
+        return [_to_entity(m) for m in (await self._session.execute(stmt)).scalars().all()]
+
+    async def listar_periodo(
+        self, device_id: str | None, desde: datetime, hasta: datetime
+    ) -> list[IncidenteOperativo]:
+        """HU-38 esc. 3: abiertos antes del fin del periodo y no resueltos
+        antes de su inicio (un SIN_DATOS que empezó antes y sigue activo
+        también cuenta). Sin tope: el reporte no puede omitir ninguno."""
+        tabla = IncidenteOperativoModel
+        stmt = (
+            select(tabla)
+            .where(tabla.abierto_en <= hasta, or_(tabla.resuelto_en.is_(None), tabla.resuelto_en >= desde))
+            .order_by(tabla.abierto_en, tabla.id)
+        )
+        if device_id is not None:
+            stmt = stmt.where(tabla.device_id == device_id)
         return [_to_entity(m) for m in (await self._session.execute(stmt)).scalars().all()]
 
     async def listar_pendientes_de_notificar(self, desde: datetime, max_intentos: int) -> list[IncidenteOperativo]:

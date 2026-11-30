@@ -82,6 +82,16 @@ class SQLAlchemyTrazabilidadRepository(ITrazabilidadRepository):
         hash_actual, chain_seq = fila
         return hash_actual, chain_seq
 
+    async def ultimo_de_tipo(self, chain_id: str, tipo_evento: str) -> RegistroTrazabilidad | None:
+        stmt = (
+            select(TraceabilityRecordModel)
+            .where(TraceabilityRecordModel.chain_id == chain_id, TraceabilityRecordModel.tipo_evento == tipo_evento)
+            .order_by(TraceabilityRecordModel.chain_seq.desc(), TraceabilityRecordModel.id.desc())
+            .limit(1)
+        )
+        modelo = (await self._session.execute(stmt)).scalar_one_or_none()
+        return _to_entity(modelo) if modelo is not None else None
+
     @staticmethod
     def _consulta_ordenada(chain_id: str | None):
         stmt = select(TraceabilityRecordModel)
@@ -186,6 +196,22 @@ class SQLAlchemyTrazabilidadRepository(ITrazabilidadRepository):
             .values(is_after_corruption=True)
         )
         await self._session.flush()
+
+    async def contar(
+        self,
+        device_id: str | None = None,
+        desde: datetime | None = None,
+        hasta: datetime | None = None,
+    ) -> int:
+        tabla = TraceabilityRecordModel
+        stmt = select(func.count()).select_from(tabla)
+        if device_id:
+            stmt = stmt.where(tabla.device_id == device_id)
+        if desde is not None:
+            stmt = stmt.where(tabla.timestamp >= desde)
+        if hasta is not None:
+            stmt = stmt.where(tabla.timestamp <= hasta)
+        return int((await self._session.execute(stmt)).scalar_one())
 
     async def listar_cadenas(self) -> list[dict]:
         """HU-26: una fila por chain_id con su número de eslabones y el último

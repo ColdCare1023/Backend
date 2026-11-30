@@ -86,7 +86,7 @@ def test_revocar_en_modo_manual_deja_pendiente_retirar(client, token_admin, brok
     assert client.post(
         f"/api/dispositivos/{DEVICE_ID}/credenciales/revocar", json={"motivo": "expuesto"},
         headers=auth_header(token_admin),
-    ).status_code == 204
+    ).status_code == 200  # HU-44 esc. 3: ahora con el resultado en el cuerpo
 
     assert _dispositivo(client, token_admin)["broker_pendiente"] == "retirar"
 

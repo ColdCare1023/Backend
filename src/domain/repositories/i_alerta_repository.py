@@ -78,8 +78,22 @@ class IAlertaRepository(ABC):
         self, device_id: str | None, desde: datetime | None, hasta: datetime | None
     ) -> dict[str, int] | None:
         """HU-38 esc. 3: episodios de alerta por nivel en TODO el periodo (por
-        `created_at`, como `listar`). None si el repositorio no lo soporta."""
+        la hora de captura de la lectura inicial, como `listar_del_periodo`).
+        None si el repositorio no lo soporta."""
         return None
+
+    async def listar_del_periodo(
+        self,
+        device_id: str | None = None,
+        desde: datetime | None = None,
+        hasta: datetime | None = None,
+        limite: int = 100,
+    ) -> list[AlertaTermica]:
+        """HU-38 esc. 3: alertas del periodo de un reporte, ancladas como
+        `contar_por_nivel` y `listar_por_nivel` (hora de captura de la lectura
+        inicial), para que el conteo, el listado y las acciones coincidan.
+        Por defecto, `listar` (repositorios sin esa hora)."""
+        return await self.listar(device_id=device_id, desde=desde, hasta=hasta, limite=limite)
 
     async def listar_por_nivel(
         self,

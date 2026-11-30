@@ -1,5 +1,6 @@
 import hashlib
 import warnings
+from datetime import datetime
 from functools import lru_cache
 from typing import Literal
 
@@ -64,6 +65,20 @@ class Settings(BaseSettings):
         Normalizar aquí cubre a la vez la app y Alembic (env.py lee Settings)."""
         return normalizar_database_url(valor)
 
+    # D4: con PostgreSQL colgado (acepta TCP pero no responde) cada petición
+    # esperaba el timeout de conexión de asyncpg (60 s) y, con el pool lleno de
+    # conexiones pendientes, el de SQLAlchemy (30 s) antes de fallar. Acotados,
+    # /health/detalle informa la BD caída en segundos.
+    db_connect_timeout_s: float = Field(default=5.0, gt=0, le=60.0)
+    db_pool_timeout_s: float = Field(default=10.0, gt=0, le=60.0)
+    # D4 (decisión pendiente): código HTTP de /health/detalle con la BD
+    # inaccesible. Por defecto 200 con `status: "degradado"`, como los demás
+    # estados degradados del endpoint: el panel «Estado del servicio»
+    # desplegado descarta el cuerpo de cualquier respuesta no 2xx y seguiría
+    # mostrando el último «BD: ok». Activarlo (503 + Retry-After) solo cuando
+    # el frontend lea el cuerpo del 503.
+    health_detalle_bd_caida_503: bool = False
+
     jwt_secret_key: str = _SECRETO_POR_DEFECTO
     # BE-022: solo HMAC. Un valor arbitrario (p. ej. "none" o uno asimétrico
     # con la clave simétrica) se rechaza al arrancar, no al primer login.
@@ -124,6 +139,33 @@ class Settings(BaseSettings):
     # recalcular la cadena. Vacía = eslabones v2 (SHA-256 sin clave), solo
     # admitido fuera de producción.
     trazabilidad_hmac_key: str = ""
+    # D3 (HU-24/HU-26): corte externo a la base de datos (fecha-hora ISO 8601
+    # con zona horaria, p. ej. 2026-12-01T00:00:00-05:00). Desde esa hora todo
+    # eslabón debe ser v3: uno v1/v2 con timestamp >= corte es una ruptura
+    # (degradación hecha sin la clave). Vacío = sin corte: solo rige la
+    # monotonía por cadena y la verificación declara la protección limitada.
+    # Opcional mientras no se decida la fecha de producción (pendiente).
+    trazabilidad_v3_desde: datetime | None = None
+
+    @field_validator("trazabilidad_v3_desde", mode="before")
+    @classmethod
+    def _corte_vacio_es_ninguno(cls, valor: object) -> object:
+        """Una variable declarada pero vacía (Railway, .env) equivale a sin corte."""
+        if isinstance(valor, str) and not valor.strip():
+            return None
+        return valor
+
+    @field_validator("trazabilidad_v3_desde")
+    @classmethod
+    def _corte_con_zona_horaria(cls, valor: datetime | None) -> datetime | None:
+        """Sin offset la hora es ambigua (UTC o Lima, 5 h de diferencia): se
+        rechaza en vez de suponer una zona."""
+        if valor is not None and valor.tzinfo is None:
+            raise ValueError(
+                "TRAZABILIDAD_V3_DESDE debe incluir la zona horaria "
+                "(p. ej. 2026-12-01T00:00:00-05:00 o 2026-12-01T05:00:00Z)."
+            )
+        return valor
     # BE-002: API REST de administración del broker (EMQX). Aprovisiona y
     # elimina las credenciales de los dispositivos en la autenticación integrada
     # del broker (usuario = device_id, contraseña = token) y expulsa su sesión
@@ -260,6 +302,15 @@ class Settings(BaseSettings):
     # revisa a todos los nodos cada SIN_DATOS_PERIODO_SEGUNDOS.
     sin_datos_n_intervalos: int = Field(default=3, ge=2, le=20)
     sin_datos_periodo_segundos: int = Field(default=30, ge=5, le=600)
+    # HU-54 (revisión de D2): el silencio de un nodo solo corre con la ingesta MQTT
+    # escuchando, pero esa excusa tiene un tope. Con el backend en marcha y la
+    # ingesta sin escuchar este tiempo (broker caído, credenciales o SUBACK
+    # rechazados), el SIN_DATOS se abre igual, con la causa probable en el
+    # detalle y en el correo. 0 = sin excusa (todo silencio cuenta). Mismo valor
+    # que `vigilar_sin_datos.TOPE_SIN_INGESTA_SEGUNDOS`. Pendiente de decisión de
+    # producto: por defecto, el valor más corto que no culpa al nodo de un corte
+    # del broker de ~110 s.
+    sin_datos_tope_sin_ingesta_segundos: int = Field(default=180, ge=0, le=3600)
     # HU-29 esc. 3: el backend revisa periódicamente el resultado de la tarea
     # programada de respaldo (servicio cron aparte) y deja una alerta CRÍTICA
     # en SU log si el último respaldo falló. Con RESPALDO_MAX_ANTIGUEDAD_HORAS
@@ -325,6 +376,16 @@ class Settings(BaseSettings):
     # lo correcto con EMQX Cloud (Let's Encrypt).
     mqtt_ca_file: str = ""
     mqtt_enabled: bool = True
+    # HU-12 esc. 3 / D5: tope (s) de la espera entre reintentos de conexión al
+    # broker. Acota cuánto tarda la ingesta en volver cuando el broker vuelve.
+    # Mínimo 1 s (la espera inicial): menos sería reintentar en bucle cerrado.
+    mqtt_reconexion_espera_maxima_s: float = Field(default=10.0, ge=1.0, le=60.0)
+    # D10 (HU-12 esc. 4): antes de conectar el consumidor MQTT (client_id fijo)
+    # el proceso toma un candado advisory de PostgreSQL; sin él no conecta y
+    # reintenta cada `mqtt_exclusion_reintento_segundos`. Desactivarlo vuelve
+    # al comportamiento anterior (una segunda instancia expulsa a la activa).
+    mqtt_exclusion_instancia: bool = True
+    mqtt_exclusion_reintento_segundos: float = Field(default=5.0, gt=0, le=300)
 
     # Solo se aceptan entornos con semántica de seguridad conocida. Un valor
     # como "prod" no debe omitir silenciosamente los controles de production.
@@ -395,6 +456,16 @@ class Settings(BaseSettings):
                 f"recomendado para HS256 es {LONGITUD_MINIMA_CLAVE_JWT} (RFC 7518 §3.2).",
                 ClaveJWTDebilWarning,
                 stacklevel=2,
+            )
+        return self
+
+    @model_validator(mode="after")
+    def _corte_v3_exige_clave(self) -> "Settings":
+        """D3: desde el corte solo se admiten eslabones v3, que exigen la clave.
+        Sin ella, cada eslabón nuevo sería una ruptura (en cualquier entorno)."""
+        if self.trazabilidad_v3_desde is not None and not self.trazabilidad_hmac_key:
+            raise ValueError(
+                "TRAZABILIDAD_V3_DESDE exige TRAZABILIDAD_HMAC_KEY: desde el corte todo eslabón debe ser v3."
             )
         return self
 

@@ -276,6 +276,15 @@ class LecturaResponse(BaseModel):
     # Es solo evidencia rotulada: no cambia `riesgo_efectivo` ni abre alertas.
     ia_sombra: IaSombraResponse | None = None
     estado_sensores: dict[str, str] | None = None
+    # HU-22 esc. 1: estados de calidad por sensor declarados por el nodo y
+    # persistidos (aditivos; None en lecturas anteriores a la migración 0047,
+    # manuales o de firmware que no los envía). `estado_sensores` (arriba) es
+    # la plausibilidad del valor calculada por el backend, no lo declarado.
+    # `str` y no Literal: una fila alterada no debe tumbar todo el listado.
+    estado_temperatura_interna: str | None = Field(default=None, description="ok | sensor_error | fuera_de_rango")
+    estado_temperatura_ambiental: str | None = Field(default=None, description="ok | sensor_error | fuera_de_rango")
+    estado_humedad_ambiental: str | None = Field(default=None, description="ok | sensor_error | fuera_de_rango")
+    mc38_status: str | None = Field(default=None, description="ok | not_installed")
     # HU-05: identidad lógica declarada por el firmware (None en payloads
     # de dispositivos aún no actualizados) y versión del contrato de payload.
     reading_id: str | None = None
@@ -353,6 +362,9 @@ class AlertaResponse(BaseModel):
     # HU-20 esc. 3: alerta preventiva abierta que ya volvió a Normal y espera
     # completar la ventana de normalización para resolverse (None = no).
     normalizacion_desde: datetime | None = None
+    # Aditivo (HU-38 esc. 3): hora de captura de la lectura inicial, la que
+    # ancla la alerta en el periodo del reporte BPA. Solo en ese reporte.
+    capturada_en: datetime | None = None
 
 
 class AccionCorrectivaCreateRequest(_PeticionEstricta):
@@ -425,6 +437,10 @@ class DetalleInconsistenciaResponse(BaseModel):
     indice: int | None = None
     tipo_discrepancia: Literal["payload_alterado", "enlace_roto", "no_verificable"] | None = None
     aislada: bool = False
+    # D3: degradación de versión de hash (v1/v2 tras el primer v3 de la cadena,
+    # o con hora desde el corte TRAZABILIDAD_V3_DESDE). `tipo_discrepancia`
+    # conserva sus valores para el frontend desplegado.
+    motivo: Literal["degradacion_version_hash", "version_hash_tras_corte"] | None = None
 
 
 class VerificacionIntegridadResponse(BaseModel):
@@ -452,6 +468,11 @@ class VerificacionIntegridadResponse(BaseModel):
     no_verificables: list[DetalleInconsistenciaResponse] = Field(default_factory=list)
     # HU-38: hash_actual completo (64 hex) del último eslabón examinado.
     hash_final: str | None = None
+    # D3: protección frente a la degradación de versión. `limitada`: se
+    # admitieron eslabones v1/v2 y no hay corte externo configurado;
+    # `corte_externo`: los admitidos son anteriores a TRAZABILIDAD_V3_DESDE.
+    proteccion_degradacion: Literal["no_aplica", "corte_externo", "limitada"] = "no_aplica"
+    trazabilidad_v3_desde: datetime | None = None
 
 
 class CadenaTrazabilidadResponse(BaseModel):
@@ -476,8 +497,26 @@ class EstadoRegistroSegmentoResponse(BaseModel):
     # HU-37 esc. 2: el registro alterado se rotula "corrupto" con su ID y
     # timestamp; sin clave HMAC, "no_verificable" (no se da por íntegro).
     estado: Literal["integro", "corrupto", "no_verificable"] = "integro"
-    tipo_discrepancia: Literal["payload_alterado", "enlace_roto", "no_verificable"] | None = None
+    # HU-37 esc. 2: los tres últimos vienen del contraste de thermal_readings
+    # con el payload LECTURA_TERMICA encadenado.
+    tipo_discrepancia: Literal[
+        "payload_alterado",
+        "enlace_roto",
+        "no_verificable",
+        "lectura_difiere_de_cadena",
+        "lectura_ausente",
+        "lectura_sin_eslabon",
+    ] | None = None
     chain_seq: int | None = None
+    # D3: ver DetalleInconsistenciaResponse.motivo.
+    motivo: Literal["degradacion_version_hash", "version_hash_tras_corte"] | None = None
+    # Fila de thermal_readings contrastada (o la propia fila sin eslabón) y
+    # campos encadenados en que difiere del eslabón.
+    lectura_id: UUID | None = None
+    campos_discrepantes: list[str] = Field(default_factory=list)
+    # Tabla a la que pertenece `id`: "eslabon" (traceability_records, el que
+    # se puede aislar) o "lectura" (fila de thermal_readings sin eslabón).
+    origen_id: Literal["eslabon", "lectura"] = "eslabon"
 
 
 class VerificacionSegmentoResponse(BaseModel):
@@ -489,7 +528,9 @@ class VerificacionSegmentoResponse(BaseModel):
     integra: bool
     total_bloques_verificados: int
     registros_del_dispositivo: list[EstadoRegistroSegmentoResponse]
+    # Solo eslabones de traceability_records; una fila sin eslabón va aparte.
     primer_registro_inconsistente: UUID | None = None
+    primer_lectura_sin_eslabon: UUID | None = None
     alcance: str
     # Resultado global: `integra` sigue siendo el booleano de siempre.
     estado: Literal["integra", "corrupta", "no_concluida"] = "integra"
@@ -498,6 +539,45 @@ class VerificacionSegmentoResponse(BaseModel):
     versiones_hash: list[int] = Field(default_factory=list)
     # Hash del eslabón inmediatamente anterior al periodo (o génesis): el ancla.
     hash_ancla: str | None = None
+    # D3: ver VerificacionIntegridadResponse.proteccion_degradacion.
+    proteccion_degradacion: Literal["no_aplica", "corte_externo", "limitada"] = "no_aplica"
+    trazabilidad_v3_desde: datetime | None = None
+
+
+class CambioUbicacionReporteResponse(BaseModel):
+    valor_anterior: str | None = None
+    valor_nuevo: str | None = None
+    created_at: datetime
+
+
+class UbicacionPeriodoResponse(BaseModel):
+    """HU-51 esc. 4: ubicación e instalación vigentes DURANTE el periodo del
+    reporte (reconstruidas del historial de configuración) y la referencia a
+    ese historial (GET /api/dispositivos/{id}/historial-configuracion). Mismas
+    claves que la sección «Identificación del equipo e instalación» del PDF."""
+
+    ubicacion_periodo: str | None = None
+    ubicacion_inicio_periodo: str | None = None
+    fecha_instalacion_periodo: str | None = None
+    observaciones_instalacion_periodo: str | None = None
+    instalado_por_periodo: str | None = None
+    instalado_por_nombre: str | None = None
+    cambios_ubicacion: list[CambioUbicacionReporteResponse] = []
+    cambios_historial_total: int = 0
+    cambios_posteriores_al_periodo: int = 0
+    # Aditivo: alta del equipo cuando cae después del inicio del periodo. Hasta
+    # ese instante el periodo no tiene registro del equipo y no se le atribuye
+    # ubicación (si el alta es posterior al fin, ninguna). None: ya existía.
+    sin_registro_hasta: datetime | None = None
+    # Aditivo (HU-43): baja del equipo cuando cae antes del fin del periodo.
+    # Desde ese instante no se le atribuye ubicación (si la baja es anterior
+    # al inicio, ninguna). None: seguía en servicio al cierre.
+    sin_registro_desde: datetime | None = None
+
+
+class DispositivoReporteBPAResponse(BaseModel):
+    device_id: str
+    ubicacion: UbicacionPeriodoResponse | None = None
 
 
 class ReporteBPAResponse(BaseModel):
@@ -516,6 +596,8 @@ class ReporteBPAResponse(BaseModel):
     alertas_truncadas: bool = False
     trazabilidad_truncada: bool = False
     limite_por_coleccion: int | None = None
+    # HU-51 esc. 4 (aditivo): un elemento por equipo registrado del reporte.
+    dispositivos: list[DispositivoReporteBPAResponse] = []
 
 
 class DispositivoResponse(BaseModel):
@@ -547,15 +629,18 @@ class DispositivoResponse(BaseModel):
     fecha_instalacion: date | None = None
     instalado_por: UUID | None = None
     observaciones_instalacion: str | None = None
+    # HU-51 esc. 2: quién instaló físicamente el sensor (None si no consta).
+    responsable_instalacion: str | None = None
     # HU-52: responsable registrado (destinatario del correo de excursión).
     responsable_nombre: str | None = None
     responsable_email: str | None = None
     # HU-53 (v3.3, retirada): se conserva por compatibilidad; ya no se usa.
     responsable_telefono: str | None = None
-    # HU-43/HU-44: operación en el broker sin confirmar («aprovisionar» o
-    # «retirar»). Mientras no sea None, la consola de EMQX no refleja el estado
-    # de la credencial que muestra el sistema.
-    broker_pendiente: Literal["aprovisionar", "retirar"] | None = None
+    # HU-43/HU-44: operación en el broker sin confirmar («aprovisionar»,
+    # «retirar» o, si una revocación no logró cerrar la sesión abierta,
+    # «expulsar_sesion»). Mientras no sea None, la consola de EMQX no refleja
+    # el estado de la credencial que muestra el sistema.
+    broker_pendiente: Literal["aprovisionar", "retirar", "expulsar_sesion"] | None = None
     broker_pendiente_motivo: str | None = None
     broker_pendiente_desde: datetime | None = None
     broker_pendiente_por: UUID | None = None
@@ -617,6 +702,12 @@ class IncidenteOperativoResponse(BaseModel):
     notificado_en: datetime | None = None
     # HU-44: lectura que disparó la excursión no verificada.
     detalle: dict | None = None
+    # HU-54 (D7), aditivos: `detectado_en` es «último reporte + umbral»; estos
+    # son la hora real de detección (la del registro del incidente, de
+    # cualquier tipo) y el inicio estimado de la ausencia (último reporte +
+    # intervalo; None si no es SIN_DATOS o es anterior a la migración 0045).
+    detectado_real_en: datetime | None = None
+    ausencia_estimada_desde: datetime | None = None
 
 
 class BrechaBufferResponse(BaseModel):
@@ -713,6 +804,10 @@ class InstalacionDispositivoRequest(_PeticionEstricta):
     ubicacion: str | None = Field(default=None, max_length=200)
     fecha_instalacion: date | None = None
     observaciones: str | None = Field(default=None, max_length=2000)
+    # HU-51 esc. 2: responsable físico de la instalación (texto libre, puede
+    # no tener cuenta). Opcional: si falta, se conserva el valor previo y
+    # `instalado_por` sigue siendo el usuario autenticado.
+    responsable_instalacion: str | None = Field(default=None, max_length=120)
 
 
 class ResponsableDispositivoRequest(_PeticionEstricta):
@@ -758,6 +853,29 @@ class RotarCredencialRequest(_PeticionEstricta):
 
 class RevocarCredencialRequest(_PeticionEstricta):
     motivo: str = Field(min_length=1, max_length=200)
+
+
+class RevocacionCredencialResponse(BaseModel):
+    """HU-44 esc. 3: resultado de la revocación en el broker. En el backend la
+    credencial queda revocada de inmediato; aquí consta qué hizo el broker,
+    para no informar éxito en silencio si no lo hizo."""
+
+    device_id: str
+    revocada_en: datetime
+    # True: el broker retiró el usuario del nodo. False: la API del broker
+    # falló (queda pendiente «retirar»). None: no se intentó (modo manual o
+    # API sin configurar; queda pendiente «retirar» en la consola).
+    credencial_broker_retirada: bool | None = None
+    # True: el broker cerró la sesión abierta (o no había). False: no la cerró
+    # (queda pendiente «expulsar_sesion» si no hay otro pendiente). None: sin
+    # API del broker configurada.
+    sesion_broker_cerrada: bool | None = None
+    # Operación que sigue pendiente en el broker tras la revocación (la misma
+    # que muestra el dispositivo) y su motivo.
+    broker_pendiente: Literal["aprovisionar", "retirar", "expulsar_sesion"] | None = None
+    broker_pendiente_motivo: str | None = None
+    # Instrucción cuando el broker no confirmó todo.
+    mensaje_broker: str | None = None
 
 
 class CredencialDispositivoResponse(BaseModel):
@@ -862,6 +980,32 @@ class VersionModeloResponse(BaseModel):
     motivos_bloqueo: list[str] = Field(default_factory=list)
 
 
+class PrediccionPreventivaEvidenciaResponse(BaseModel):
+    """HU-18 esc. 4: predicción del modelo preventivo registrada para la lectura
+    (en modo sombra no tiene efecto operativo). `conjunto_features` es la
+    versión del esquema de características con que corrió."""
+
+    modo: str
+    estado: str
+    clase: Literal["normal", "riesgo_preventivo"] | None = None
+    # Probabilidad de riesgo_preventivo (predict_proba); None sin clase.
+    puntuacion: float | None = None
+    puntuacion_calibrada: bool = False
+    umbral: float | None = None
+    horizonte_min: int | None = None
+    modelo_version: str | None = None
+    modelo_sha256: str | None = None
+    conjunto_features: str | None = None
+    inferido_en: datetime | None = None
+    probabilidades: dict[str, float] | None = None
+    motivo: str | None = None
+    # Estado de la versión en el registro de gobierno (historial.json) en el
+    # instante de la inferencia; None si no constaba.
+    estado_registro: str | None = None
+    # aprobada / no_aprobada / sin_aprobacion_registrada (vigente al inferir).
+    politica_operativa: str | None = None
+
+
 class InferenciaLecturaResponse(BaseModel):
     """HU-47: vista de solo lectura — no existe endpoint de escritura para
     este recurso, así que no hay forma de modificarlo vía la API."""
@@ -894,6 +1038,9 @@ class InferenciaLecturaResponse(BaseModel):
     politica_operativa: str | None = None
     # HU-20: la clase la produjo el modelo legado (datos sintéticos).
     ia_experimental: bool = False
+    # HU-18 esc. 4: predicción del modelo preventivo para esta lectura, si
+    # existe. Evidencia: no altera `riesgo_efectivo` ni `clasificacion_final`.
+    prediccion_preventiva: PrediccionPreventivaEvidenciaResponse | None = None
 
 
 # IOT-004: tamaño de la partición de aplicación del nodo (1280 KB, IoT ADR-18).

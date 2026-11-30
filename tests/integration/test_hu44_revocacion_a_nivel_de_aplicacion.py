@@ -8,12 +8,13 @@ telemetría, audita cada intento y expulsa la sesión."""
 
 import json
 from datetime import datetime, timezone
+from pathlib import Path
 
 import pytest
 from sqlalchemy import select
 
 from src.infrastructure.config import get_settings
-from src.infrastructure.database.models import AuditLogModel, ThermalReadingModel
+from src.infrastructure.database.models import AuditLogModel, IncidenteOperativoModel, ThermalReadingModel
 from src.interface import main
 from src.interface.api.dispositivos_router import get_broker_admin
 from tests.conftest import auth_header
@@ -81,7 +82,7 @@ def _revocar(client, token_admin) -> None:
         json={"motivo": "token expuesto"},
         headers=auth_header(token_admin),
     )
-    assert respuesta.status_code == 204
+    assert respuesta.status_code == 200  # HU-44 esc. 3: ahora con el resultado en el cuerpo
 
 
 def _telemetria(reading_id: str) -> dict:
@@ -128,6 +129,67 @@ async def test_lectura_con_credencial_revocada_no_se_persiste_y_se_audita(
     assert espia.acuses[-1]["status"] == "revoked"
     assert await _lecturas(db_session_factory) == []
     assert "LECTURA_RECHAZADA_CREDENCIAL_REVOCADA" in await _acciones(db_session_factory)
+    assert espia.expulsados[-1] == DEVICE_ID
+
+
+@pytest.mark.parametrize("temperatura_reenviada", [4.0, 9.5], ids=["mismo_contenido", "contenido_distinto"])
+async def test_reenvio_de_identidad_ya_guardada_con_credencial_revocada_se_rechaza(
+    client, token_admin, espia, db_session_factory, temperatura_reenviada
+):
+    """HU-44 esc. 1 (y HU-22 esc. 4, orden): tras revocar, TODA telemetría del
+    nodo se rechaza y audita con `dispositivo_no_autorizado`, también la que
+    reutiliza una identidad (boot_id, seq_no) ya persistida. La credencial se
+    comprueba antes de buscar duplicados: un reenvío idéntico no recibe
+    `duplicate` y uno con otro contenido no abre LECTURA_CONFLICTO ni el
+    incidente `colision_clave` (con su correo)."""
+    _alta_y_rotacion(client, token_admin)
+    identidad = {"boot_id": 3, "seq_no": 7}
+    original = {**_telemetria("r-ident"), **identidad}
+    await main._procesar_lectura_mqtt(_Mensaje("lecturas", original), _Broadcaster(), espia)
+    assert espia.acuses[-1]["estado"] == "commit_confirmado"
+    _revocar(client, token_admin)
+
+    reenvio = {**original, "temperatura_interna": temperatura_reenviada}
+    await main._procesar_lectura_mqtt(_Mensaje("lecturas", reenvio), _Broadcaster(), espia)
+
+    assert espia.acuses[-1]["estado"] == "dispositivo_no_autorizado"
+    assert espia.acuses[-1]["status"] == "revoked"
+    acciones = await _acciones(db_session_factory)
+    assert "LECTURA_RECHAZADA_CREDENCIAL_REVOCADA" in acciones
+    assert "LECTURA_CONFLICTO" not in acciones
+    assert "COLISION_CLAVE_DETECTADA" not in acciones
+    async with db_session_factory() as session:
+        assert (await session.execute(select(IncidenteOperativoModel))).all() == []
+    lecturas = await _lecturas(db_session_factory)
+    assert len(lecturas) == 1 and lecturas[0][0].temperatura_interna == 4.0
+    assert espia.expulsados[-1] == DEVICE_ID
+
+
+async def test_lectura_simulada_con_credencial_revocada_se_rechaza_como_no_autorizada(
+    client, token_admin, espia, db_session_factory
+):
+    """HU-44 esc. 1 frente a BE-015: la credencial se comprueba ANTES que la
+    marca `simulated`. Un equipo revocado que publique simulated=true recibe
+    `dispositivo_no_autorizado`/`revoked`, se audita como credencial revocada
+    y se expulsa su sesión; no `payload_rechazado` sin expulsión."""
+    _alta_y_rotacion(client, token_admin)
+    _revocar(client, token_admin)
+    simulada = json.loads(
+        (Path(__file__).resolve().parent.parent / "fixtures" / "contrato_v1"
+         / "telemetria_demo_excursion_simulada.json").read_text(encoding="utf-8")
+    )
+    simulada.update(
+        device_id=DEVICE_ID, captured_at=datetime.now(tz=timezone.utc).isoformat().replace("+00:00", "Z")
+    )
+
+    await main._procesar_lectura_mqtt(_Mensaje("lecturas", simulada), _Broadcaster(), espia)
+
+    assert espia.acuses[-1]["estado"] == "dispositivo_no_autorizado"
+    assert espia.acuses[-1]["status"] == "revoked"
+    acciones = await _acciones(db_session_factory)
+    assert "LECTURA_RECHAZADA_CREDENCIAL_REVOCADA" in acciones
+    assert "LECTURA_SIMULADA_RECHAZADA" not in acciones
+    assert await _lecturas(db_session_factory) == []
     assert espia.expulsados[-1] == DEVICE_ID
 
 

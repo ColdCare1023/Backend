@@ -5,6 +5,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from fastapi.responses import StreamingResponse
 
 from src.application.use_cases.auditar_accion_critica import AuditarAccionCriticaUseCase
+from src.application.use_cases.consultar_serie_termica import RangoSerieInvalidoError, rango_en_utc
 from src.application.use_cases.exportar_reporte_bpa import ExportarReporteBPAUseCase
 from src.application.use_cases.exportar_reporte_bpa_pdf import ExportarReporteBPAPDFUseCase
 from src.application.use_cases.verificar_integridad_registro import (
@@ -21,6 +22,8 @@ from src.infrastructure.database.repositories.checklist_repository import (
     SQLAlchemyChecklistRepository,
 )
 from src.infrastructure.database.repositories.device_repository import SQLAlchemyDeviceRepository
+from src.infrastructure.database.repositories.estado_nodo_repository import SQLAlchemyEstadoNodoRepository
+from src.infrastructure.database.repositories.incidente_repository import SQLAlchemyIncidenteRepository
 from src.infrastructure.database.repositories.lectura_repository import SQLAlchemyLecturaRepository
 from src.infrastructure.database.repositories.reporte_repository import SQLAlchemyReporteRepository
 from src.infrastructure.database.repositories.trazabilidad_repository import (
@@ -28,14 +31,18 @@ from src.infrastructure.database.repositories.trazabilidad_repository import (
 )
 from src.infrastructure.database.repositories.usuario_repository import SQLAlchemyUsuarioRepository
 from src.interface.api.api_protection import limitar_concurrencia, limitar_por_usuario
-from src.interface.api.deps import DbSessionDep, require_roles
+from src.interface.api.deps import DbSessionDep, SettingsDep, require_roles
 from src.interface.api.mappers import (
     alerta_to_response,
     lectura_to_response,
     nombre_visible,
     trazabilidad_to_response,
 )
-from src.interface.api.schemas import ReporteBPAResponse
+from src.interface.api.schemas import (
+    DispositivoReporteBPAResponse,
+    ReporteBPAResponse,
+    UbicacionPeriodoResponse,
+)
 
 router = APIRouter(prefix="/api/reportes", tags=["reportes"])
 
@@ -51,16 +58,29 @@ _DEVICE_ID_REPORTE = Query(default=None, pattern=PATRON_DEVICE_ID)
 
 
 def _validar_rango(fecha_desde: datetime, fecha_hasta: datetime) -> None:
-    if fecha_desde > fecha_hasta:
+    # HU-36 esc. 3: se compara en UTC (con zonas mixtas, TypeError → 500). Al
+    # caso de uso le llegan las fechas tal como se pidieron: el PDF las muestra.
+    try:
+        fecha_desde, fecha_hasta = rango_en_utc(fecha_desde, fecha_hasta)
+    except RangoSerieInvalidoError:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             detail="fecha_desde no puede ser posterior a fecha_hasta",
-        )
+        ) from None
     if (fecha_hasta - fecha_desde).days > MAX_DIAS_RANGO_REPORTE:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             detail=f"El periodo del reporte no puede superar {MAX_DIAS_RANGO_REPORTE} días.",
         )
+
+
+def _dispositivo_del_reporte(equipo: dict) -> DispositivoReporteBPAResponse:
+    return DispositivoReporteBPAResponse(
+        device_id=equipo["id"],
+        ubicacion=UbicacionPeriodoResponse(
+            **{campo: equipo.get(campo) for campo in UbicacionPeriodoResponse.model_fields if campo in equipo}
+        ),
+    )
 
 
 @router.get(
@@ -86,8 +106,16 @@ async def exportar_reporte_bpa(
     trazabilidad_repository = SQLAlchemyTrazabilidadRepository(session)
     reporte_repository = SQLAlchemyReporteRepository(session)
 
+    usuarios = SQLAlchemyUsuarioRepository(session)
+
+    async def nombre_de_usuario(usuario_id) -> str | None:
+        return nombre_visible(await usuarios.obtener_por_id(usuario_id))
+
     use_case = ExportarReporteBPAUseCase(
-        lectura_repository, alerta_repository, trazabilidad_repository, reporte_repository
+        lectura_repository, alerta_repository, trazabilidad_repository, reporte_repository,
+        # HU-51 esc. 4: ubicación vigente en el periodo, como en el PDF.
+        device_repository=SQLAlchemyDeviceRepository(session),
+        nombre_de_usuario=nombre_de_usuario,
     )
     reporte = await use_case.execute(usuario.id, fecha_desde, fecha_hasta, device_id)
 
@@ -120,6 +148,7 @@ async def exportar_reporte_bpa(
         alertas_truncadas=reporte.alertas_truncadas,
         trazabilidad_truncada=reporte.trazabilidad_truncada,
         limite_por_coleccion=reporte.limite_aplicado,
+        dispositivos=[_dispositivo_del_reporte(e) for e in reporte.equipos],
     )
 
 
@@ -134,6 +163,7 @@ async def exportar_reporte_bpa_pdf(
     fecha_hasta: datetime,
     session: DbSessionDep,
     request: Request,
+    settings: SettingsDep,
     usuario=Depends(require_roles(Rol.FARMACEUTICO, Rol.ADMINISTRADOR, Rol.AUDITOR)),
     device_id: str | None = _DEVICE_ID_REPORTE,
 ) -> StreamingResponse:
@@ -162,6 +192,10 @@ async def exportar_reporte_bpa_pdf(
         accion_repository=SQLAlchemyAccionCorrectivaRepository(session),
         device_repository=SQLAlchemyDeviceRepository(session),
         nombre_de_usuario=nombre_de_usuario,
+        # HU-38 esc. 3: eventos operativos del periodo (sección 6 del PDF).
+        incidente_repository=SQLAlchemyIncidenteRepository(session),
+        estado_nodo_repository=SQLAlchemyEstadoNodoRepository(session),
+        n_intervalos_sin_datos=settings.sin_datos_n_intervalos,
     )
     pdf_bytes = await use_case.execute(
         usuario_id=usuario.id,

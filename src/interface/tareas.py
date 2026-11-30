@@ -3,7 +3,10 @@ README «Topología»).
 
 `VigilanteSinDatos` revisa cada `SIN_DATOS_PERIODO_SEGUNDOS` qué nodos llevan
 más de N x su intervalo sin reportar, abre o cierra el incidente persistente,
-entrega el aviso al despachador DESPUÉS del COMMIT y lo publica por SSE.
+entrega el aviso al despachador DESPUÉS del COMMIT y lo publica por SSE. Con
+`ingesta` (el estado de la conexión MQTT) solo cuenta el silencio ocurrido con
+el consumidor conectado (D2): ni el arranque del backend ni una caída del broker
+se atribuyen al nodo.
 
 `VigilanteRespaldos` (HU-29 esc. 3) revisa el resultado del respaldo
 programado y deja una alerta crítica en el log del backend si falló.
@@ -13,12 +16,17 @@ import asyncio
 import contextlib
 import logging
 from datetime import datetime, timedelta, timezone
+from typing import Protocol
 
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from src.application.use_cases.auditar_accion_critica import AuditarAccionCriticaUseCase
-from src.application.use_cases.vigilar_sin_datos import CambioIncidente, VigilarSinDatosUseCase
+from src.application.use_cases.vigilar_sin_datos import (
+    TOPE_SIN_INGESTA_SEGUNDOS,
+    CambioIncidente,
+    VigilarSinDatosUseCase,
+)
 from src.infrastructure.database.models import AuditLogModel
 from src.infrastructure.database.repositories.audit_log_repository import SQLAlchemyAuditLogRepository
 from src.infrastructure.database.repositories.device_repository import SQLAlchemyDeviceRepository
@@ -27,6 +35,7 @@ from src.infrastructure.database.repositories.lectura_repository import SQLAlche
 from src.infrastructure.database.repositories.trazabilidad_repository import (
     SQLAlchemyTrazabilidadRepository,
 )
+from src.infrastructure.database.session import es_bd_inaccesible
 from src.infrastructure.notifications.despachador import DespachadorNotificaciones
 from src.interface.api.sse_broadcaster import SSEBroadcaster
 from src.interface.limitador_auditoria import LIMITE_AUDITORIA, auditar_suprimidos
@@ -40,6 +49,14 @@ def tipo_sse(cambio: CambioIncidente) -> str:
     return cambio.incidente.tipo if cambio.tipo == "abierto" else f"{cambio.incidente.tipo}_resuelto"
 
 
+class EstadoIngesta(Protocol):
+    """Lo que el vigilante necesita de la ingesta (`EstadoConexionMQTT`)."""
+
+    conectado: bool
+
+    def segundos_escuchando(self, desde: datetime, hasta: datetime) -> float: ...
+
+
 class VigilanteSinDatos:
     def __init__(
         self,
@@ -48,20 +65,74 @@ class VigilanteSinDatos:
         notificaciones: DespachadorNotificaciones | None,
         periodo_segundos: float,
         n_intervalos: int,
+        ingesta: EstadoIngesta | None = None,
+        tope_sin_ingesta_segundos: float | None = TOPE_SIN_INGESTA_SEGUNDOS,
     ) -> None:
         self._session_factory = session_factory
         self._broadcaster = broadcaster
         self._notificaciones = notificaciones
         self._periodo = periodo_segundos
         self._n = n_intervalos
+        self.ingesta = ingesta
+        # Revisión de D2: la excusa por ingesta sin escuchar tiene un tope; None
+        # lo quita (el nodo nunca carga con un corte del backend, por largo que sea).
+        self.tope_sin_ingesta_segundos = tope_sin_ingesta_segundos
+        self._observando_desde: datetime | None = None
         self._tarea: asyncio.Task | None = None
+        # Episodio de ingesta sin conectar visto por el vigilante y nivel de log ya emitido.
+        self._espera_desde: datetime | None = None
+        self._nivel_espera = 0
+        # N3: episodio de BD inaccesible ya avisado (un WARNING por episodio).
+        self._bd_inaccesible = False
         self.ultima_pasada: datetime | None = None
 
     @property
     def activo(self) -> bool:
         return self._tarea is not None and not self._tarea.done()
 
+    @property
+    def en_espera_de_ingesta(self) -> bool:
+        """HU-55: con la ingesta desconectada (arranque o broker caído) el
+        silencio de los nodos no corre; solo puede abrir SIN_DATOS el silencio
+        ya acumulado con la ingesta escuchando."""
+        return self.ingesta is not None and not self.ingesta.conectado
+
+    def _registrar_espera(self, ahora: datetime) -> None:
+        """Un mensaje por nivel y episodio, no uno por pasada. La primera pasada
+        siempre llega antes de que la ingesta conecte (el vigilante arranca
+        antes que `_ingesta_mqtt`): eso es INFO. WARNING si sigue sin conectar
+        una pasada después; CRITICAL al vencer el tope, cuando los SIN_DATOS
+        empiezan a abrirse por la ingesta y no por los nodos."""
+        if not self.en_espera_de_ingesta:
+            if self._espera_desde is not None:
+                logger.info("Vigilancia SIN_DATOS reanudada: la ingesta MQTT está conectada.")
+            self._espera_desde, self._nivel_espera = None, 0
+            return
+        self._espera_desde = self._espera_desde or ahora
+        segundos = (ahora - self._espera_desde).total_seconds()
+        if self._nivel_espera < logging.INFO:
+            self._nivel_espera = logging.INFO
+            logger.info(
+                "Vigilancia SIN_DATOS en espera: la ingesta MQTT no está conectada; el silencio de los nodos "
+                "no se les atribuye hasta que vuelva (HU-54)."
+            )
+        if self._nivel_espera < logging.WARNING and segundos >= self._periodo:
+            self._nivel_espera = logging.WARNING
+            logger.warning(
+                "La ingesta MQTT sigue sin conectar tras %.0f s: no llegan lecturas de los nodos (HU-55).", segundos
+            )
+        tope = self.tope_sin_ingesta_segundos
+        if self._nivel_espera < logging.CRITICAL and tope is not None and segundos >= tope:
+            self._nivel_espera = logging.CRITICAL
+            logger.critical(
+                "La ingesta MQTT lleva %.0f s sin conectar (tope %d s): la cadena de frío no se está midiendo; "
+                "los SIN_DATOS se abren con causa probable «ingesta» (HU-54/HU-55).", segundos, tope,
+            )
+
     async def ejecutar_una_vez(self, ahora: datetime | None = None) -> list[CambioIncidente]:
+        instante = ahora or datetime.now(tz=timezone.utc)
+        self._registrar_espera(instante)
+        self._observando_desde = self._observando_desde or instante
         async with self._session_factory() as session:
             auditoria = AuditarAccionCriticaUseCase(
                 SQLAlchemyAuditLogRepository(session), SQLAlchemyTrazabilidadRepository(session)
@@ -72,6 +143,9 @@ class VigilanteSinDatos:
                 SQLAlchemyIncidenteRepository(session),
                 auditoria,
                 n_intervalos=self._n,
+                escuchado=self.ingesta.segundos_escuchando if self.ingesta is not None else None,
+                tope_sin_escuchar_s=self.tope_sin_ingesta_segundos,
+                observando_desde=self._observando_desde,
             )
             cambios = await use_case.execute(ahora)
             # HU-44: si quien publicaba con el token filtrado deja de hacerlo,
@@ -91,10 +165,24 @@ class VigilanteSinDatos:
         while True:
             try:
                 await self.ejecutar_una_vez()
-            except Exception:
+            except Exception as exc:
                 # Una BD caída en una pasada no detiene la vigilancia: la
                 # siguiente lo vuelve a intentar.
-                logger.exception("Falló la pasada de vigilancia SIN_DATOS.")
+                if not es_bd_inaccesible(exc):
+                    logger.exception("Falló la pasada de vigilancia SIN_DATOS.")
+                elif not self._bd_inaccesible:
+                    # N3: la BD inaccesible es un estado de operación (D4), no un
+                    # fallo del código: un WARNING sin traceback por episodio,
+                    # no un ERROR con el traceback de asyncpg en cada pasada.
+                    self._bd_inaccesible = True
+                    logger.warning(
+                        "Vigilancia SIN_DATOS en pausa: la base de datos no responde (%s); se reintenta cada %.0f s.",
+                        type(exc).__name__, self._periodo,
+                    )
+            else:
+                if self._bd_inaccesible:
+                    self._bd_inaccesible = False
+                    logger.info("Vigilancia SIN_DATOS reanudada: la base de datos volvió a responder.")
             await asyncio.sleep(self._periodo)
 
     def iniciar(self) -> None:

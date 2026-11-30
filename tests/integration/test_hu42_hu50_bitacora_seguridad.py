@@ -14,9 +14,12 @@ from datetime import datetime, timedelta, timezone
 import pytest
 from sqlalchemy import select
 
+from src.application.use_cases.auditar_accion_critica import AuditarAccionCriticaUseCase
 from src.domain.value_objects.resultado_auditoria import ResultadoAuditoria, resultado_de_accion
 from src.domain.value_objects.rol import Rol
 from src.infrastructure.database.models import AuditLogModel, TraceabilityRecordModel
+from src.infrastructure.database.repositories.audit_log_repository import SQLAlchemyAuditLogRepository
+from src.infrastructure.database.repositories.trazabilidad_repository import SQLAlchemyTrazabilidadRepository
 from src.interface.api.auditoria_router import _celda
 from src.interface.limitador_auditoria import LIMITE_AUDITORIA
 from tests.conftest import auth_header
@@ -120,6 +123,86 @@ def test_filtros_por_periodo_y_actor(client, token_admin, token_auditor):
     assert _bitacora(client, token_auditor, desde=futuro) == []
     assert _bitacora(client, token_auditor, hasta=pasado) == []
     assert _bitacora(client, token_auditor, desde=pasado, hasta=futuro)
+
+
+async def _rechazos_desde_dos_ip(db_session_factory) -> None:
+    async with db_session_factory() as session:
+        session.add_all(
+            [
+                AuditLogModel(accion="LOGIN_FALLIDO", recurso="auth/login", detalle={}, ip_origen="203.0.113.7"),
+                AuditLogModel(accion="RBAC_DENEGADO", recurso="GET /api/usuarios", detalle={}, ip_origen="203.0.113.7"),
+                AuditLogModel(accion="LOGIN_FALLIDO", recurso="auth/login", detalle={}, ip_origen="198.51.100.9"),
+                AuditLogModel(accion="LOGIN_FALLIDO", recurso="auth/login", detalle={}, ip_origen="2001:db8::1"),
+            ]
+        )
+        await session.commit()
+
+
+async def test_hu50_esc3_filtro_por_ip_de_origen(client, token_auditor, db_session_factory):
+    """HU-50 esc. 3: los rechazos se correlacionan por IP en el backend, no solo
+    sobre las filas que el panel ya cargó (un login fallido de un correo
+    inexistente no tiene actor: solo la IP lo enlaza con los demás)."""
+    await _rechazos_desde_dos_ip(db_session_factory)
+
+    filas = _bitacora(client, token_auditor, ip_origen="203.0.113.7")
+
+    assert sorted(f["accion"] for f in filas) == ["LOGIN_FALLIDO", "RBAC_DENEGADO"]
+    assert {f["ip_origen"] for f in filas} == {"203.0.113.7"}
+    # Coincidencia exacta: no por prefijo.
+    assert _bitacora(client, token_auditor, ip_origen="203.0.113.70") == []
+    # IPv6 en su forma canónica, aunque se escriba expandida.
+    assert [f["ip_origen"] for f in _bitacora(client, token_auditor, ip_origen="2001:0db8:0000::0001")] == [
+        "2001:db8::1"
+    ]
+    # Se combina con los demás filtros.
+    assert [f["accion"] for f in _bitacora(client, token_auditor, ip_origen="203.0.113.7", resultado="denegado")] == [
+        "RBAC_DENEGADO"
+    ]
+
+
+async def test_hu50_esc3_la_ip_se_registra_en_forma_canonica(client, token_auditor, db_session_factory):
+    """HU-50 esc. 3: la IP que llega de X-Forwarded-For se guarda tal como
+    vino (IPv6 en mayúsculas o con ceros). Se registra en forma canónica, en la
+    fila y en el eslabón encadenado, para que el filtro exacto la encuentre."""
+    async with db_session_factory() as session:
+        auditoria = AuditarAccionCriticaUseCase(
+            SQLAlchemyAuditLogRepository(session), SQLAlchemyTrazabilidadRepository(session)
+        )
+        await auditoria.execute(None, "LOGIN_FALLIDO", "auth/login", {}, ip_origen="2001:0DB8:0000::00AB")
+        await auditoria.execute(None, "LOGIN_FALLIDO", "auth/login", {}, ip_origen=" 203.0.113.7 ")
+        # Lo que no es una IP (p. ej. el host del TestClient) se conserva igual.
+        await auditoria.execute(None, "LOGIN_FALLIDO", "auth/login", {}, ip_origen="testclient")
+        await session.commit()
+        eslabones = (
+            await session.execute(select(TraceabilityRecordModel).where(TraceabilityRecordModel.tipo_evento == "AUDIT_LOG"))
+        ).scalars().all()
+
+    assert [f["ip_origen"] for f in _bitacora(client, token_auditor, ip_origen="2001:db8::ab")] == ["2001:db8::ab"]
+    assert [f["ip_origen"] for f in _bitacora(client, token_auditor, ip_origen="203.0.113.7")] == ["203.0.113.7"]
+    assert {e.payload["ip_origen"] for e in eslabones} >= {"2001:db8::ab", "203.0.113.7", "testclient"}
+
+
+@pytest.mark.parametrize("ip", ["no-es-ip", "203.0.113", "203.0.113.7/24", "' OR 1=1 --"])
+def test_hu50_esc3_ip_de_origen_invalida_es_422(client, token_auditor, ip):
+    respuesta = client.get("/api/auditoria", params={"ip_origen": ip}, headers=auth_header(token_auditor))
+
+    assert respuesta.status_code == 422
+
+
+async def test_hu50_esc3_la_exportacion_filtra_por_ip_y_lo_declara(
+    client, token_admin, token_auditor, db_session_factory
+):
+    await _rechazos_desde_dos_ip(db_session_factory)
+
+    respuesta = client.get(
+        "/api/auditoria/exportar", params={"ip_origen": "198.51.100.9"}, headers=auth_header(token_auditor)
+    )
+
+    assert respuesta.status_code == 200
+    filas = list(csv.DictReader(io.StringIO(respuesta.content.decode("utf-8-sig").split("\n", 1)[1])))
+    assert [(f["accion"], f["ip_origen"]) for f in filas] == [("LOGIN_FALLIDO", "198.51.100.9")]
+    [exportacion] = _bitacora(client, token_admin, accion="EXPORTAR_BITACORA")
+    assert exportacion["detalle"]["filtros"]["ip_origen"] == "198.51.100.9"
 
 
 # ── HU-50 esc. 1 y 3: denegaciones RBAC auditadas con tope de volumen ─────

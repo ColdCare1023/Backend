@@ -39,3 +39,41 @@ como mucho 15 s).
 
 Pruebas: `tests/integration/test_hu32_tope_flujos_sse.py`,
 `tests/integration/test_be019_consumo_recursos.py`.
+
+## Cola por flujo y cliente lento (esc. 3)
+
+Cada flujo SSE tiene una cola de **100 eventos** pendientes de enviar
+(`TAM_COLA_SUSCRIPTOR` en `src/interface/api/sse_broadcaster.py`). La difusión
+no espera a ningún cliente: si la cola de uno está llena, el resto sigue
+recibiendo.
+
+Antes, el evento que no cabía se descartaba en silencio para ese cliente
+(`if queue.full(): continue`), y la pestaña seguía en «En vivo» aunque le
+faltaran datos. Ahora:
+
+- El flujo de ese cliente se **cierra**: lo pendiente se vacía (ya no es «en
+  vivo») y el stream termina. El navegador pasa a «Reconectando…» y reconecta
+  con un ticket nuevo (backoff de `sseClient.ts`).
+- Los eventos pendientes y el que no cupo se cuentan como descartados.
+- Se registra un `WARNING` en `interface.api.sse_broadcaster`, como mucho uno
+  cada 60 s (`SEGUNDOS_ENTRE_AVISOS_DESCARTE`). El siguiente aviso dice cuántos
+  cierres se callaron y cuántos eventos sumaban; cada cierre callado deja su
+  cifra en `DEBUG`.
+- `GET /health/detalle` expone el campo aditivo `sse`: `suscriptores` (flujos
+  abiertos en esta instancia), `tam_cola`, `eventos_descartados`,
+  `suscriptores_cerrados_por_cola_llena`, `max_eventos_descartados_por_flujo`
+  (el mayor descarte de un solo cliente) y `ultimo_descarte_en`. Los contadores
+  son del proceso y se reinician con cada despliegue.
+
+Límite conocido: al reconectar, el frontend vuelve a recibir el tiempo real y
+sus sondeos periódicos (equipos y alertas), pero la curva de la pantalla de
+monitoreo no vuelve a pedir el tramo que se perdió mientras el flujo estaba
+saturado. Recargar ese tramo al reconectar es un cambio del frontend
+(pendiente).
+
+Pruebas: `tests/unit/test_sse_broadcaster.py`
+(`test_cola_llena_cierra_al_suscriptor_lento_y_cuenta_los_descartes`,
+`test_el_descarte_se_registra_con_limite_de_frecuencia`,
+`test_el_stream_del_suscriptor_lento_termina_para_que_reconecte`) y
+`tests/integration/test_hu55_health.py::test_hu32_esc3_health_detalle_informa_los_descartes_sse`.
+

@@ -4,6 +4,7 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 
 from src.application.use_cases.auditar_accion_critica import AuditarAccionCriticaUseCase
+from src.application.use_cases.consultar_serie_termica import RangoSerieInvalidoError, rango_en_utc
 from src.application.use_cases.gestionar_corrupcion_cadena import AislarCorrupcionUseCase
 from src.application.use_cases.registrar_hash_encadenado import (
     CHAIN_ID_SISTEMA,
@@ -21,6 +22,7 @@ from src.infrastructure.database.repositories.audit_log_repository import (
     SQLAlchemyAuditLogRepository,
 )
 from src.infrastructure.database.repositories.corrupcion_repository import SQLAlchemyCorrupcionRepository
+from src.infrastructure.database.repositories.lectura_repository import SQLAlchemyLecturaRepository
 from src.infrastructure.database.repositories.trazabilidad_repository import (
     SQLAlchemyTrazabilidadRepository,
 )
@@ -50,12 +52,17 @@ async def listar_trazabilidad(
     tipo_evento: str | None = None,
     device_id: str | None = Query(default=None, pattern=PATRON_DEVICE_ID),
     chain_id: str | None = None,
+    # HU-38 esc. 3: el mismo período (por `timestamp`) que declara el reporte
+    # PDF cuando su trazabilidad es parcial, para cuadrar con su total.
+    desde: datetime | None = None,
+    hasta: datetime | None = None,
     limite: int = Query(default=100, ge=1, le=1000),
     offset: int = Query(default=0, ge=0),
 ) -> list[TrazabilidadResponse]:
     repositorio = SQLAlchemyTrazabilidadRepository(session)
     registros = await repositorio.listar(
-        tipo_evento=tipo_evento, device_id=device_id, chain_id=chain_id, limite=limite, offset=offset
+        tipo_evento=tipo_evento, device_id=device_id, chain_id=chain_id, desde=desde, hasta=hasta,
+        limite=limite, offset=offset,
     )
     # BE-005: la bitácora y los datos personales encadenados solo los ven
     # ADMINISTRADOR y AUDITOR, igual que en /api/auditoria.
@@ -114,6 +121,8 @@ async def verificar_integridad(
         total_no_verificables=resultado.total_no_verificables,
         no_verificables=[_detalle_response(r) for r in resultado.no_verificables],
         hash_final=resultado.hash_final,
+        proteccion_degradacion=resultado.proteccion_degradacion.value,
+        trazabilidad_v3_desde=resultado.trazabilidad_v3_desde,
     )
 
 
@@ -136,6 +145,7 @@ def _detalle_response(d: DetalleInconsistencia) -> DetalleInconsistenciaResponse
         id=d.id, tipo_evento=d.tipo_evento, timestamp=d.timestamp,
         hash_esperado=d.hash_esperado, hash_almacenado=d.hash_almacenado, mensaje=d.mensaje,
         chain_id=d.chain_id, indice=d.indice, tipo_discrepancia=d.tipo_discrepancia.value, aislada=d.aislada,
+        motivo=d.motivo.value if d.motivo else None,
     )
 
 
@@ -157,13 +167,15 @@ async def verificar_integridad_por_dispositivo(
 ) -> VerificacionSegmentoResponse:
     """HU-37: verificación de integridad acotada a un dispositivo y periodo
     (a diferencia de /verificar, que recorre la cadena global completa)."""
-    if desde > hasta:
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail="desde no puede ser posterior a hasta",
-        )
+    # HU-36 esc. 3: en UTC; con una fecha sin zona y otra con zona, comparar
+    # lanzaba TypeError (500) aquí y en el recorrido de la cadena.
+    try:
+        desde, hasta = rango_en_utc(desde, hasta)
+    except RangoSerieInvalidoError as exc:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)) from exc
     repositorio = SQLAlchemyTrazabilidadRepository(session)
-    use_case = VerificarIntegridadPorDispositivoYPeriodoUseCase(repositorio)
+    # HU-37 esc. 2: también contrasta las filas de thermal_readings del periodo.
+    use_case = VerificarIntegridadPorDispositivoYPeriodoUseCase(repositorio, SQLAlchemyLecturaRepository(session))
     resultado = await use_case.execute(device_id, desde, hasta)
 
     # HU-37 criterio 3: constancia verificable de la revisión, append-only,
@@ -184,7 +196,20 @@ async def verificar_integridad_por_dispositivo(
             "primer_registro_inconsistente": (
                 str(resultado.primer_registro_inconsistente) if resultado.primer_registro_inconsistente else None
             ),
+            # HU-37 esc. 2: una fila de thermal_readings sin eslabón no es un
+            # registro de trazabilidad; se declara en su propio campo.
+            "primer_lectura_sin_eslabon": (
+                str(resultado.primer_lectura_sin_eslabon) if resultado.primer_lectura_sin_eslabon else None
+            ),
             "hash_ancla": resultado.hash_ancla,
+            # D3: la constancia (y el reporte BPA que la cita) no queda como
+            # «íntegra» a secas si la protección contra la degradación de
+            # versión es limitada. Claves nuevas: las constancias anteriores
+            # no las llevan y se siguen leyendo igual.
+            "proteccion_degradacion": resultado.proteccion_degradacion.value,
+            "trazabilidad_v3_desde": (
+                resultado.trazabilidad_v3_desde.isoformat() if resultado.trazabilidad_v3_desde else None
+            ),
             "usuario_id": str(usuario.id),
         },
         device_id=device_id,
@@ -207,16 +232,23 @@ async def verificar_integridad_por_dispositivo(
                 estado=r.estado.value,
                 tipo_discrepancia=r.tipo_discrepancia.value if r.tipo_discrepancia else None,
                 chain_seq=r.chain_seq,
+                motivo=r.motivo.value if r.motivo else None,
+                lectura_id=r.lectura_id,
+                campos_discrepantes=list(r.campos_discrepantes),
+                origen_id=r.origen_id,
             )
             for r in resultado.registros_del_dispositivo
         ],
         primer_registro_inconsistente=resultado.primer_registro_inconsistente,
+        primer_lectura_sin_eslabon=resultado.primer_lectura_sin_eslabon,
         alcance=resultado.alcance,
         estado=resultado.estado.value,
         total_corruptos=resultado.total_corruptos,
         total_no_verificables=resultado.total_no_verificables,
         versiones_hash=list(resultado.versiones_hash),
         hash_ancla=resultado.hash_ancla,
+        proteccion_degradacion=resultado.proteccion_degradacion.value,
+        trazabilidad_v3_desde=resultado.trazabilidad_v3_desde,
     )
 
 

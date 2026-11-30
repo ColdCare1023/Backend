@@ -71,6 +71,9 @@ class DarDeBajaDispositivoUseCase:
         # válida. La sesión abierta la expulsa el router tras el COMMIT.
         await self._device_repository.revocar_credencial(device_id, cuando)
         actualizado["mqtt_token_activo"] = False
+        anulado = await anular_aprovisionamiento_pendiente(self._device_repository, device_id, dispositivo)
+        if anulado:
+            actualizado.update(broker_pendiente=None, broker_pendiente_motivo=None, broker_pendiente_desde=None)
 
         # HU-49 esc. 1: la baja y el reemplazo constan en el historial de
         # configuración con su actor (antes el reemplazo quedaba sin autor).
@@ -92,15 +95,18 @@ class DarDeBajaDispositivoUseCase:
                 valor_nuevo=device_id, actor_id=admin_id,
             )
 
+        payload = {
+            "device_id_anterior": device_id,
+            "motivo_baja": motivo,
+            "device_id_reemplazo_si_existe": device_id_reemplazo,
+            "timestamp_baja": cuando.isoformat(),
+            "admin_id": str(admin_id) if admin_id else None,
+        }
+        if anulado:
+            payload["pendiente_anulado"] = anulado
         await self._registrar_hash.execute(
             tipo_evento="BAJA_HARDWARE",
-            payload={
-                "device_id_anterior": device_id,
-                "motivo_baja": motivo,
-                "device_id_reemplazo_si_existe": device_id_reemplazo,
-                "timestamp_baja": cuando.isoformat(),
-                "admin_id": str(admin_id) if admin_id else None,
-            },
+            payload=payload,
             device_id=device_id,
             usuario_id=admin_id,
         )
@@ -271,21 +277,28 @@ class RevocarCredencialDispositivoUseCase:
         self._device_repository = device_repository
         self._registrar_hash = registrar_hash
 
-    async def execute(self, device_id: str, admin_id: UUID, motivo: str) -> None:
+    async def execute(self, device_id: str, admin_id: UUID, motivo: str) -> str | None:
+        """Devuelve la operación del broker que la revocación dejó sin efecto
+        («aprovisionar»), o None."""
         dispositivo = await self._device_repository.obtener(device_id)
         if dispositivo is None:
             raise RecursoNoEncontradoError(f"Dispositivo {device_id} no encontrado")
 
         cuando = datetime.now(tz=timezone.utc)
         await self._device_repository.revocar_credencial(device_id, cuando)
+        anulado = await anular_aprovisionamiento_pendiente(self._device_repository, device_id, dispositivo)
 
+        payload = {"device_id": device_id, "admin_id": str(admin_id), "motivo": motivo}
+        if anulado:
+            payload["pendiente_anulado"] = anulado
         await self._registrar_hash.execute(
             tipo_evento="REVOCACION_CREDENCIAL_DISPOSITIVO",
-            payload={"device_id": device_id, "admin_id": str(admin_id), "motivo": motivo},
+            payload=payload,
             device_id=device_id,
             usuario_id=admin_id,
             timestamp=cuando,
         )
+        return anulado
 
 
 class RegistrarAltaDispositivoUseCase:
@@ -359,7 +372,11 @@ class ActualizarUbicacionYMetadatosInstalacionUseCase:
     `campos_enviados` (semántica PATCH): si se indica, los campos que no
     figuran conservan su valor actual — omitir `ubicacion` ya no la borra. Un
     `None` enviado explícitamente sí la borra. Sin `campos_enviados` se
-    reemplazan los tres (comportamiento anterior, para otros llamadores)."""
+    reemplazan los tres (comportamiento anterior, para otros llamadores).
+
+    HU-51 esc. 2: `responsable_instalacion` es quien instaló físicamente el
+    sensor (texto libre); `instalado_por` sigue siendo el actor que registra.
+    Si no se envía (o el llamador no lo conoce) se conserva el valor previo."""
 
     def __init__(
         self, device_repository: IDeviceRepository, registrar_hash: RegistrarHashEncadenadoUseCase
@@ -375,6 +392,7 @@ class ActualizarUbicacionYMetadatosInstalacionUseCase:
         instalado_por: UUID,
         observaciones: str | None,
         campos_enviados: set[str] | frozenset[str] | None = None,
+        responsable_instalacion: str | None = None,
     ) -> dict:
         anterior = await self._device_repository.obtener(device_id)
         if anterior is None:
@@ -386,9 +404,12 @@ class ActualizarUbicacionYMetadatosInstalacionUseCase:
                 fecha_instalacion = anterior.get("fecha_instalacion")
             if "observaciones" not in campos_enviados:
                 observaciones = anterior.get("observaciones_instalacion")
+        if campos_enviados is None or "responsable_instalacion" not in campos_enviados:
+            responsable_instalacion = anterior.get("responsable_instalacion")
 
         actualizado = await self._device_repository.actualizar_ubicacion_y_metadata(
-            device_id, ubicacion, fecha_instalacion, instalado_por, observaciones
+            device_id, ubicacion, fecha_instalacion, instalado_por, observaciones,
+            responsable_instalacion=responsable_instalacion,
         )
 
         if anterior["ubicacion"] != ubicacion:
@@ -403,6 +424,7 @@ class ActualizarUbicacionYMetadatosInstalacionUseCase:
         for campo, nuevo in (
             ("fecha_instalacion", fecha_instalacion.isoformat() if fecha_instalacion else None),
             ("observaciones_instalacion", observaciones),
+            ("responsable_instalacion", responsable_instalacion),
         ):
             previo = anterior.get(campo)
             previo = previo.isoformat() if hasattr(previo, "isoformat") else previo
@@ -420,6 +442,7 @@ class ActualizarUbicacionYMetadatosInstalacionUseCase:
                 "fecha_instalacion": fecha_instalacion.isoformat() if fecha_instalacion else None,
                 "instalado_por": str(instalado_por),
                 "observaciones": observaciones,
+                "responsable_instalacion": responsable_instalacion,
             },
             device_id=device_id,
             usuario_id=instalado_por,
@@ -495,10 +518,27 @@ class ActualizarResponsableDispositivoUseCase:
 # HU-43/HU-44: operaciones sobre el usuario del nodo en el broker.
 OPERACION_BROKER_APROVISIONAR = "aprovisionar"
 OPERACION_BROKER_RETIRAR = "retirar"
-# Expulsión de la sesión MQTT abierta (`DELETE /clients/{id}`). No deja nada
-# pendiente: la sesión ya no existe o el nodo se reconectará con la credencial
-# vigente; solo se registra su resultado.
+# Expulsión de la sesión MQTT abierta (`DELETE /clients/{id}`). En general solo
+# se registra su resultado: la sesión ya no existe o el nodo se reconectará con
+# la credencial vigente. HU-44 esc. 3: en una revocación, si el broker no la
+# cerró (y no queda ya otro pendiente), queda pendiente; confirmarla la reintenta.
 OPERACION_BROKER_EXPULSAR_SESION = "expulsar_sesion"
+
+
+async def anular_aprovisionamiento_pendiente(
+    device_repository: IDeviceRepository, device_id: str, dispositivo: dict
+) -> str | None:
+    """HU-44 esc. 3: revocar o dar de baja deja sin efecto un «aprovisionar»
+    pendiente (alta en modo manual o rotación esperando el relevo): el token a
+    cargar es justo el que se acaba de invalidar. Si siguiera pendiente,
+    confirmarlo volvería a cargar en el broker un token revocado. Devuelve la
+    operación anulada (para el eslabón de la revocación o la baja) o None.
+    Una retención por compromiso en curso sigue: termina con la prueba de
+    posesión de una rotación posterior, que cierra sus incidentes."""
+    if dispositivo.get("broker_pendiente") != OPERACION_BROKER_APROVISIONAR:
+        return None
+    await device_repository.anular_pendiente_broker(device_id)
+    return OPERACION_BROKER_APROVISIONAR
 
 # Eventos (bitácora y cadena del dispositivo) del resultado de una llamada a la
 # API del broker. BROKER_OPERACION_PENDIENTE (lo que el broker no confirmó)
@@ -551,9 +591,19 @@ class RegistrarResultadoBrokerUseCase:
         self._registrar_hash = registrar_hash
 
     async def execute(
-        self, device_id: str, operacion: str, resultado: bool | None, motivo: str, actor_id: UUID | None
+        self,
+        device_id: str,
+        operacion: str,
+        resultado: bool | None,
+        motivo: str,
+        actor_id: UUID | None,
+        reemplaza: str | None = None,
     ) -> bool:
-        """Devuelve True si la operación quedó pendiente."""
+        """Devuelve True si la operación quedó pendiente.
+
+        `reemplaza`: operación aún adeudada que este pendiente sustituye en
+        `broker_pendiente` (p. ej. «expulsar_sesion» de una revocación). Va
+        en el eslabón para que no se pierda en silencio."""
         if resultado is True:
             dispositivo = await self._device_repository.obtener(device_id)
             if dispositivo is not None and dispositivo.get("broker_pendiente") == operacion:
@@ -561,14 +611,17 @@ class RegistrarResultadoBrokerUseCase:
             return False
         cuando = datetime.now(tz=timezone.utc)
         await self._device_repository.marcar_pendiente_broker(device_id, operacion, motivo, actor_id, cuando)
+        payload = {
+            "device_id": device_id,
+            "operacion": operacion,
+            "motivo": motivo,
+            "actor_id": str(actor_id) if actor_id else None,
+        }
+        if reemplaza:
+            payload["reemplaza"] = reemplaza
         await self._registrar_hash.execute(
             tipo_evento="BROKER_OPERACION_PENDIENTE",
-            payload={
-                "device_id": device_id,
-                "operacion": operacion,
-                "motivo": motivo,
-                "actor_id": str(actor_id) if actor_id else None,
-            },
+            payload=payload,
             device_id=device_id,
             usuario_id=actor_id,
             timestamp=cuando,

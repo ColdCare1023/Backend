@@ -6,6 +6,7 @@ lanza TypeError antes de intentar conectarse siquiera.
 """
 
 import asyncio
+import itertools
 import ssl
 
 import aiomqtt
@@ -26,6 +27,11 @@ def _settings(**extra) -> Settings:
     }
     base.update(extra)
     return Settings(**base)
+
+
+def _sin_jitter(monkeypatch) -> None:
+    """Fija el sorteo del jitter en 0: la espera es exactamente la del backoff."""
+    monkeypatch.setattr(mqtt_client, "_aleatorio", lambda: 0.0)
 
 
 @pytest.mark.asyncio
@@ -121,7 +127,6 @@ async def test_la_ingesta_se_reconecta_tras_una_caida_del_broker(monkeypatch):
 
     monkeypatch.setattr(mqtt_client, "_sesion_una_vez", sesion_que_cae)
     monkeypatch.setattr(mqtt_client, "RECONEXION_ESPERA_INICIAL_SEGUNDOS", 0.001)
-    monkeypatch.setattr(mqtt_client, "RECONEXION_ESPERA_MAXIMA_SEGUNDOS", 0.001)
 
     async def manejador(mensaje):  # pragma: no cover - nunca llega a llamarse
         return None
@@ -147,7 +152,6 @@ async def test_la_reconexion_tambien_sobrevive_a_errores_no_mqtt(monkeypatch):
 
     monkeypatch.setattr(mqtt_client, "_sesion_una_vez", sesion_que_cae)
     monkeypatch.setattr(mqtt_client, "RECONEXION_ESPERA_INICIAL_SEGUNDOS", 0.001)
-    monkeypatch.setattr(mqtt_client, "RECONEXION_ESPERA_MAXIMA_SEGUNDOS", 0.001)
 
     async def manejador(mensaje):  # pragma: no cover
         return None
@@ -188,6 +192,7 @@ async def test_tras_una_sesion_que_conecto_la_espera_vuelve_a_1_s(monkeypatch):
 
     monkeypatch.setattr(mqtt_client, "_sesion_una_vez", sesion)
     monkeypatch.setattr(mqtt_client.asyncio, "sleep", dormir)
+    _sin_jitter(monkeypatch)
 
     async def manejador(mensaje):  # pragma: no cover
         return None
@@ -222,6 +227,7 @@ async def test_sesiones_que_caen_enseguida_no_reinician_la_espera(monkeypatch):
 
     monkeypatch.setattr(mqtt_client, "_sesion_una_vez", sesion)
     monkeypatch.setattr(mqtt_client.asyncio, "sleep", dormir)
+    _sin_jitter(monkeypatch)
 
     async def manejador(mensaje):  # pragma: no cover
         return None
@@ -235,7 +241,8 @@ async def test_sesiones_que_caen_enseguida_no_reinician_la_espera(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_sin_conectar_la_espera_crece_hasta_el_tope(monkeypatch):
-    """La espera sigue creciendo (1, 2, 4… 60 s) mientras no se conecte nunca."""
+    """La espera sigue creciendo (1, 2, 4, 8 s) mientras no se conecte nunca y
+    se queda en el tope (MQTT_RECONEXION_ESPERA_MAXIMA_S, 10 s por defecto)."""
     intentos = {"n": 0}
     esperas: list[float] = []
 
@@ -250,6 +257,7 @@ async def test_sin_conectar_la_espera_crece_hasta_el_tope(monkeypatch):
 
     monkeypatch.setattr(mqtt_client, "_sesion_una_vez", sesion)
     monkeypatch.setattr(mqtt_client.asyncio, "sleep", dormir)
+    _sin_jitter(monkeypatch)
 
     async def manejador(mensaje):  # pragma: no cover
         return None
@@ -257,7 +265,102 @@ async def test_sin_conectar_la_espera_crece_hasta_el_tope(monkeypatch):
     with pytest.raises(asyncio.CancelledError):
         await mqtt_client.consumir_con_reconexion(_settings(), manejador)
 
-    assert esperas == [1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 60.0, 60.0, 60.0]
+    assert esperas == [1.0, 2.0, 4.0, 8.0, 10.0, 10.0, 10.0, 10.0, 10.0]
+
+
+async def _esperas_sin_conectar(monkeypatch, settings, n: int) -> list[float]:
+    """Esperas de los `n` primeros reintentos con el broker siempre inaccesible."""
+    esperas: list[float] = []
+
+    async def sesion(settings, manejador):
+        raise aiomqtt.MqttError("broker inaccesible")
+
+    async def dormir(segundos):
+        esperas.append(segundos)
+        if len(esperas) >= n:
+            raise asyncio.CancelledError
+
+    monkeypatch.setattr(mqtt_client, "_sesion_una_vez", sesion)
+    monkeypatch.setattr(mqtt_client.asyncio, "sleep", dormir)
+
+    async def manejador(mensaje):  # pragma: no cover
+        return None
+
+    with pytest.raises(asyncio.CancelledError):
+        await mqtt_client.consumir_con_reconexion(settings, manejador)
+    return esperas
+
+
+@pytest.mark.asyncio
+async def test_d5_el_tope_de_la_espera_es_configurable(monkeypatch):
+    """D5: MQTT_RECONEXION_ESPERA_MAXIMA_S fija el tope del backoff."""
+    _sin_jitter(monkeypatch)
+    esperas = await _esperas_sin_conectar(monkeypatch, _settings(mqtt_reconexion_espera_maxima_s=5), 6)
+    assert esperas == [1.0, 2.0, 4.0, 5.0, 5.0, 5.0]
+
+
+@pytest.mark.parametrize("valor", [0, 0.5, 61, 300])
+def test_d5_el_tope_fuera_de_rango_se_rechaza_al_arrancar(valor):
+    """Un tope menor que la espera inicial (1 s) reintentaría en bucle cerrado; uno
+    mayor que 60 s vuelve a dejar la ingesta parada más de un minuto."""
+    from pydantic import ValidationError
+
+    with pytest.raises(ValidationError):
+        _settings(mqtt_reconexion_espera_maxima_s=valor)
+
+
+@pytest.mark.asyncio
+async def test_d5_el_jitter_solo_acorta_la_espera_y_nunca_supera_el_tope(monkeypatch):
+    """D5: el jitter resta hasta un 20 % a cada espera (no la alarga): con el
+    sorteo en su extremo la espera es el 80 % del backoff y sigue bajo el tope."""
+    monkeypatch.setattr(mqtt_client, "_aleatorio", lambda: 1.0)
+    esperas = await _esperas_sin_conectar(monkeypatch, _settings(), 7)
+    assert esperas == pytest.approx([0.8, 1.6, 3.2, 6.4, 8.0, 8.0, 8.0])
+
+    # Con el sorteo real, cada espera queda en [80 %, 100 %] del backoff.
+    monkeypatch.setattr(mqtt_client, "_aleatorio", mqtt_client.random.random)
+    esperas = await _esperas_sin_conectar(monkeypatch, _settings(), 50)
+    base = [min(2.0**i, 10.0) for i in range(50)]
+    assert all(0.8 * b <= e <= b for e, b in zip(esperas, base, strict=True))
+    assert max(esperas) <= 10.0
+    # Hay jitter de verdad: en el tramo del tope no son todas iguales.
+    assert len(set(esperas[10:])) > 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sorteo", [0.0, 1.0])
+async def test_d5_tras_volver_el_broker_la_ingesta_reconecta_dentro_del_tope(monkeypatch, sorteo):
+    """D5 (banco de integración g1): broker detenido 45 s. Con el tope de 60 s
+    los intentos caían en t = 0, 1, 3, 7, 15, 31 y 63 s: el backend reconectaba
+    18 s después de volver el broker (17,8 s medidos) y abría SIN_DATOS. Con el
+    tope de 10 s la ingesta reconecta, como mucho, 10 s después."""
+    monkeypatch.setattr(mqtt_client, "_aleatorio", lambda: sorteo)
+    reloj = {"t": 0.0}
+    vuelve_en = 45.0
+    intentos: list[float] = []
+
+    async def sesion(settings, manejador):
+        intentos.append(reloj["t"])
+        if reloj["t"] < vuelve_en:
+            raise aiomqtt.MqttError("broker inaccesible")
+        raise asyncio.CancelledError  # conectó: fin de la simulación
+
+    async def dormir(segundos):
+        reloj["t"] += segundos
+
+    monkeypatch.setattr(mqtt_client, "_sesion_una_vez", sesion)
+    monkeypatch.setattr(mqtt_client.asyncio, "sleep", dormir)
+
+    async def manejador(mensaje):  # pragma: no cover
+        return None
+
+    with pytest.raises(asyncio.CancelledError):
+        await mqtt_client.consumir_con_reconexion(_settings(), manejador)
+
+    assert intentos[-1] >= vuelve_en
+    assert intentos[-1] - vuelve_en <= 10.0
+    # Mientras el broker no está, no se reintenta en bucle cerrado.
+    assert all(b - a >= 0.8 for a, b in itertools.pairwise(intentos))
 
 
 @pytest.mark.asyncio
@@ -310,3 +413,101 @@ async def test_interpreta_los_reasoncode_que_devuelve_aiomqtt():
     rechazado = [ReasonCode(PacketTypes.SUBACK, identifier=0x80)]
     with pytest.raises(aiomqtt.MqttError):
         await mqtt_client.suscribir_o_fallar(_ClienteSuscripcion(rechazado), mqtt_client.TOPIC_LECTURAS)
+
+
+def test_hu54_d2_segundos_escuchando_suma_solo_los_tramos_conectados():
+    """HU-54 (D2): el vigilante SIN_DATOS solo culpa al nodo del silencio
+    ocurrido con la ingesta conectada."""
+    from datetime import datetime, timedelta, timezone
+
+    t0 = datetime(2026, 11, 30, 3, 0, tzinfo=timezone.utc)
+    estado = mqtt_client.EstadoConexionMQTT()
+    assert estado.segundos_escuchando(t0, t0 + timedelta(minutes=5)) == 0
+
+    estado.marcar(True, cuando=t0)
+    estado.marcar(False, cuando=t0 + timedelta(seconds=10))
+    # Corte breve (3 s): sin gracia de reconexión del nodo (ver las pruebas siguientes).
+    estado.marcar(True, cuando=t0 + timedelta(seconds=13))
+
+    hasta = t0 + timedelta(seconds=28)
+    assert estado.segundos_escuchando(t0 - timedelta(minutes=1), hasta) == 25
+    # Solo la parte del tramo posterior a `desde`.
+    assert estado.segundos_escuchando(t0 + timedelta(seconds=4), hasta) == 21
+    assert estado.segundos_escuchando(t0 + timedelta(seconds=10), t0 + timedelta(seconds=13)) == 0
+    assert estado.conectado is True and estado.desde == t0 + timedelta(seconds=13)
+
+
+def test_hu54_d2_con_la_historia_recortada_lo_anterior_cuenta_como_escuchado(monkeypatch):
+    """Con cientos de reconexiones se conservan solo los últimos tramos. Lo que
+    queda fuera se cuenta como escuchado: ante la duda se detecta el SIN_DATOS
+    en vez de callarlo."""
+    from datetime import datetime, timedelta, timezone
+
+    monkeypatch.setattr(mqtt_client, "MAX_TRAMOS_CONEXION", 3)
+    t0 = datetime(2026, 11, 30, 3, 0, tzinfo=timezone.utc)
+    estado = mqtt_client.EstadoConexionMQTT()
+    for i in range(5):  # 1 s conectado cada 4 s (cortes breves: sin gracia)
+        estado.marcar(True, cuando=t0 + timedelta(seconds=4 * i))
+        estado.marcar(False, cuando=t0 + timedelta(seconds=4 * i + 1))
+
+    # Se conservan los tramos que empiezan en 8, 12 y 16 s; antes de 8 s, «escuchado».
+    assert estado.segundos_escuchando(t0, t0 + timedelta(seconds=20)) == 8 + 3
+
+
+def test_hu54_d2_tras_un_corte_largo_no_cuenta_la_reconexion_del_nodo():
+    """Revisión D2: el nodo también tiene que reconectar al broker, con su
+    backoff de 5 a 60 s (IoT/src/network/MQTTManager.h) más el drenaje del
+    buffer. Tras un corte largo, los primeros GRACIA_RECONEXION_NODO_SEGUNDOS
+    escuchando no se le atribuyen. Lo escuchado antes del corte sí cuenta."""
+    from datetime import datetime, timedelta, timezone
+
+    gracia = mqtt_client.GRACIA_RECONEXION_NODO_SEGUNDOS
+    assert gracia >= 60 + 5  # backoff máximo del firmware + un reintento de drenaje
+    t0 = datetime(2026, 11, 30, 3, 0, tzinfo=timezone.utc)
+    estado = mqtt_client.EstadoConexionMQTT()
+    estado.marcar(True, cuando=t0 - timedelta(minutes=5))
+    estado.marcar(False, cuando=t0 + timedelta(seconds=5))
+    vuelta = t0 + timedelta(seconds=96)
+    estado.marcar(True, cuando=vuelta)
+
+    assert estado.segundos_escuchando(t0, vuelta + timedelta(seconds=gracia)) == 5
+    assert estado.segundos_escuchando(t0, vuelta + timedelta(seconds=gracia + 10)) == 15
+
+
+def test_hu54_d2_la_gracia_sigue_aunque_la_conexion_vuelva_a_caer_un_instante():
+    from datetime import datetime, timedelta, timezone
+
+    gracia = mqtt_client.GRACIA_RECONEXION_NODO_SEGUNDOS
+    t0 = datetime(2026, 11, 30, 3, 0, tzinfo=timezone.utc)
+    estado = mqtt_client.EstadoConexionMQTT()
+    estado.marcar(True, cuando=t0)  # vuelta tras un corte largo
+    estado.marcar(False, cuando=t0 + timedelta(seconds=20))
+    estado.marcar(True, cuando=t0 + timedelta(seconds=21))  # corte breve dentro de la gracia
+
+    estado_previo = mqtt_client.EstadoConexionMQTT()
+    estado_previo.marcar(True, cuando=t0 - timedelta(minutes=10))
+    estado_previo.marcar(False, cuando=t0 - timedelta(minutes=2))
+    estado_previo.marcar(True, cuando=t0)
+    estado_previo.marcar(False, cuando=t0 + timedelta(seconds=20))
+    estado_previo.marcar(True, cuando=t0 + timedelta(seconds=21))
+
+    hasta = t0 + timedelta(seconds=gracia + 10)
+    # Primer tramo desde el arranque: sin gracia (reinicio del backend, nodos conectados).
+    assert estado.segundos_escuchando(t0, hasta) == gracia + 10 - 1
+    # Tras un corte de 2 min la gracia se mide desde la vuelta y cubre el corte breve.
+    assert estado_previo.segundos_escuchando(t0, hasta) == 10
+
+
+def test_hu54_d2_los_cortes_breves_no_abren_gracia():
+    """Expulsiones de pocos segundos (D10: dos instancias con el mismo
+    client_id) no desconectan a los nodos: se sigue acumulando."""
+    from datetime import datetime, timedelta, timezone
+
+    t0 = datetime(2026, 11, 30, 3, 0, tzinfo=timezone.utc)
+    estado = mqtt_client.EstadoConexionMQTT()
+    estado.marcar(True, cuando=t0)
+    estado.marcar(False, cuando=t0 + timedelta(seconds=10))
+    corte = mqtt_client.CORTE_BREVE_SEGUNDOS
+    estado.marcar(True, cuando=t0 + timedelta(seconds=10 + corte - 1))
+
+    assert estado.segundos_escuchando(t0, t0 + timedelta(seconds=40)) == 40 - (corte - 1)

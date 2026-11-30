@@ -107,6 +107,10 @@ class DeviceModel(Base):
         Uuid(as_uuid=True), ForeignKey("users.id"), nullable=True
     )
     observaciones_instalacion: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # HU-51 esc. 2 (migración 0047): responsable físico de la instalación, en
+    # texto libre (puede no tener cuenta). `instalado_por` sigue siendo el
+    # usuario que lo registró. NULL si no se consignó.
+    responsable_instalacion: Mapped[str | None] = mapped_column(String(120), nullable=True)
 
     # HU-52: responsable registrado del dispositivo — destinatario real del
     # correo de excursión crítica, en vez de un único destinatario global fijo
@@ -369,6 +373,21 @@ class ThermalReadingModel(Base):
     # Migración 0016: millis() del nodo y hora reanclada de lecturas `unsynced`.
     uptime_ms: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     timestamp_estimado: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    # IOT-007/D8 (migración 0045): la hora de esta lectura quedó en duda
+    # (SALTO_RELOJ_NODO o RELOJ_NODO_ADELANTADO). Se fija al insertar; NULL en
+    # filas anteriores o no evaluadas. Una lectura señalada no sirve de
+    # referencia para contrastar el reloj de las siguientes.
+    reloj_en_duda: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
+    # HU-22 esc. 1 (migración 0047): estados de calidad por sensor, con los
+    # valores del contrato interno (`LecturaPayload`). Del contrato v1:
+    # ds18b20_status OK/SENSOR_FAULT -> estado_temperatura_interna ok/sensor_error;
+    # sht31_status, por magnitud -> estado_temperatura/humedad_ambiental;
+    # mc38_status installed/not_installed -> ok/not_installed. NULL en filas
+    # anteriores, en lecturas manuales y en firmware que no los declara.
+    estado_temperatura_interna: Mapped[str | None] = mapped_column(String(20), nullable=True)
+    estado_temperatura_ambiental: Mapped[str | None] = mapped_column(String(20), nullable=True)
+    estado_humedad_ambiental: Mapped[str | None] = mapped_column(String(20), nullable=True)
+    mc38_status: Mapped[str | None] = mapped_column(String(20), nullable=True)
     # HU-18/21/34: conceptos distintos de `nivel_riesgo` (model_class, arriba)
     # — ver docstring de LecturaTermica.calcular_riesgo_efectivo().
     excursion_confirmada: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
@@ -721,6 +740,10 @@ class IncidenteOperativoModel(Base):
     notificacion_intentos: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
     # HU-44: lectura que disparó una excursión no verificada (temperatura, hora).
     detalle: Mapped[dict | None] = mapped_column(JSONVariant, nullable=True)
+    # HU-54 (D7): `abierto_en` es «último reporte + umbral» por contrato. Desde
+    # cuándo se estima que falta el dato (último reporte + intervalo); solo
+    # SIN_DATOS (migración 0045). La hora real de detección es `created_at`.
+    ausencia_estimada_desde: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = _created_at_column()
 
 

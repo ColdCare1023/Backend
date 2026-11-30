@@ -6,7 +6,15 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.domain.entities.lectura_termica import ORIGEN_DISPOSITIVO, ORIGEN_MANUAL, LecturaTermica
-from src.domain.entities.serie_termica import BucketSerie, EstadisticaMagnitud, ResumenSerie
+from src.domain.entities.serie_termica import (
+    SENSOR_DS18B20,
+    SENSOR_SHT31_HUMEDAD,
+    SENSOR_SHT31_TEMPERATURA,
+    BucketSerie,
+    EstadisticaMagnitud,
+    ResumenSerie,
+    TramoFallaSensor,
+)
 from src.domain.repositories.i_lectura_repository import ILecturaRepository
 from src.domain.value_objects.nivel_riesgo import NivelRiesgo
 from src.domain.value_objects.rango_termico import RANGO_TERMICO_BPA
@@ -20,6 +28,12 @@ _HORA_CAPTURA = func.coalesce(_T.timestamp_estimado, _T.timestamp)
 # backend, no la de captura. No se puede ubicar en la curva.
 _SIN_HORA = and_(_T.time_quality == "unsynced", _T.timestamp_estimado.is_(None))
 _CON_HORA = or_(_T.time_quality.is_(None), _T.time_quality != "unsynced", _T.timestamp_estimado.is_not(None))
+# HU-38 esc. 3: magnitud del nodo cuyo valor nulo es la falla de cada sensor.
+_MAGNITUDES_SENSOR = (
+    (SENSOR_DS18B20, _T.temperatura_interna),
+    (SENSOR_SHT31_TEMPERATURA, _T.temperatura_ambiental),
+    (SENSOR_SHT31_HUMEDAD, _T.humedad_ambiental),
+)
 _FUERA_DE_RANGO = or_(
     _T.temperatura_interna < RANGO_TERMICO_BPA.minimo_celsius,
     _T.temperatura_interna > RANGO_TERMICO_BPA.maximo_celsius,
@@ -104,6 +118,11 @@ def _to_entity(model: ThermalReadingModel) -> LecturaTermica:
         received_at=model.received_at,
         uptime_ms=model.uptime_ms,
         timestamp_estimado=model.timestamp_estimado,
+        reloj_en_duda=model.reloj_en_duda,
+        estado_temperatura_interna=model.estado_temperatura_interna,
+        estado_temperatura_ambiental=model.estado_temperatura_ambiental,
+        estado_humedad_ambiental=model.estado_humedad_ambiental,
+        mc38_status=model.mc38_status,
         origen=model.origen or ORIGEN_DISPOSITIVO,
         registrado_por=model.registrado_por,
     )
@@ -165,6 +184,11 @@ class SQLAlchemyLecturaRepository(ILecturaRepository):
             time_quality=lectura.time_quality,
             received_at=lectura.received_at,
             uptime_ms=lectura.uptime_ms,
+            reloj_en_duda=lectura.reloj_en_duda,
+            estado_temperatura_interna=lectura.estado_temperatura_interna,
+            estado_temperatura_ambiental=lectura.estado_temperatura_ambiental,
+            estado_humedad_ambiental=lectura.estado_humedad_ambiental,
+            mc38_status=lectura.mc38_status,
             origen=lectura.origen,
             registrado_por=lectura.registrado_por,
         )
@@ -224,6 +248,40 @@ class SQLAlchemyLecturaRepository(ILecturaRepository):
         if hasta:
             stmt = stmt.where(ThermalReadingModel.timestamp <= hasta)
         stmt = stmt.order_by(*_MAS_RECIENTE_PRIMERO).limit(limite).offset(offset)
+        result = await self._session.execute(stmt)
+        return [_to_entity(m) for m in result.scalars().all()]
+
+    async def listar_por_device_y_periodo(
+        self, device_id: str, desde: datetime, hasta: datetime
+    ) -> list[LecturaTermica]:
+        # HU-37 esc. 2: por `timestamp`, la hora con la que se encadenó el
+        # eslabón de cada lectura, y también por la hora reanclada: es la que
+        # ubica la lectura en el dashboard y los reportes del periodo.
+        stmt = (
+            select(ThermalReadingModel)
+            .where(
+                ThermalReadingModel.device_id == device_id,
+                or_(
+                    and_(ThermalReadingModel.timestamp >= desde, ThermalReadingModel.timestamp <= hasta),
+                    and_(
+                        ThermalReadingModel.timestamp_estimado >= desde,
+                        ThermalReadingModel.timestamp_estimado <= hasta,
+                    ),
+                ),
+            )
+            .order_by(ThermalReadingModel.timestamp, ThermalReadingModel.seq_no, ThermalReadingModel.id)
+        )
+        result = await self._session.execute(stmt)
+        return [_to_entity(m) for m in result.scalars().all()]
+
+    async def listar_sincronizadas_con_uptime(self, device_id: str, boot_ids: set[int]) -> list[LecturaTermica]:
+        # Las mismas candidatas a ancla que `reanclar_no_sincronizadas`.
+        stmt = select(ThermalReadingModel).where(
+            ThermalReadingModel.device_id == device_id,
+            ThermalReadingModel.boot_id.in_(boot_ids),
+            ThermalReadingModel.time_quality == "synced",
+            ThermalReadingModel.uptime_ms.is_not(None),
+        )
         result = await self._session.execute(stmt)
         return [_to_entity(m) for m in result.scalars().all()]
 
@@ -331,11 +389,14 @@ class SQLAlchemyLecturaRepository(ILecturaRepository):
         await self._session.flush()
         return len(pendientes)
 
-    async def obtener_sincronizada_anterior(
-        self, device_id: str, boot_id: int, seq_no: int
-    ) -> LecturaTermica | None:
-        """IOT-007: lectura sincronizada más reciente del mismo arranque, antes
-        de `seq_no` (para contrastar la base época↔uptime)."""
+    async def listar_sincronizadas_anteriores(
+        self, device_id: str, boot_id: int, seq_no: int, limite: int
+    ) -> list[LecturaTermica]:
+        """IOT-007/D8: hasta `limite` lecturas sincronizadas del mismo arranque
+        con `seq_no` menor, de la más cercana a la más lejana (para contrastar
+        la base época↔uptime sin depender de una sola lectura). Excluye las
+        señaladas (`reloj_en_duda`): una hora ya en duda no es referencia, o una
+        manipulación intermitente cuadraría con la lectura movida anterior."""
         stmt = (
             select(ThermalReadingModel)
             .where(
@@ -344,12 +405,12 @@ class SQLAlchemyLecturaRepository(ILecturaRepository):
                 ThermalReadingModel.seq_no < seq_no,
                 ThermalReadingModel.time_quality == "synced",
                 ThermalReadingModel.origen == ORIGEN_DISPOSITIVO,
+                ThermalReadingModel.reloj_en_duda.is_not(True),
             )
             .order_by(ThermalReadingModel.seq_no.desc())
-            .limit(1)
+            .limit(limite)
         )
-        model = (await self._session.execute(stmt)).scalar_one_or_none()
-        return _to_entity(model) if model else None
+        return [_to_entity(m) for m in (await self._session.execute(stmt)).scalars().all()]
 
     async def obtener_por_device_boot_seq(
         self, device_id: str, boot_id: int, seq_no: int
@@ -574,7 +635,7 @@ class SQLAlchemyLecturaRepository(ILecturaRepository):
         )
 
     async def detectar_huecos(
-        self, device_id: str, desde: datetime, hasta: datetime, umbral_segundos: int, limite: int
+        self, device_id: str, desde: datetime, hasta: datetime, umbral_segundos: int, limite: int | None
     ) -> list[tuple[datetime, datetime]]:
         hora = _HORA_CAPTURA.label("hora")
         epoca = self._epoca(_HORA_CAPTURA)
@@ -597,6 +658,82 @@ class SQLAlchemyLecturaRepository(ILecturaRepository):
             (_como_utc(anterior), _como_utc(siguiente))
             for anterior, siguiente in (await self._session.execute(stmt)).all()
         ]
+
+    async def tramos_falla_sensor(
+        self, device_id: str | None, desde: datetime, hasta: datetime
+    ) -> list[TramoFallaSensor]:
+        """HU-38 esc. 3: «islas» de lecturas consecutivas con la magnitud nula.
+        La diferencia entre el número de fila de la serie del nodo y el número
+        de fila dentro de su estado (en falla / con valor) es constante en cada
+        tramo: agrupar por ella resume miles de lecturas en una fila por tramo,
+        en la base de datos y sin tope."""
+        orden = (_HORA_CAPTURA, _T.seq_no, _T.id)
+        tramos: list[TramoFallaSensor] = []
+        for sensor, columna in _MAGNITUDES_SENSOR:
+            en_falla = case((columna.is_(None), 1), else_=0)
+            serie = (
+                select(
+                    _T.device_id.label("device_id"),
+                    _HORA_CAPTURA.label("hora"),
+                    en_falla.label("en_falla"),
+                    (
+                        func.row_number().over(partition_by=_T.device_id, order_by=orden)
+                        - func.row_number().over(partition_by=(_T.device_id, en_falla), order_by=orden)
+                    ).label("isla"),
+                )
+                .where(*self._filtro_captura(device_id, desde, hasta), _T.origen == ORIGEN_DISPOSITIVO, _CON_HORA)
+                .subquery()
+            )
+            stmt = (
+                select(serie.c.device_id, func.min(serie.c.hora), func.max(serie.c.hora), func.count())
+                .where(serie.c.en_falla == 1)
+                .group_by(serie.c.device_id, serie.c.isla)
+            )
+            tramos.extend(
+                TramoFallaSensor(
+                    device_id=dispositivo, sensor=sensor, desde=_como_utc(inicio), hasta=_como_utc(fin),
+                    lecturas=int(n),
+                )
+                for dispositivo, inicio, fin, n in (await self._session.execute(stmt)).all()
+            )
+        return sorted(tramos, key=lambda t: (t.desde, t.device_id, t.sensor))
+
+    async def fallas_sensor_sin_hora(
+        self, device_id: str | None, desde: datetime, hasta: datetime
+    ) -> list[TramoFallaSensor]:
+        """Sin hora de captura no hay orden ni tramos: se cuentan por sensor
+        con su primera y última llegada (`timestamp`), el mismo criterio de
+        periodo que `lecturas_sin_hora` en `resumir_periodo`."""
+        fallas: list[TramoFallaSensor] = []
+        for sensor, columna in _MAGNITUDES_SENSOR:
+            stmt = (
+                select(_T.device_id, func.min(_T.timestamp), func.max(_T.timestamp), func.count())
+                .where(
+                    *self._filtro_captura(device_id, desde, hasta), _T.origen == ORIGEN_DISPOSITIVO, _SIN_HORA,
+                    columna.is_(None),
+                )
+                .group_by(_T.device_id)
+            )
+            fallas.extend(
+                TramoFallaSensor(
+                    device_id=dispositivo, sensor=sensor, desde=_como_utc(inicio), hasta=_como_utc(fin),
+                    lecturas=int(n),
+                )
+                for dispositivo, inicio, fin, n in (await self._session.execute(stmt)).all()
+            )
+        return sorted(fallas, key=lambda t: (t.device_id, t.sensor))
+
+    async def contar_lecturas_con_falla_sensor(
+        self, device_id: str | None, desde: datetime, hasta: datetime
+    ) -> int:
+        """El mismo universo que `tramos_falla_sensor` más `fallas_sensor_sin_hora`
+        (con y sin hora de captura), contado por fila y no por magnitud."""
+        stmt = select(func.count()).where(
+            *self._filtro_captura(device_id, desde, hasta),
+            _T.origen == ORIGEN_DISPOSITIVO,
+            or_(*(columna.is_(None) for _, columna in _MAGNITUDES_SENSOR)),
+        )
+        return int((await self._session.execute(stmt)).scalar_one() or 0)
 
     async def ultima_hora_de_captura(self, device_id: str) -> datetime | None:
         stmt = select(func.max(_HORA_CAPTURA)).where(

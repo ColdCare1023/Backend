@@ -209,3 +209,24 @@ def test_produccion_rechaza_correo_habilitado_sin_credenciales():
 def test_produccion_rechaza_telegram_habilitado_sin_credenciales():
     with pytest.raises(ValueError, match="TELEGRAM_ENABLED requiere"):
         Settings(**_PRODUCCION, telegram_enabled=True)
+
+
+def test_el_correo_sin_datos_avisa_si_la_causa_probable_es_la_ingesta():
+    """HU-54 (revisión de D2): abierto por tope con la ingesta MQTT sin
+    escuchar, el correo no culpa al nodo: avisa de que el backend no recibe datos."""
+    from src.application.use_cases.vigilar_sin_datos import AvisoSinDatos
+    from src.infrastructure.notifications.notificacion_service import componer_correo_sin_datos
+
+    base = {
+        "incidente_id": uuid4(), "device_id": "ESP32-01", "abierto_en": CAPTURA + timedelta(seconds=90),
+        "ultimo_reporte_en": CAPTURA, "umbral_segundos": 90,
+    }
+    normal = componer_correo_sin_datos(AvisoSinDatos(**base), "de@x.pe", "para@x.pe")
+    por_ingesta = componer_correo_sin_datos(
+        AvisoSinDatos(**base, detalle={"causa_probable": "ingesta_mqtt_sin_escuchar", "segundos_sin_escuchar": 180}),
+        "de@x.pe", "para@x.pe",
+    )
+
+    assert "broker" not in normal.cuerpo
+    assert "el servidor de ColdCare no recibe datos del broker MQTT desde hace 180 s" in por_ingesta.cuerpo
+    assert "puede no estar en el nodo" in por_ingesta.cuerpo

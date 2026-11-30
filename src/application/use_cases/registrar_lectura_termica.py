@@ -25,6 +25,7 @@ from src.domain.repositories.i_device_repository import IDeviceRepository
 from src.domain.repositories.i_incidente_repository import TIPO_SENSOR_FAULT, IIncidenteRepository
 from src.domain.repositories.i_lectura_repository import ILecturaRepository
 from src.domain.repositories.i_trazabilidad_repository import ITrazabilidadRepository
+from src.domain.value_objects.hash_encadenado import timestamp_canonico
 from src.domain.value_objects.nivel_riesgo import NivelRiesgo
 from src.domain.value_objects.rango_termico import RANGO_TERMICO_BPA
 from src.infrastructure.ai.prediccion_preventiva.configuracion import CALIDAD_MODELO_NO_DISPONIBLE
@@ -119,6 +120,10 @@ class RegistrarLecturaTermicaUseCase:
         self._incidentes = incidente_repository
         self._trazabilidad = trazabilidad_repository
         self.cambios_incidente: list[CambioIncidente] = []
+        # HU-22 esc. 4: lectura ya persistida con la misma identidad que `execute`
+        # devolvió en lugar de crear una (consulta previa o carrera perdida en la
+        # inserción). Quien acusa al nodo la compara con la recibida.
+        self.lectura_existente: LecturaTermica | None = None
         self.avisos_incidente: list[AvisoSinDatos] = []
         # La alerta crítica no depende de la IA: tope de tiempo y excepciones
         # absorbidas (None = sin tope, el comportamiento anterior).
@@ -157,6 +162,12 @@ class RegistrarLecturaTermicaUseCase:
         """HU-53: avisos de excursión crítica decididos en esta ejecución. Quien
         hace COMMIT los entrega al despachador DESPUÉS del commit (D2)."""
         return self._generar_alerta.avisos_pendientes
+
+    async def autorizar(self, lectura: LecturaTermica) -> None:
+        """HU-44 esc. 1: la misma comprobación con la que empieza `execute`,
+        expuesta para que el consumidor MQTT la haga ANTES de buscar duplicados
+        o conflictos. Lanza DispositivoNoAutorizadoError (o sus subclases)."""
+        await self._autorizar_dispositivo(lectura.device_id, es_manual=lectura.es_manual)
 
     async def _autorizar_dispositivo(self, device_id: str, *, es_manual: bool = False) -> None:
         if self._device_repository is None:
@@ -283,7 +294,7 @@ class RegistrarLecturaTermicaUseCase:
         if lectura.received_at is None:
             lectura.received_at = datetime.now(tz=timezone.utc)
 
-        await self._autorizar_dispositivo(lectura.device_id, es_manual=lectura.es_manual)
+        await self.autorizar(lectura)
 
         # B-10: un instante implausible se rechaza ANTES de persistir. Aceptar
         # timestamps futuros permitiría insertar registros que alteran el orden
@@ -337,6 +348,7 @@ class RegistrarLecturaTermicaUseCase:
                     lectura.device_id, lectura.timestamp
                 )
         if existente is not None:
+            self.lectura_existente = existente
             return existente
 
         # HU-17: solo lecturas capturadas antes de esta (una lectura reenviada
@@ -438,6 +450,7 @@ class RegistrarLecturaTermicaUseCase:
         if not creada:
             # Otra transacción persistió la misma lectura entre la consulta y
             # la inserción: ya tiene su eslabón y su alerta; esta no agrega nada.
+            self.lectura_existente = lectura_guardada
             return lectura_guardada
         if prediccion is not None and lectura_guardada.id is not None:
             await self._prediccion_preventiva.registrar(prediccion, lectura_guardada.id)
@@ -461,6 +474,9 @@ class RegistrarLecturaTermicaUseCase:
                 "boot_id": lectura_guardada.boot_id,
                 "seq_no": lectura_guardada.seq_no,
                 "time_quality": lectura_guardada.time_quality,
+                # HU-37 esc. 2: con él se juzga la hora reanclada
+                # (`timestamp_estimado`), que no se encadena.
+                "uptime_ms": lectura_guardada.uptime_ms,
                 # HU-18/21/34: model_class (arriba) vs. los dos conceptos
                 # distintos que exige el backlog — nunca se colapsan en uno.
                 "excursion_confirmada": lectura_guardada.excursion_confirmada,
@@ -480,6 +496,35 @@ class RegistrarLecturaTermicaUseCase:
                 "registrado_por": str(lectura_guardada.registrado_por)
                 if lectura_guardada.registrado_por is not None
                 else None,
+                # HU-37 esc. 2: lo que la API de lecturas muestra desde la fila
+                # y antes no se encadenaba. Sin esto, alterarlo en
+                # thermal_readings no se detectaba. Los eslabones anteriores no
+                # llevan estas claves y se verifican como antes.
+                "estado_conectividad": lectura_guardada.estado_conectividad,
+                "estado_temperatura_interna": lectura_guardada.estado_temperatura_interna,
+                "estado_temperatura_ambiental": lectura_guardada.estado_temperatura_ambiental,
+                "estado_humedad_ambiental": lectura_guardada.estado_humedad_ambiental,
+                "mc38_status": lectura_guardada.mc38_status,
+                "schema_version": lectura_guardada.schema_version,
+                "received_at": timestamp_canonico(lectura_guardada.received_at)
+                if lectura_guardada.received_at is not None
+                else None,
+                "duracion_apertura_segundos": (lectura_guardada.payload or {}).get("duracion_apertura_segundos"),
+                "door_open_streak_s": (lectura_guardada.payload or {}).get("door_open_streak_s"),
+                "ia_sombra": (lectura_guardada.payload or {}).get("ia_sombra"),
+                # Las claves sin sufijo (arriba) son la clasificación del modelo
+                # legado; el preventivo activo puede reemplazarla en la fila.
+                # Estas son las de la fila, que es lo que se muestra.
+                "origen_clasificacion_lectura": lectura_guardada.origen_clasificacion,
+                "estado_inferencia_lectura": lectura_guardada.estado_inferencia,
+                "motivo_no_inferencia_lectura": lectura_guardada.motivo_no_inferencia,
+                # HU-47: lo que /api/ia/inferencia/{id} muestra desde la fila.
+                "probabilidades_ia": lectura_guardada.probabilidades_ia,
+                "vector_features_ia": lectura_guardada.vector_features_ia,
+                "inferido_en": timestamp_canonico(lectura_guardada.inferido_en)
+                if lectura_guardada.inferido_en is not None
+                else None,
+                "puntuacion_calibrada": (lectura_guardada.payload or {}).get("puntuacion_calibrada"),
             },
             device_id=lectura_guardada.device_id,
             usuario_id=lectura_guardada.registrado_por,

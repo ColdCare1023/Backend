@@ -250,3 +250,21 @@ async def test_sin_datos_registrado_hace_horas_no_se_recupera(db_session_factory
         await session.commit()
 
     assert await _despachador_real(db_session_factory, _TransporteEspia()).recuperar_pendientes() == 0
+
+
+async def test_d11_el_log_de_recuperacion_no_llama_excursion_a_un_sin_datos(db_session_factory, caplog, monkeypatch):
+    """D11 (banco local, 29-nov-2026): al recuperar solo avisos SIN_DATOS el log
+    decía «Recuperados 1 avisos de excursión sin enviar»."""
+    from src.infrastructure.notifications import despachador as modulo_despachador
+
+    # alembic.fileConfig (test_migraciones) deshabilita los loggers existentes.
+    monkeypatch.setattr(modulo_despachador.logger, "disabled", False)
+    monkeypatch.setattr(modulo_despachador.logger, "propagate", True)
+    ahora = await _nodo_callado(db_session_factory, horas=3)
+    await _vigilante(db_session_factory, _Broadcaster(), _Despachador()).ejecutar_una_vez(ahora)
+
+    with caplog.at_level("INFO", logger="infrastructure.notificaciones.despachador"):
+        assert await _despachador_real(db_session_factory, _TransporteEspia()).recuperar_pendientes() == 1
+
+    [mensaje] = [r.getMessage() for r in caplog.records if r.getMessage().startswith("Recuperados")]
+    assert mensaje == "Recuperados 1 avisos sin enviar: 0 de excursión térmica y 1 de incidentes operativos."

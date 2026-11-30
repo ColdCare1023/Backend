@@ -28,3 +28,53 @@ y los `*_boot_id`/`*_seq_no` de `episodios_buffer_saturado`. Es reversible: el
 downgrade vuelve a `INTEGER` y se niega si alguna lectura ya no cabe.
 
 Pruebas (PostgreSQL real): `tests/integration/test_hu22_identidad_bigint_postgres.py`.
+
+## Estados de calidad por sensor (esc. 1, migración 0047)
+
+Antes los estados se validaban y se descartaban: solo quedaban `*_fault` y
+`sensor_fault` en `payload`. La migración `0047_estados_sensor_responsable`
+añade cuatro columnas nulas a `thermal_readings`; la ingesta MQTT las rellena
+y `GET /api/lecturas` las expone como campos aditivos. Las lecturas anteriores
+a la 0047, y las del firmware que no declara estados, quedan en NULL: no se
+infieren. La carga REST es manual y no recibe estados de sensor.
+
+### Equivalencia contrato v1.0 → columnas
+
+| Contrato v1.0 (firmware) | Columna / campo de la API | Regla |
+|---|---|---|
+| `ds18b20_status` = `OK` | `estado_temperatura_interna` = `ok` | Directa. |
+| `ds18b20_status` = `SENSOR_FAULT` | `estado_temperatura_interna` = `sensor_error` | El motivo (`ds18b20_fault`: `no_response`, `crc_error`, …) sigue en `payload`. |
+| `sht31_status` + `temp_sht31` | `estado_temperatura_ambiental` | **Derivado del valor, no copiado**: `ok` si `temp_sht31` no es null; si no, `sensor_error`. |
+| `sht31_status` + `humedad_sht31` | `estado_humedad_ambiental` | Igual, por magnitud: `ok` si `humedad_sht31` no es null; si no, `sensor_error`. |
+| `mc38_status` = `installed` | `mc38_status` = `ok` | **El valor cambia**: la API expone `ok`, no `installed`. |
+| `mc38_status` = `not_installed` | `mc38_status` = `not_installed` | Directa (la puerta queda null). |
+
+`sht31_status` no se guarda tal cual. Es un único estado para dos magnitudes,
+y la validación v1 ya exige que cuadre con los valores (`OK` ⇔ ambos no
+null). El estado se guarda por magnitud porque el SHT31 puede devolver una
+de las dos y la otra sigue siendo una medición válida. El valor
+`fuera_de_rango` solo llega por el contrato interno (`estado_*` declarados
+en `LecturaPayload`); el v1.0 no lo emite.
+
+### Contrato interno (`LecturaPayload`)
+
+`estado_temperatura_interna`, `estado_temperatura_ambiental` y
+`estado_humedad_ambiental` (`ok` | `sensor_error` | `fuera_de_rango`) y
+`mc38_status` (`ok` | `not_installed`) se guardan tal como llegan; si faltan,
+NULL.
+
+### Reenvío con otro estado (esc. 4)
+
+Un reenvío con el mismo `boot_id`+`seq_no` y otro estado de sensor es un
+conflicto (`LECTURA_CONFLICTO`), no un duplicado. Solo cuenta cuando ambos
+lados declaran el estado: si el firmware anterior no lo envía, no hay
+conflicto con el nuevo.
+
+### Integridad (HU-37 esc. 2)
+
+Los eslabones `LECTURA_TERMICA` nuevos encadenan los cuatro estados, y la
+verificación por dispositivo y periodo los contrasta con la fila.
+
+Pruebas: `tests/integration/test_hu22_estados_sensor.py`,
+`tests/integration/test_hu37_campos_mostrados.py`,
+`tests/integration/test_migraciones.py`.

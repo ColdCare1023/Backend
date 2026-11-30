@@ -55,9 +55,12 @@ Guía completa y evidencia: [docs/operacion/HU-55_despliegue_railway.md](docs/op
 Equivalencias con la numeración anterior, la que usan las evidencias antiguas: [docs/EQUIVALENCIA_HU_v3.3.md](docs/EQUIVALENCIA_HU_v3.3.md).
 
 La imagen es [`infra-local/backend/Dockerfile`](infra-local/backend/Dockerfile) (la misma que usa
-`infra-local/`: dependencias con hash, usuario sin privilegios) y la configuración del servicio está en
-[`railway.json`](railway.json). Las migraciones corren como *pre-deploy* (`alembic upgrade head`): si fallan,
-Railway no reemplaza la versión en marcha.
+`infra-local/`: dependencias con hash, usuario sin privilegios). Producción construye con ese Dockerfile y corre
+las migraciones como *pre-deploy* (`alembic upgrade head`): si fallan, Railway no reemplaza la versión en marcha.
+La configuración del servicio está en el panel de Railway; [`railway.json`](railway.json) es su copia versionada
+(Railway deja de leer config-as-code; la guía toma el 2026-12-01). La guía tiene la tabla del panel y las
+variables de producción recomendadas que siguen pendientes (`FORWARDED_ALLOW_IPS=100.64.0.0/10`,
+`RAILWAY_DEPLOYMENT_DRAINING_SECONDS=30` y `TRAZABILIDAD_V3_DESDE`).
 
 ### Pasos
 
@@ -68,7 +71,9 @@ Railway no reemplaza la versión en marcha.
    (el healthcheck de Railway llega con ese `Host`; sin él, el despliegue nunca queda *healthy*).
 4. En *Settings → Deploy*: *Pre-deploy Command* `alembic upgrade head`, *Healthcheck Path* `/health`,
    *Replicas* 1, *Serverless* (apagado por inactividad) desactivado y *Custom Start Command* vacío o
-   `python -m scripts.arrancar_api` (si el servicio aplica `railway.json`, todo esto ya viene de ahí).
+   `python -m scripts.arrancar_api`, *Builder* Dockerfile con *Dockerfile Path* `infra-local/backend/Dockerfile`
+   (los mismos valores que `railway.json`; desde el fin de config-as-code solo cuenta el panel).
+   En *Variables*, `RAILWAY_DEPLOYMENT_DRAINING_SECONDS=30` (ver «Apagado ordenado»: Railway da 0 s por defecto).
 5. Desplegar. Railway ejecuta `alembic upgrade head` (pre-deploy) y, solo si termina bien, arranca
    `python -m scripts.arrancar_api` en `$PORT`; `/health` responde en cuanto la API está lista.
 6. En el frontend: `node scripts/generar-vercel-json.mjs https://<backend>.up.railway.app` (abre la CSP a la API
@@ -94,19 +99,30 @@ defecto `127.0.0.1`). El mismo comando está en las cuatro vías de despliegue, 
 | Vía | Archivo | Cuándo la usa Railway |
 |---|---|---|
 | Dockerfile | `CMD` de `infra-local/backend/Dockerfile` | Builder = Dockerfile |
-| Config-as-code | `deploy.startCommand` de `railway.json` | Si el servicio aplica `railway.json` |
+| Config-as-code | `deploy.startCommand` de `railway.json` | Mientras Railway lea config-as-code (fin anunciado; la guía toma el 2026-12-01) |
 | Railpack | `deploy.startCommand` de `railpack.json` | Builder = Railpack (sin comando en el panel) |
 | Procfile | `web:` de `Procfile` | Railpack, si no hay `railpack.json` |
 
-**Nota sobre Railpack.** El servicio de producción construye con Railpack, que no usa el `CMD` del
-Dockerfile, y en la práctica tampoco aplicó `railway.json`: el *pre-deploy* `alembic upgrade head` y el
-healthcheck `/health` se configuraron a mano en el panel (ver `docs/operacion/HU-55_despliegue_railway.md`).
-Railpack toma el comando de arranque, en este orden, de la variable `RAILPACK_START_CMD`, de `railpack.json`
-y del `Procfile`; un *Custom Start Command* escrito en el panel de Railway los reemplaza a todos. Deje ese
-campo vacío (o con `python -m scripts.arrancar_api`) y compruébelo en `/health/detalle` → `arranque`: debe
-decir `{"lanzador": "scripts.arrancar_api", "workers": 1}`. `null` significa que el proceso arrancó con otro
-comando. Railpack no instala `postgresql-client`: el respaldo programado (HU-29) necesita la imagen del
+**Nota sobre Railpack.** Producción construye con el Dockerfile (*Builder* Dockerfile en el panel, observado el
+29–30/11/2026), así que usa su `CMD` y el *Custom Start Command* del panel, ambos `python -m scripts.arrancar_api`.
+Hasta el 15/11/2026 el panel decía Railpack, aunque Railway aplicaba `railway.json` (ver
+`docs/operacion/HU-55_despliegue_railway.md`). Si el builder volviera a Railpack, este tomaría el comando de
+arranque, en este orden, de la variable `RAILPACK_START_CMD`, de `railpack.json` y del `Procfile`; un *Custom
+Start Command* escrito en el panel los reemplaza a todos. Compruebe el comando en `/health/detalle` → `arranque`:
+debe decir `{"lanzador": "scripts.arrancar_api", "workers": 1}`. `null` significa que el proceso arrancó con
+otro comando. Railpack no instala `postgresql-client`: el respaldo programado (HU-29) necesita la imagen del
 Dockerfile.
+
+**Apagado ordenado (N1).** En cada redespliegue Railway envía SIGTERM a la versión anterior y, pasado el
+*draining time*, SIGKILL; ese margen es **0 s por defecto** (`RAILWAY_DEPLOYMENT_DRAINING_SECONDS`, o
+*Settings → Deploy → Draining seconds*). Fíjelo en **30 s**. Al recibir el SIGTERM, el lanzador cierra los
+flujos SSE abiertos (el tablero reconecta solo, ya contra la versión nueva) y uvicorn espera como máximo
+`APAGADO_GRACIA_SEGUNDOS` (10 s por defecto) a que terminen las peticiones en curso; después corre el shutdown
+del lifespan: desconexión MQTT ordenada, vaciado del despachador de correos (hasta 5 s) y liberación del
+candado de instancia (D10). Antes, con un tablero abierto, uvicorn esperaba indefinidamente
+(«Waiting for connections to close») y el proceso moría por SIGKILL sin ese cierre. Mantenga
+`APAGADO_GRACIA_SEGUNDOS` + ~15 s por debajo del drenaje. Fuera del lanzador (`uvicorn src.interface.main:app`)
+los flujos SSE no se cierran al apagar: use `--timeout-graceful-shutdown`.
 
 **IP real del cliente.** Railway termina TLS en su borde y reenvía con `X-Forwarded-For` y
 `X-Forwarded-Proto`. Uvicorn solo confía en esas cabeceras si la conexión viene de una IP de
@@ -124,11 +140,21 @@ en `infra-local/` (backend en `http://localhost:8001`, mismos validadores que en
 `GET /health` es solo *liveness* (no consulta la base de datos, para que una caída de PostgreSQL no provoque
 reinicios en bucle). `GET /health/detalle` (solo administrador) informa base de datos, revisión de Alembic
 (`alembic_revision`) y la última migración que trae el código desplegado (`alembic_head`; si no coinciden, el
-*pre-deploy* `alembic upgrade head` no se aplicó y `scripts.evidencia_despliegue` lo marca), estado de la conexión MQTT, la cola de notificaciones, `arranque` (lanzador y workers), `proxy` (esquema e IP
+*pre-deploy* `alembic upgrade head` no se aplicó y `scripts.evidencia_despliegue` lo marca), estado de la conexión MQTT, la cola de notificaciones, `sse` (HU-32: flujos abiertos, tope de 100 eventos por
+cola y eventos descartados al cerrar un flujo cuya cola se llenó), `arranque` (lanzador y workers), `proxy` (esquema e IP
 que ve el backend) y `modelo_ia` (HU-16): si el modelo está disponible,
 su versión, el motivo del rechazo cuando el artefacto no supera la verificación (checksum, hash de la versión
 activa o compatibilidad), la versión de scikit-learn con que se entrenó frente a la instalada y el modo del
 modelo preventivo. Un artefacto rechazado deja `status` en `degradado`; la ingesta y la regla 2-8 °C siguen.
+
+Con PostgreSQL inaccesible (D4) la sesión no puede verificarse (revocación del token, usuario activo, rol actual).
+En vez de un 500, `/health/detalle` entrega a un token bien firmado y vigente que declara rol administrador solo el
+resumen `{status: "degradado", db: "error", sesion_verificada: false, mqtt, notificaciones}` (sin proxy, IP,
+migraciones, arranque ni modelo); a cualquier otro rol, el 403 de siempre. Sin token o con un token inválido o
+caducado sigue siendo 401. Un error que no sea de conexión a la base no se oculta (500). El resumen va con **200**,
+como los demás estados degradados del endpoint, porque el panel «Estado del servicio» desplegado descarta el cuerpo
+de cualquier respuesta no 2xx; con `HEALTH_DETALLE_BD_CAIDA_503=true` va con **503** y `Retry-After` (pendiente:
+activarlo cuando el frontend lea el cuerpo del 503).
 
 ### Topología: 1 réplica y 1 worker, por diseño
 
@@ -149,9 +175,26 @@ reinicio. Los avisos de correo pendientes tampoco se pierden: al arrancar se rec
 abiertos aún sin notificar (`thermal_alerts.notificada_en IS NULL`). Escalar a varias instancias exigiría un
 almacén compartido (p. ej. Redis) para el resto, fuera del alcance del prototipo.
 
-**Reconexión MQTT (HU-12 esc. 3).** Si el broker cae, la ingesta reintenta con espera creciente (1, 2, 4… hasta
-60 s) mientras no logre conectar. Una sesión que llegó a conectar reinicia la espera a 1 s: un corte breve del
-broker no deja la ingesta parada un minuto aunque haya habido cortes antes.
+**Una sola instancia del consumidor MQTT (D10, HU-12 esc. 4).** Antes de conectar al broker, el proceso toma un
+candado advisory de sesión en PostgreSQL (`pg_try_advisory_lock`, clave fija) en una conexión dedicada que
+mantiene mientras vive. Si otra instancia lo tiene (solape de un redeploy, un arranque manual equivocado), este
+proceso **no** se conecta al broker —con el `client_id` fijo expulsaría al consumidor activo—, lo deja en el log
+(WARNING, una vez por cambio de estado) y en `/health/detalle` (`mqtt.exclusion_instancia.lock_adquirido=false`,
+`situacion=ocupado` o `sin_conexion`, `status=degradado`; `pendiente` al arrancar no degrada) y
+reintenta cada `MQTT_EXCLUSION_REINTENTO_SEGUNDOS`; al cerrarse la otra, toma el relevo. El candado se suelta
+después de desconectar del broker. Si la conexión del candado se corta, el proceso intenta recuperarlo: si lo
+retiene su propia sesión anterior (conexión half-open que el servidor aún no cerró), la termina
+(`pg_terminate_backend`, solo si coinciden pid y `backend_start`) y sigue; si lo tiene otra instancia o
+PostgreSQL no responde, deja de consumir (solo consume con el candado comprobado; la sesión persistente del
+broker retiene los mensajes). Cada consulta del candado tiene un tiempo máximo de 5 s. Con SQLite (pruebas, desarrollo) es un no-op. Sigue siendo necesario `numReplicas: 1`: el candado
+protege el consumidor MQTT, no el resto del estado en memoria.
+
+**Reconexión MQTT (HU-12 esc. 3).** Si el broker cae, la ingesta reintenta con espera creciente (1, 2, 4, 8 s…
+hasta `MQTT_RECONEXION_ESPERA_MAXIMA_S`, 10 s por defecto, entre 1 y 60) mientras no logre conectar. Cada espera
+se acorta al azar hasta un 20 % (jitter; nunca supera el tope). Así, cuando el broker vuelve, la ingesta se
+reanuda como mucho una espera después (D5: con el tope anterior de 60 s tardó 17,8 s tras 45 s de corte). Una
+sesión que se sostuvo al menos 30 s reinicia la espera a 1 s (una que cae enseguida, no): un corte breve del broker
+no deja la ingesta parada aunque haya habido cortes antes.
 
 ### Variables de entorno
 
@@ -161,10 +204,14 @@ broker no deja la ingesta parada un minuto aunque haya habido cortes antes.
 |---|---|---|---|
 | `ENVIRONMENT` | — | `production` | Activa los validadores de producción |
 | `DATABASE_URL` | sí | `${{Postgres.DATABASE_URL}}` | Se normaliza a `postgresql+asyncpg://` (`sslmode` → `ssl`) |
+| `DB_CONNECT_TIMEOUT_S`, `DB_POOL_TIMEOUT_S` | — | `5`, `10` | Espera máxima para conectar a PostgreSQL y para obtener una conexión del pool (D4: con la BD colgada, el fallo llega en segundos) |
 | `JWT_SECRET_KEY` | sí | 64 hex | ≥ 32 bytes |
 | `TRAZABILIDAD_HMAC_KEY` | sí | 64 hex | Clave HMAC de la cadena de trazabilidad (eslabones v3). ≥ 32 bytes, distinta de `JWT_SECRET_KEY`; fuera de la base de datos. Sin ella los eslabones v3 no se pueden verificar. Ver [docs/operacion/HASH_CANONICO.md](docs/operacion/HASH_CANONICO.md) |
+| `TRAZABILIDAD_V3_DESDE` | — | `2026-12-01T00:00:00-05:00` | Corte externo a la base (D3): desde esa hora todo eslabón debe ser v3; uno v1/v2 posterior es ruptura. ISO 8601 con zona horaria; exige `TRAZABILIDAD_HMAC_KEY`. Vacía = sin corte (protección contra la degradación de versión limitada). Fecha de producción pendiente. Ver [docs/operacion/HASH_CANONICO.md](docs/operacion/HASH_CANONICO.md) |
 | `FORWARDED_ALLOW_IPS` | — | `100.64.0.0/10` | Red del proxy de Railway en la que confía uvicorn (`--forwarded-allow-ips`). Por defecto `127.0.0.1`: el backend vería la IP del proxy. Ver «IP real del cliente» |
 | `PORT` | — | *(lo asigna Railway)* | Puerto de uvicorn; 8000 si falta |
+| `APAGADO_GRACIA_SEGUNDOS` | — | `10` | Tope (entero ≥ 0) que uvicorn espera a que cierren las conexiones tras el SIGTERM (`--timeout-graceful-shutdown`); 10 si falta. Ver «Apagado ordenado» |
+| `RAILWAY_DEPLOYMENT_DRAINING_SECONDS` | sí | `30` | Variable de Railway: segundos entre SIGTERM y SIGKILL (0 por defecto). Ver «Apagado ordenado» |
 | `ALLOWED_HOSTS` | sí | `["coldcare-api.up.railway.app","healthcheck.railway.app"]` | JSON |
 | `CORS_ORIGINS` | sí | `["https://coldcare.vercel.app"]` | Solo `https://` |
 | `MQTT_ENABLED` | — | `true` | |
@@ -172,6 +219,10 @@ broker no deja la ingesta parada un minuto aunque haya habido cortes antes.
 | `MQTT_USERNAME`, `MQTT_PASSWORD` | sí si MQTT | `backend_service` | |
 | `MQTT_TLS_ENABLED` | sí si MQTT | `true` | |
 | `MQTT_CA_FILE` | — | *(vacío)* | Vacío con EMQX Cloud (CA pública) |
+| `HEALTH_DETALLE_BD_CAIDA_503` | — | `false` | `true`: `/health/detalle` con la BD caída responde 503 en vez de 200 degradado (solo con un frontend que lea ese cuerpo) |
+| `MQTT_RECONEXION_ESPERA_MAXIMA_S` | — | `10` | Tope del backoff de reconexión al broker (1–60 s) |
+| `MQTT_EXCLUSION_INSTANCIA` | — | `true` | D10: candado de instancia en PostgreSQL antes de conectar el consumidor MQTT. `false` vuelve al comportamiento anterior (una segunda instancia expulsa a la activa) |
+| `MQTT_EXCLUSION_REINTENTO_SEGUNDOS` | — | `5` | Cada cuánto reintenta tomar el candado una instancia en espera y cada cuánto lo comprueba la activa |
 | `DEVICE_REGISTRY_ESTRICTO` | — | `true` | Solo dispositivos dados de alta |
 | `EMAIL_ENABLED` | — | `true` | `SMTP_ENABLED` se acepta como sinónimo |
 | `EMAIL_TRANSPORTE` | — | `apps_script` | `smtp`, `http_api` (API compatible con Resend) o `apps_script` (relé propio en Google Apps Script; es el de producción) |

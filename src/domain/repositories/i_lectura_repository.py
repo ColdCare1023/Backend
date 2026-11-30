@@ -3,7 +3,7 @@ from datetime import datetime
 from uuid import UUID
 
 from src.domain.entities.lectura_termica import LecturaTermica
-from src.domain.entities.serie_termica import BucketSerie, ResumenSerie
+from src.domain.entities.serie_termica import BucketSerie, ResumenSerie, TramoFallaSensor
 
 
 class ILecturaRepository(ABC):
@@ -68,6 +68,22 @@ class ILecturaRepository(ABC):
         obtener_por_device_y_timestamp cuando el payload la declara."""
         ...
 
+    async def listar_por_device_y_periodo(
+        self, device_id: str, desde: datetime, hasta: datetime
+    ) -> list[LecturaTermica]:
+        """HU-37 esc. 2: TODAS las lecturas del dispositivo (de cualquier
+        origen) con `timestamp` o `timestamp_estimado` en [desde, hasta], sin
+        límite ni filtro, para contrastar cada fila con su eslabón
+        LECTURA_TERMICA. No abstracto: un doble de pruebas que no lo necesite
+        sigue siendo instanciable."""
+        raise NotImplementedError
+
+    async def listar_sincronizadas_con_uptime(self, device_id: str, boot_ids: set[int]) -> list[LecturaTermica]:
+        """HU-37 esc. 2: lecturas `synced` con uptime_ms de esos arranques, las
+        candidatas a ancla del reanclaje, para comprobar `timestamp_estimado`.
+        No abstracto, por la misma razón."""
+        raise NotImplementedError
+
     async def estadisticas_periodo(
         self,
         device_id: str | None,
@@ -113,10 +129,35 @@ class ILecturaRepository(ABC):
         raise NotImplementedError
 
     async def detectar_huecos(
-        self, device_id: str, desde: datetime, hasta: datetime, umbral_segundos: int, limite: int
+        self, device_id: str, desde: datetime, hasta: datetime, umbral_segundos: int, limite: int | None
     ) -> list[tuple[datetime, datetime]]:
         """Pares (lectura anterior, lectura siguiente) separados por más de
-        `umbral_segundos`, en orden cronológico, como mucho `limite`."""
+        `umbral_segundos`, en orden cronológico, como mucho `limite` (None:
+        todos, para el reporte HU-38)."""
+        raise NotImplementedError
+
+    async def tramos_falla_sensor(
+        self, device_id: str | None, desde: datetime, hasta: datetime
+    ) -> list[TramoFallaSensor]:
+        """HU-38 esc. 3: tramos de lecturas consecutivas del nodo con un sensor
+        en falla (magnitud nula), por dispositivo y sensor, en orden
+        cronológico y sin tope."""
+        raise NotImplementedError
+
+    async def fallas_sensor_sin_hora(
+        self, device_id: str | None, desde: datetime, hasta: datetime
+    ) -> list[TramoFallaSensor]:
+        """HU-38 esc. 3: lecturas `unsynced` sin reanclar con un sensor en
+        falla, que `tramos_falla_sensor` no puede ubicar en la serie. Una fila
+        por dispositivo y sensor; `desde`/`hasta` son horas de LLEGADA."""
+        raise NotImplementedError
+
+    async def contar_lecturas_con_falla_sensor(
+        self, device_id: str | None, desde: datetime, hasta: datetime
+    ) -> int:
+        """HU-38 esc. 3: lecturas distintas del nodo con al menos una magnitud
+        nula, con o sin hora de captura. Una falla del SHT31 deja nulas dos
+        magnitudes y aparece en dos tramos: aquí cuenta una sola vez."""
         raise NotImplementedError
 
     async def ultima_hora_de_captura(self, device_id: str) -> datetime | None:

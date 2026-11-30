@@ -61,6 +61,39 @@ def test_recomputar_v3_necesita_la_clave_y_con_la_equivocada_se_detecta():
     assert verificar_eslabones(reescrita, clave) == 50
 
 
+def _degradar_a_v2(filas: list[dict], desde: int) -> list[dict]:
+    """D3: quien escribe en la base SIN la clave reescribe como v2 (fórmula
+    pública) desde `desde` hasta el final, rehaciendo los enlaces."""
+    from src.domain.value_objects.hash_encadenado import GENESIS_HASH, hash_esperado
+
+    salida = [dict(f) for f in filas]
+    previo = salida[desde - 2]["hash_actual"] if desde > 1 else GENESIS_HASH
+    for fila in salida[desde - 1 :]:
+        fila["hash_version"] = 2
+        fila["previous_hash"] = previo
+        fila["hash_actual"] = hash_esperado(2, fila["chain_id"], previo, fila["timestamp"], fila["payload"], None)
+        previo = fila["hash_actual"]
+    return salida
+
+
+def test_verificar_aplica_la_monotonia_de_version_como_la_api():
+    """D3 regla 1: tras el primer v3 de la cadena, un v1/v2 es ruptura."""
+    clave = b"clave-de-prueba"
+    degradada = _degradar_a_v2(generar_eslabones("PRUEBA", 100, 3, clave), 50)
+    assert verificar_eslabones(degradada, clave) == 50
+
+
+def test_verificar_aplica_el_corte_externo_como_la_api():
+    """D3 regla 2: desde TRAZABILIDAD_V3_DESDE todo eslabón debe ser v3."""
+    from datetime import datetime
+
+    filas = generar_eslabones("PRUEBA", 100, 2, None)
+    corte = datetime.fromisoformat(filas[59]["timestamp"])  # hora del #60
+    assert verificar_eslabones(filas, None) is None
+    assert verificar_eslabones(filas, None, corte=corte) == 60
+    assert verificar_eslabones(filas, None, corte=datetime.fromisoformat(filas[-1]["timestamp"]).replace(year=2027)) is None
+
+
 def test_la_cadena_v3_exige_clave():
     with pytest.raises(ValueError):
         generar_eslabones("PRUEBA", 3, 3, None)

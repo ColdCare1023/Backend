@@ -13,6 +13,7 @@ from src.application.use_cases.gestionar_modelo_ia import (
     RegistrarVersionModeloUseCase,
     VersionNoActivaError,
     evaluar_criterios_modelo,
+    evidencia_prediccion_preventiva,
     motivos_bloqueo_activacion,
 )
 from src.application.use_cases.registrar_hash_encadenado import RegistrarHashEncadenadoUseCase
@@ -185,25 +186,10 @@ async def listar_predicciones_preventivas(
             "lectura_id": p.lectura_id,
             "device_id": p.device_id,
             "timestamp_inferencia": p.timestamp_inferencia,
-            "modo": p.modo,
-            "estado": p.estado,
-            "clase": p.clase.value if p.clase is not None else None,
-            "puntuacion": p.puntuacion,
-            "puntuacion_calibrada": p.puntuacion_calibrada,
-            "umbral": p.umbral,
-            "horizonte_min": p.horizonte_min,
-            "modelo_version": p.modelo_version,
-            # HU-18 esc. 1 y 4: SHA-256, esquema de features, hora de inferencia y
-            # probabilidad de ambas clases (el modelo es binario: normal = 1 - p).
-            "modelo_sha256": p.modelo_sha256,
-            "conjunto_features": p.conjunto_features,
-            "inferido_en": p.inferido_en or p.creado_en,
-            "probabilidades": (
-                {"normal": round(1 - p.puntuacion, 6), "riesgo_preventivo": p.puntuacion}
-                if p.puntuacion is not None
-                else None
-            ),
-            "motivo": p.motivo,
+            # HU-18 esc. 1 y 4: versión, SHA-256, H, esquema de features, hora de
+            # inferencia y probabilidad de ambas clases (la misma evidencia que
+            # GET /api/ia/inferencia/{id} muestra por lectura).
+            **evidencia_prediccion_preventiva(p),
         }
         for p in predicciones
     ]
@@ -489,9 +475,17 @@ async def consultar_inferencia_lectura(
 ) -> InferenciaLecturaResponse:
     """HU-47: qué versión del modelo, qué vector de features y qué
     probabilidad por clase produjeron la clasificación de una lectura
-    concreta. Vista de solo lectura — no existe endpoint de escritura."""
+    concreta. Vista de solo lectura — no existe endpoint de escritura.
+
+    HU-18 esc. 4: incluye la predicción del modelo preventivo de esa lectura
+    (`prediccion_preventiva`: versión, H, esquema de features, clase,
+    probabilidad, modo y la política vigente al inferir según el registro de
+    gobierno de esa versión), si se registró."""
     use_case = ConsultarInferenciaLecturaUseCase(
-        SQLAlchemyLecturaRepository(session), SQLAlchemyModeloIARepository(session)
+        SQLAlchemyLecturaRepository(session),
+        SQLAlchemyModeloIARepository(session),
+        SQLAlchemyPrediccionPreventivaRepository(session),
+        lambda version, instante, sha256: registro_preventivo.estado_en_historial(version, instante, sha256),
     )
     try:
         resultado = await use_case.execute(lectura_id)

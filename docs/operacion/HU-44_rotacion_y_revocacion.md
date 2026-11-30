@@ -158,7 +158,7 @@ con quién la pidió, desde qué flujo y el motivo declarado:
 | Acción | Cuándo | `detalle` | `resultado` |
 |---|---|---|---|
 | `BROKER_OPERACION_SINCRONIZADA` | La API confirmó `aprovisionar` (alta, rotación), `retirar` (revocación, baja) o `expulsar_sesion` (expulsión, o no había sesión abierta) | `{"operacion", "origen", "motivo"?}` | `exitoso` |
-| `BROKER_OPERACION_PENDIENTE` | El broker no confirmó `aprovisionar`/`retirar` (modo manual, API sin configurar o con error): queda pendiente hasta confirmar la consola | `{"operacion", "motivo"}` | `exitoso` (la operación administrativa sí ocurrió) |
+| `BROKER_OPERACION_PENDIENTE` | El broker no confirmó `aprovisionar`/`retirar` (modo manual, API sin configurar o con error), o en una revocación no expulsó la sesión (`expulsar_sesion`, si no había otro pendiente): queda pendiente hasta confirmar la consola | `{"operacion", "motivo"}` | `exitoso` (la operación administrativa sí ocurrió) |
 | `BROKER_OPERACION_FALLIDA` | La API no expulsó la sesión (error o ruta equivocada) | `{"operacion": "expulsar_sesion", "origen", "motivo"?}` | `fallido` |
 | `BROKER_CONSOLA_CONFIRMADA` | El administrador confirmó la consola | `{"operacion", "nota"}` | `exitoso` |
 
@@ -169,6 +169,38 @@ Con EMQX Serverless (`BROKER_USUARIOS_MODO=manual`) lo normal es ver, en una
 revocación, `BROKER_OPERACION_PENDIENTE` (retirar) más
 `BROKER_OPERACION_SINCRONIZADA` (expulsar_sesion). Pruebas:
 `tests/integration/test_hu43_hu44_sincronizacion_broker.py`.
+
+El evento de HU-44 esc. 3 es la combinación de `REVOCAR_CREDENCIAL_DISPOSITIVO`
+(o `ROTAR_CREDENCIAL_DISPOSITIVO`), con usuario, dispositivo y motivo, y las
+filas `BROKER_OPERACION_*` con el resultado en EMQX, enlazadas en la cadena del
+dispositivo.
+
+`POST /api/dispositivos/{id}/credenciales/revocar` responde **200** (antes 204
+sin cuerpo) con el resultado en el broker, para no informar éxito en silencio:
+
+| Campo | Valores |
+|---|---|
+| `credencial_broker_retirada` | `true` retirada; `false` la API falló (pendiente `retirar`); `null` no se intentó (modo manual o sin API: pendiente `retirar`) |
+| `sesion_broker_cerrada` | `true` cerrada o sin sesión; `false` no la cerró (pendiente `expulsar_sesion`, salvo que siga pendiente `retirar`); `null` sin API del broker |
+| `broker_pendiente`, `broker_pendiente_motivo` | Lo que sigue pendiente, igual que en el dispositivo |
+| `mensaje_broker` | Instrucción si el broker no confirmó todo; `null` si confirmó todo |
+
+Confirmar un pendiente `expulsar_sesion` (o `retirar`) vuelve a expulsar la
+sesión; si el broker tampoco la cierra entonces, el pendiente `expulsar_sesion`
+se mantiene.
+
+Una expulsión posterior que sí cierra la sesión (otra revocación, la baja, el
+reenvío del desafío) limpia el pendiente `expulsar_sesion`. La expulsión
+automática de la ingesta no lo limpia: no tiene actor ni sesión de base de
+datos, y el pendiente se resuelve al confirmarlo.
+
+Revocar o dar de baja **anula** un `aprovisionar` pendiente (alta en modo
+manual o rotación «esperando_relevo»): el token por cargar es el que se acaba
+de invalidar. Queda `pendiente_anulado: "aprovisionar"` en el eslabón
+`REVOCACION_CREDENCIAL_DISPOSITIVO` (o `BAJA_HARDWARE`) y en el `detalle` de
+`REVOCAR_CREDENCIAL_DISPOSITIVO`. Además, `POST .../broker/confirmar` rechaza
+con **409** el relevo de una credencial revocada o de un equipo dado de baja,
+sin llamar a la API del broker.
 
 ## Límites conocidos
 

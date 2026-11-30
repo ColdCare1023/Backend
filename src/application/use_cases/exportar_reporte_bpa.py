@@ -1,11 +1,14 @@
-from dataclasses import dataclass
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass, field
 from datetime import datetime
 from uuid import UUID
 
+from src.application.use_cases.ubicacion_periodo import equipos_del_periodo
 from src.domain.entities.alerta_termica import AlertaTermica
 from src.domain.entities.lectura_termica import LecturaTermica
 from src.domain.entities.registro_trazabilidad import RegistroTrazabilidad
 from src.domain.repositories.i_alerta_repository import IAlertaRepository
+from src.domain.repositories.i_device_repository import IDeviceRepository
 from src.domain.repositories.i_lectura_repository import ILecturaRepository
 from src.domain.repositories.i_reporte_repository import IReporteRepository
 from src.domain.repositories.i_trazabilidad_repository import ITrazabilidadRepository
@@ -41,6 +44,9 @@ class ReporteBPA:
     # es quien lo conoce, y así el valor informado nunca puede desviarse del
     # que se usó de verdad.
     limite_aplicado: int = LIMITE_REGISTROS_REPORTE
+    # HU-51 esc. 4: ubicación e instalación vigentes en el periodo, por equipo
+    # (las mismas que el PDF). Vacía si no hay catálogo de dispositivos.
+    equipos: list[dict] = field(default_factory=list)
 
     @property
     def truncado(self) -> bool:
@@ -72,11 +78,15 @@ class ExportarReporteBPAUseCase:
         alerta_repository: IAlertaRepository,
         trazabilidad_repository: ITrazabilidadRepository,
         reporte_repository: IReporteRepository,
+        device_repository: IDeviceRepository | None = None,
+        nombre_de_usuario: Callable[[UUID], Awaitable[str | None]] | None = None,
     ) -> None:
         self._lectura_repository = lectura_repository
         self._alerta_repository = alerta_repository
         self._trazabilidad_repository = trazabilidad_repository
         self._reporte_repository = reporte_repository
+        self._device_repository = device_repository
+        self._nombre_de_usuario = nombre_de_usuario
 
     async def execute(
         self,
@@ -92,13 +102,24 @@ class ExportarReporteBPAUseCase:
             self._lectura_repository.listar,
             device_id=device_id, desde=fecha_desde, hasta=fecha_hasta,
         )
+        # HU-38 esc. 3: el listado se ancla en la hora de captura, igual que
+        # el conteo por nivel y las acciones correctivas.
         alertas, alertas_truncadas = await listar_detectando_truncamiento(
-            self._alerta_repository.listar,
+            self._alerta_repository.listar_del_periodo,
             device_id=device_id, desde=fecha_desde, hasta=fecha_hasta,
         )
         trazabilidad, trazabilidad_truncada = await listar_detectando_truncamiento(
             self._trazabilidad_repository.listar,
             device_id=device_id, desde=fecha_desde, hasta=fecha_hasta,
+        )
+
+        # HU-51 esc. 4: la misma reconstrucción que el PDF.
+        equipos = (
+            await equipos_del_periodo(
+                self._device_repository, self._nombre_de_usuario, device_id, fecha_desde, fecha_hasta
+            )
+            if self._device_repository is not None
+            else []
         )
 
         await self._reporte_repository.registrar_exportacion(
@@ -119,4 +140,5 @@ class ExportarReporteBPAUseCase:
             alertas_truncadas=alertas_truncadas,
             trazabilidad_truncada=trazabilidad_truncada,
             limite_aplicado=LIMITE_REGISTROS_REPORTE,
+            equipos=equipos,
         )
