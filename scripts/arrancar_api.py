@@ -5,7 +5,7 @@ Uso (Dockerfile, Procfile, railpack.json y railway.json apuntan aquí):
     python -m scripts.arrancar_api
 
 Producción construye con el Dockerfile `infra-local/backend/Dockerfile` (panel
-observado el 29–30/11/2026). El archivo de config-as-code (`railway.json`) lo
+observado el 29 y 30/11/2026). El archivo de config-as-code (`railway.json`) lo
 lee la plataforma Railway, no el builder; Railpack tampoco usa el `CMD` del
 Dockerfile. Para que el arranque no dependa del builder ni de cada copia del
 comando (panel, `railway.json`, `railpack.json`, `Procfile`, `CMD`), este

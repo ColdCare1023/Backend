@@ -25,7 +25,7 @@ AFIRMACIONES_OBSOLETAS = [
     r"tampoco\s+(se\s+)?aplic\w*\s+`?railway\.json",
     # Con el panel en Railpack, Railway aplicaba igual `railway.json` (log de build).
     r"dependía\s+de\s+lo\s+que\s+se\s+escribiera\s+a\s+mano\s+en\s+el\s+panel",
-    # El 15/11 se cargó el panel del Backend y la observación del 29–30/11 lo muestra.
+    # El 15/11 se cargó el panel del Backend y la observación del 29 y 30/11 lo muestra.
     r"Servicio\s+Backend\W+\s*hoy\s+también\s+toma\s+su\s+configuración\s+del\s+`?railway\.json",
     # Evidencia HU-29 del 15/11: builder, programa y reinicio del cron ya están en su panel.
     r"respaldo-postgres`?\)?\s+también\s+depende\s+de\s+config-as-code",
