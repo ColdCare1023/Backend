@@ -170,6 +170,7 @@ haya habido cortes antes.
 |---|---|---|---|
 | `ENVIRONMENT` | — | `production` | Activa los validadores de producción |
 | `DATABASE_URL` | sí | `${{Postgres.DATABASE_URL}}` | Se normaliza a `postgresql+asyncpg://` (`sslmode` → `ssl`) |
+| `DB_CONNECT_TIMEOUT_S`, `DB_POOL_TIMEOUT_S` | — | `5`, `10` | Espera máxima para conectar a PostgreSQL y para obtener una conexión del pool (D4: con la BD colgada, el fallo llega en segundos) |
 | `JWT_SECRET_KEY` | sí | 64 hex | ≥ 32 bytes |
 | `TRAZABILIDAD_HMAC_KEY` | sí | 64 hex | Clave HMAC de la cadena de trazabilidad (eslabones v3). ≥ 32 bytes, distinta de `JWT_SECRET_KEY`; fuera de la base de datos. Sin ella los eslabones v3 no se pueden verificar. Ver [docs/operacion/HASH_CANONICO.md](docs/operacion/HASH_CANONICO.md) |
 | `FORWARDED_ALLOW_IPS` | — | `100.64.0.0/10` | Red del proxy de Railway en la que confía uvicorn (`--forwarded-allow-ips`). Por defecto `127.0.0.1`: el backend vería la IP del proxy. Ver «IP real del cliente» |

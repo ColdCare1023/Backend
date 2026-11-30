@@ -64,6 +64,13 @@ class Settings(BaseSettings):
         Normalizar aquí cubre a la vez la app y Alembic (env.py lee Settings)."""
         return normalizar_database_url(valor)
 
+    # D4: con PostgreSQL colgado (acepta TCP pero no responde) cada petición
+    # esperaba el timeout de conexión de asyncpg (60 s) y, con el pool lleno de
+    # conexiones pendientes, el de SQLAlchemy (30 s) antes de fallar. Acotados,
+    # /health/detalle informa la BD caída en segundos.
+    db_connect_timeout_s: float = Field(default=5.0, gt=0, le=60.0)
+    db_pool_timeout_s: float = Field(default=10.0, gt=0, le=60.0)
+
     jwt_secret_key: str = _SECRETO_POR_DEFECTO
     # BE-022: solo HMAC. Un valor arbitrario (p. ej. "none" o uno asimétrico
     # con la clave simétrica) se rechaza al arrancar, no al primer login.

@@ -1,15 +1,25 @@
 from collections.abc import AsyncGenerator
 
+from sqlalchemy.engine import make_url
 from sqlalchemy.exc import DBAPIError, InterfaceError, OperationalError
 from sqlalchemy.exc import TimeoutError as TimeoutDelPool
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker, create_async_engine
 
-from src.infrastructure.config import get_settings
+from src.infrastructure.config import Settings, get_settings
 
 
-def build_engine(database_url: str | None = None) -> AsyncEngine:
-    url = database_url or get_settings().database_url
-    return create_async_engine(url, pool_pre_ping=True, echo=False)
+def build_engine(database_url: str | None = None, *, settings: Settings | None = None) -> AsyncEngine:
+    ajustes = settings or get_settings()
+    url = make_url(database_url or ajustes.database_url)
+    opciones: dict = {}
+    if url.get_backend_name() == "postgresql":
+        # D4: tiempos de espera acotados (ver Settings.db_connect_timeout_s).
+        # Solo PostgreSQL: SQLite (pruebas) no usa un pool con espera.
+        opciones = {
+            "connect_args": {"timeout": ajustes.db_connect_timeout_s},
+            "pool_timeout": ajustes.db_pool_timeout_s,
+        }
+    return create_async_engine(url, pool_pre_ping=True, echo=False, **opciones)
 
 
 def build_session_factory(engine: AsyncEngine) -> async_sessionmaker[AsyncSession]:
