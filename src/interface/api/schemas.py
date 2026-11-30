@@ -513,6 +513,9 @@ class EstadoRegistroSegmentoResponse(BaseModel):
         "lectura_difiere_de_cadena",
         "lectura_ausente",
         "lectura_sin_eslabon",
+        # Eslabón antiguo: lo encadenado cuadra, pero no cubre todo lo que la
+        # fila muestra (`campos_no_verificables`). Decisión provisional R5.
+        "campos_no_encadenados",
     ] | None = None
     chain_seq: int | None = None
     # D3: ver DetalleInconsistenciaResponse.motivo.
@@ -524,6 +527,9 @@ class EstadoRegistroSegmentoResponse(BaseModel):
     # Tabla a la que pertenece `id`: "eslabon" (traceability_records, el que
     # se puede aislar) o "lectura" (fila de thermal_readings sin eslabón).
     origen_id: Literal["eslabon", "lectura"] = "eslabon"
+    # Campos que la fila muestra y el eslabón (antiguo) no encadena: no se
+    # pudieron contrastar. Vacío en los eslabones actuales.
+    campos_no_verificables: list[str] = Field(default_factory=list)
 
 
 class VerificacionSegmentoResponse(BaseModel):
