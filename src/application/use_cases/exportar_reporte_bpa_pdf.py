@@ -10,6 +10,7 @@ from src.application.use_cases.exportar_reporte_bpa import (
     LIMITE_REGISTROS_REPORTE,
     listar_detectando_truncamiento,
 )
+from src.application.use_cases.ubicacion_periodo import equipos_del_periodo
 from src.application.use_cases.verificar_integridad_registro import (
     ALCANCE_CORTE_V3,
     ALCANCE_DEGRADACION_LIMITADA,
@@ -104,22 +105,6 @@ def _estadisticas_de_agregados(agregados: dict) -> dict:
         "lecturas_sin_hora": agregados.get("lecturas_sin_hora", 0),
         "fuente": "periodo_completo",
     }
-
-
-def _valor_en(campo: str, actual: object, historial: list[dict], instante: datetime) -> object:
-    """HU-51 esc. 4: valor de `campo` vigente en `instante`, reconstruido del
-    historial de configuración: si hubo cambios posteriores, el valor anterior
-    del primero de ellos; si no, el valor actual."""
-    posteriores = [h for h in historial if h["campo"] == campo and _como_utc(h["created_at"]) > instante]
-    if not posteriores:
-        return actual
-    return min(posteriores, key=lambda h: _como_utc(h["created_at"]))["valor_anterior"]
-
-
-def _texto(valor: object) -> str | None:
-    if valor is None:
-        return None
-    return valor.isoformat() if hasattr(valor, "isoformat") else str(valor)
 
 
 def _solapa(payload: dict, desde: datetime, hasta: datetime) -> bool:
@@ -228,60 +213,9 @@ class ExportarReporteBPAPDFUseCase:
         ]
 
     async def _equipos_del_reporte(self, device_id: str | None, desde: datetime, hasta: datetime) -> list[dict]:
-        """HU-51 esc. 4: ubicación e instalación VIGENTES DURANTE el periodo,
-        reconstruidas del historial de configuración (no la ficha actual, que
-        pudo cambiar después), los cambios dentro del periodo y la referencia
-        al historial completo."""
         if self._device_repository is None:
             return []
-        if device_id:
-            uno = await self._device_repository.obtener(device_id)
-            dispositivos = [uno] if uno else []
-        else:
-            dispositivos = await self._device_repository.listar()
-        desde, hasta = _como_utc(desde), _como_utc(hasta)
-        equipos = []
-        for d in dispositivos:
-            historial = await self._device_repository.listar_historial_configuracion(d["id"])
-            cambios = [
-                h for h in historial
-                if h["campo"] == "ubicacion" and desde <= _como_utc(h["created_at"]) <= hasta
-            ]
-            instalacion = ("ubicacion", "fecha_instalacion", "observaciones_instalacion")
-            posteriores = [
-                h for h in historial if h["campo"] in instalacion and _como_utc(h["created_at"]) > hasta
-            ]
-            if posteriores:
-                # Quien instaló lo vigente al cierre: autor del último cambio de
-                # instalación hasta esa fecha (la ficha guarda solo el último).
-                previos = [
-                    h for h in historial if h["campo"] in instalacion and _como_utc(h["created_at"]) <= hasta
-                ]
-                instalador = max(previos, key=lambda h: _como_utc(h["created_at"]))["actor_id"] if previos else None
-            else:
-                instalador = d.get("instalado_por")
-            nombre_instalador = (
-                await self._nombre_de_usuario(instalador) if instalador and self._nombre_de_usuario else None
-            )
-            equipos.append(
-                {
-                    **d,
-                    "ubicacion_periodo": _valor_en("ubicacion", d.get("ubicacion"), historial, hasta),
-                    "ubicacion_inicio_periodo": _valor_en("ubicacion", d.get("ubicacion"), historial, desde),
-                    "fecha_instalacion_periodo": _valor_en(
-                        "fecha_instalacion", _texto(d.get("fecha_instalacion")), historial, hasta
-                    ),
-                    "observaciones_instalacion_periodo": _valor_en(
-                        "observaciones_instalacion", d.get("observaciones_instalacion"), historial, hasta
-                    ),
-                    "instalado_por_periodo": str(instalador) if instalador else None,
-                    "instalado_por_nombre": nombre_instalador,
-                    "cambios_ubicacion": cambios,
-                    "cambios_historial_total": len(historial),
-                    "cambios_posteriores_al_periodo": len(posteriores),
-                }
-            )
-        return equipos
+        return await equipos_del_periodo(self._device_repository, self._nombre_de_usuario, device_id, desde, hasta)
 
     async def _estadisticas(
         self, device_id: str | None, desde: datetime, hasta: datetime, lecturas: list[LecturaTermica], alertas: list

@@ -37,7 +37,11 @@ from src.interface.api.mappers import (
     nombre_visible,
     trazabilidad_to_response,
 )
-from src.interface.api.schemas import ReporteBPAResponse
+from src.interface.api.schemas import (
+    DispositivoReporteBPAResponse,
+    ReporteBPAResponse,
+    UbicacionPeriodoResponse,
+)
 
 router = APIRouter(prefix="/api/reportes", tags=["reportes"])
 
@@ -65,6 +69,15 @@ def _validar_rango(fecha_desde: datetime, fecha_hasta: datetime) -> None:
         )
 
 
+def _dispositivo_del_reporte(equipo: dict) -> DispositivoReporteBPAResponse:
+    return DispositivoReporteBPAResponse(
+        device_id=equipo["id"],
+        ubicacion=UbicacionPeriodoResponse(
+            **{campo: equipo.get(campo) for campo in UbicacionPeriodoResponse.model_fields if campo in equipo}
+        ),
+    )
+
+
 @router.get(
     "/bpa",
     response_model=ReporteBPAResponse,
@@ -88,8 +101,16 @@ async def exportar_reporte_bpa(
     trazabilidad_repository = SQLAlchemyTrazabilidadRepository(session)
     reporte_repository = SQLAlchemyReporteRepository(session)
 
+    usuarios = SQLAlchemyUsuarioRepository(session)
+
+    async def nombre_de_usuario(usuario_id) -> str | None:
+        return nombre_visible(await usuarios.obtener_por_id(usuario_id))
+
     use_case = ExportarReporteBPAUseCase(
-        lectura_repository, alerta_repository, trazabilidad_repository, reporte_repository
+        lectura_repository, alerta_repository, trazabilidad_repository, reporte_repository,
+        # HU-51 esc. 4: ubicación vigente en el periodo, como en el PDF.
+        device_repository=SQLAlchemyDeviceRepository(session),
+        nombre_de_usuario=nombre_de_usuario,
     )
     reporte = await use_case.execute(usuario.id, fecha_desde, fecha_hasta, device_id)
 
@@ -122,6 +143,7 @@ async def exportar_reporte_bpa(
         alertas_truncadas=reporte.alertas_truncadas,
         trazabilidad_truncada=reporte.trazabilidad_truncada,
         limite_por_coleccion=reporte.limite_aplicado,
+        dispositivos=[_dispositivo_del_reporte(e) for e in reporte.equipos],
     )
 
 
