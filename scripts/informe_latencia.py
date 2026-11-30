@@ -57,6 +57,10 @@ def seleccionar(filas: list[tuple], device_id: str | None) -> list[dict]:
         # Las filas anteriores a este campo no traen `canal`: se asumen de correo.
         if d.get("canal", "email") != "email":
             continue
+        # HU-52/HU-53: las copias de EMAIL_DESTINOS_COPIA tienen su propia fila;
+        # el aviso del episodio se mide por el destinatario principal.
+        if d.get("copia"):
+            continue
         if device_id and d.get("device_id") != device_id:
             continue
         salida.append({

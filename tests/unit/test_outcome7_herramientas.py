@@ -241,6 +241,22 @@ def test_el_informe_filtra_por_dispositivo_y_solo_cuenta_correo():
     assert len(seleccionar(filas, None)) == 3
 
 
+def test_el_informe_de_latencia_cuenta_un_aviso_por_episodio_sin_las_copias():
+    """HU-52/HU-53: las copias de EMAIL_DESTINOS_COPIA tienen su propia fila
+    NOTIFICACION_ENVIADA; la latencia del aviso es la del destinatario principal."""
+    from datetime import datetime, timezone
+
+    from scripts.informe_latencia import seleccionar
+
+    t = datetime(2026, 11, 30, tzinfo=timezone.utc)
+    filas = [
+        (t, {"canal": "email", "device_id": "RUN1", "latencia_s": 1.5}),
+        (t, {"canal": "email", "device_id": "RUN1", "latencia_s": 1.7, "copia": True}),
+        (t, '{"canal": "email", "device_id": "RUN1", "latencia_s": 1.9, "copia": true}'),
+    ]
+    assert [f["latencia_s"] for f in seleccionar(filas, "RUN1")] == [1.5]
+
+
 async def test_el_acuse_admite_un_status_explicito_y_por_defecto_usa_el_mapa():
     import json as _json
 
