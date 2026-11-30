@@ -21,6 +21,7 @@ from src.infrastructure.database.repositories.audit_log_repository import (
     SQLAlchemyAuditLogRepository,
 )
 from src.infrastructure.database.repositories.corrupcion_repository import SQLAlchemyCorrupcionRepository
+from src.infrastructure.database.repositories.lectura_repository import SQLAlchemyLecturaRepository
 from src.infrastructure.database.repositories.trazabilidad_repository import (
     SQLAlchemyTrazabilidadRepository,
 )
@@ -163,7 +164,8 @@ async def verificar_integridad_por_dispositivo(
             detail="desde no puede ser posterior a hasta",
         )
     repositorio = SQLAlchemyTrazabilidadRepository(session)
-    use_case = VerificarIntegridadPorDispositivoYPeriodoUseCase(repositorio)
+    # HU-37 esc. 2: también contrasta las filas de thermal_readings del periodo.
+    use_case = VerificarIntegridadPorDispositivoYPeriodoUseCase(repositorio, SQLAlchemyLecturaRepository(session))
     resultado = await use_case.execute(device_id, desde, hasta)
 
     # HU-37 criterio 3: constancia verificable de la revisión, append-only,
@@ -183,6 +185,11 @@ async def verificar_integridad_por_dispositivo(
             "registros_no_verificables": resultado.total_no_verificables,
             "primer_registro_inconsistente": (
                 str(resultado.primer_registro_inconsistente) if resultado.primer_registro_inconsistente else None
+            ),
+            # HU-37 esc. 2: una fila de thermal_readings sin eslabón no es un
+            # registro de trazabilidad; se declara en su propio campo.
+            "primer_lectura_sin_eslabon": (
+                str(resultado.primer_lectura_sin_eslabon) if resultado.primer_lectura_sin_eslabon else None
             ),
             "hash_ancla": resultado.hash_ancla,
             "usuario_id": str(usuario.id),
@@ -207,10 +214,14 @@ async def verificar_integridad_por_dispositivo(
                 estado=r.estado.value,
                 tipo_discrepancia=r.tipo_discrepancia.value if r.tipo_discrepancia else None,
                 chain_seq=r.chain_seq,
+                lectura_id=r.lectura_id,
+                campos_discrepantes=list(r.campos_discrepantes),
+                origen_id=r.origen_id,
             )
             for r in resultado.registros_del_dispositivo
         ],
         primer_registro_inconsistente=resultado.primer_registro_inconsistente,
+        primer_lectura_sin_eslabon=resultado.primer_lectura_sin_eslabon,
         alcance=resultado.alcance,
         estado=resultado.estado.value,
         total_corruptos=resultado.total_corruptos,

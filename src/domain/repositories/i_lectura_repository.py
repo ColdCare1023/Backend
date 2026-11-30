@@ -68,6 +68,22 @@ class ILecturaRepository(ABC):
         obtener_por_device_y_timestamp cuando el payload la declara."""
         ...
 
+    async def listar_por_device_y_periodo(
+        self, device_id: str, desde: datetime, hasta: datetime
+    ) -> list[LecturaTermica]:
+        """HU-37 esc. 2: TODAS las lecturas del dispositivo (de cualquier
+        origen) con `timestamp` o `timestamp_estimado` en [desde, hasta], sin
+        límite ni filtro, para contrastar cada fila con su eslabón
+        LECTURA_TERMICA. No abstracto: un doble de pruebas que no lo necesite
+        sigue siendo instanciable."""
+        raise NotImplementedError
+
+    async def listar_sincronizadas_con_uptime(self, device_id: str, boot_ids: set[int]) -> list[LecturaTermica]:
+        """HU-37 esc. 2: lecturas `synced` con uptime_ms de esos arranques, las
+        candidatas a ancla del reanclaje, para comprobar `timestamp_estimado`.
+        No abstracto, por la misma razón."""
+        raise NotImplementedError
+
     async def estadisticas_periodo(
         self,
         device_id: str | None,

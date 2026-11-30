@@ -476,8 +476,24 @@ class EstadoRegistroSegmentoResponse(BaseModel):
     # HU-37 esc. 2: el registro alterado se rotula "corrupto" con su ID y
     # timestamp; sin clave HMAC, "no_verificable" (no se da por íntegro).
     estado: Literal["integro", "corrupto", "no_verificable"] = "integro"
-    tipo_discrepancia: Literal["payload_alterado", "enlace_roto", "no_verificable"] | None = None
+    # HU-37 esc. 2: los tres últimos vienen del contraste de thermal_readings
+    # con el payload LECTURA_TERMICA encadenado.
+    tipo_discrepancia: Literal[
+        "payload_alterado",
+        "enlace_roto",
+        "no_verificable",
+        "lectura_difiere_de_cadena",
+        "lectura_ausente",
+        "lectura_sin_eslabon",
+    ] | None = None
     chain_seq: int | None = None
+    # Fila de thermal_readings contrastada (o la propia fila sin eslabón) y
+    # campos encadenados en que difiere del eslabón.
+    lectura_id: UUID | None = None
+    campos_discrepantes: list[str] = Field(default_factory=list)
+    # Tabla a la que pertenece `id`: "eslabon" (traceability_records, el que
+    # se puede aislar) o "lectura" (fila de thermal_readings sin eslabón).
+    origen_id: Literal["eslabon", "lectura"] = "eslabon"
 
 
 class VerificacionSegmentoResponse(BaseModel):
@@ -489,7 +505,9 @@ class VerificacionSegmentoResponse(BaseModel):
     integra: bool
     total_bloques_verificados: int
     registros_del_dispositivo: list[EstadoRegistroSegmentoResponse]
+    # Solo eslabones de traceability_records; una fila sin eslabón va aparte.
     primer_registro_inconsistente: UUID | None = None
+    primer_lectura_sin_eslabon: UUID | None = None
     alcance: str
     # Resultado global: `integra` sigue siendo el booleano de siempre.
     estado: Literal["integra", "corrupta", "no_concluida"] = "integra"
