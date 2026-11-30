@@ -490,6 +490,48 @@ def test_hu38_esc3_la_trazabilidad_declara_el_total_aunque_solo_se_muestren_60()
     assert "/api/trazabilidad/verificar-dispositivo" in texto
 
 
+async def test_hu38_esc3_el_listado_que_cita_el_pdf_cuadra_con_el_total_del_periodo(
+    client, token_admin, token_tecnico, token_farmaceutico, token_auditor, db_session_factory, monkeypatch
+):
+    """HU-38 esc. 3: el listado completo que ofrece el aviso de trazabilidad
+    parcial se acota al mismo período, así que devuelve exactamente el total
+    declarado (no el historial entero del dispositivo)."""
+    _alta(client, token_admin)
+    for minutos in (180, 170, 30, 25, 20, 15, 10):  # los dos primeros, fuera del período
+        respuesta = client.post(
+            "/api/lecturas",
+            json={"device_id": DEVICE, "timestamp": (AHORA - timedelta(minutes=minutos)).isoformat(),
+                  "temperatura_interna": 5.0, "temperatura_ambiental": 21.0, "humedad_ambiental": 50.0,
+                  "apertura_refrigerador": False, "estado_conectividad": "online"},
+            headers=auth_header(token_tecnico),
+        )
+        assert respuesta.status_code == 201, respuesta.text
+    monkeypatch.setattr(exportar_reporte_bpa, "LIMITE_REGISTROS_REPORTE", 3)
+
+    truncamiento = (
+        await _reporte(db_session_factory, AHORA - timedelta(hours=1), AHORA + timedelta(minutes=1))
+    )["truncamiento"]
+    texto = _textos(GeneradorReporteBPAPDF()._seccion_trazabilidad(
+        [{"timestamp": AHORA, "tipo_evento": "LECTURA", "previous_hash": "0" * 64, "hash_actual": "1" * 64}],
+        truncamiento=truncamiento, device_id=DEVICE,
+        fecha_desde=truncamiento["periodo_desde"], fecha_hasta=truncamiento["periodo_hasta"],
+    ))
+    periodo = f"desde={truncamiento['periodo_desde']}&amp;hasta={truncamiento['periodo_hasta']}"
+    assert f"GET /api/trazabilidad?device_id={DEVICE}&amp;{periodo}&amp;limite=1000&amp;offset=0" in texto
+
+    listado = client.get(
+        "/api/trazabilidad",
+        params={"device_id": DEVICE, "desde": truncamiento["periodo_desde"],
+                "hasta": truncamiento["periodo_hasta"], "limite": 1000, "offset": 0},
+        headers=auth_header(token_auditor),
+    )
+    assert listado.status_code == 200, listado.text
+    assert len(listado.json()) == truncamiento["trazabilidad_total"]
+    historial = client.get("/api/trazabilidad", params={"device_id": DEVICE, "limite": 1000},
+                           headers=auth_header(token_auditor))
+    assert len(historial.json()) > truncamiento["trazabilidad_total"]  # el filtro sí acota
+
+
 # ── API: el endpoint entrega los eventos al documento ─────────────────────
 
 

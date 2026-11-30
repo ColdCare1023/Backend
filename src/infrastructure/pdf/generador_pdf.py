@@ -1006,14 +1006,14 @@ class GeneradorReporteBPAPDF:
         if device_id:
             verificacion = (
                 f"GET /api/trazabilidad/verificar-dispositivo?device_id={_texto(device_id)}{periodo} (HU-37), que "
-                f"recomputa todos los eslabones del dispositivo en el período; listado completo, paginado: "
-                f"GET /api/trazabilidad?device_id={_texto(device_id)}&amp;limite=1000&amp;offset=0"
+                f"recomputa todos los eslabones del dispositivo en el período; listado completo del período, "
+                f"paginado: GET /api/trazabilidad?device_id={_texto(device_id)}{periodo}&amp;limite=1000&amp;offset=0"
             )
         else:
             verificacion = (
                 "GET /api/trazabilidad/verificar (todas las cadenas) o, por dispositivo, "
-                f"GET /api/trazabilidad/verificar-dispositivo?device_id=…{periodo} (HU-37); listado completo, "
-                "paginado: GET /api/trazabilidad?limite=1000&amp;offset=0"
+                f"GET /api/trazabilidad/verificar-dispositivo?device_id=…{periodo} (HU-37); listado completo del "
+                f"período, paginado: GET /api/trazabilidad?limite=1000&amp;offset=0{periodo}"
             )
         texto += (
             f" Para la verificación completa: {verificacion}. El veredicto de la sección 2 se calculó sobre la "
