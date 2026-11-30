@@ -1,3 +1,4 @@
+from collections.abc import AsyncIterator
 from datetime import datetime, timedelta, timezone
 from uuid import UUID
 
@@ -445,12 +446,16 @@ class SQLAlchemyLecturaRepository(ILecturaRepository):
         en_rango = func.coalesce(
             func.sum(case((and_(temperatura >= minimo_celsius, temperatura <= maximo_celsius), 1), else_=0)), 0
         )
-        total, con_temperatura, conformes, minima, maxima, promedio = (
+        bajo = func.coalesce(func.sum(case((temperatura < minimo_celsius, 1), else_=0)), 0)
+        sobre = func.coalesce(func.sum(case((temperatura > maximo_celsius, 1), else_=0)), 0)
+        total, con_temperatura, conformes, debajo, encima, minima, maxima, promedio = (
             await self._session.execute(
                 select(
                     func.count(ThermalReadingModel.id),
                     func.count(temperatura),
                     en_rango,
+                    bajo,
+                    sobre,
                     func.min(temperatura),
                     func.max(temperatura),
                     func.avg(temperatura),
@@ -476,12 +481,164 @@ class SQLAlchemyLecturaRepository(ILecturaRepository):
             "total_lecturas": int(total),
             "lecturas_con_temperatura": int(con_temperatura),
             "lecturas_en_rango": int(conformes),
+            # HU-38: lecturas fuera de 2-8 °C, por debajo y por encima.
+            "lecturas_bajo_rango": int(debajo),
+            "lecturas_sobre_rango": int(encima),
             "temp_minima": minima,
             "temp_maxima": maxima,
             "temp_promedio": float(promedio) if promedio is not None else None,
             "por_nivel": por_nivel,
             "lecturas_sin_hora": int(sin_hora or 0),
         }
+
+    async def estadisticas_por_equipo(
+        self,
+        device_id: str | None,
+        desde: datetime,
+        hasta: datetime,
+        minimo_celsius: float,
+        maximo_celsius: float,
+    ) -> list[dict]:
+        """HU-38: los agregados de `estadisticas_periodo`, uno por equipo, en
+        una sola consulta GROUP BY sobre el periodo completo."""
+        temperatura = _T.temperatura_interna
+        stmt = (
+            select(
+                _T.device_id,
+                func.count(_T.id),
+                func.count(temperatura),
+                func.coalesce(
+                    func.sum(case((and_(temperatura >= minimo_celsius, temperatura <= maximo_celsius), 1), else_=0)),
+                    0,
+                ),
+                func.coalesce(func.sum(case((temperatura < minimo_celsius, 1), else_=0)), 0),
+                func.coalesce(func.sum(case((temperatura > maximo_celsius, 1), else_=0)), 0),
+                func.min(temperatura),
+                func.max(temperatura),
+                func.avg(temperatura),
+                func.min(_HORA_CAPTURA),
+                func.max(_HORA_CAPTURA),
+            )
+            .where(*self._filtro_captura(device_id, desde, hasta), _CON_HORA)
+            .group_by(_T.device_id)
+            .order_by(_T.device_id)
+        )
+        return [
+            {
+                "device_id": dispositivo,
+                "total_lecturas": int(total),
+                "lecturas_con_temperatura": int(con_temperatura),
+                "lecturas_en_rango": int(conformes),
+                "lecturas_bajo_rango": int(debajo),
+                "lecturas_sobre_rango": int(encima),
+                "temp_minima": _real(minima),
+                "temp_maxima": _real(maxima),
+                "temp_promedio": _real(promedio),
+                "primera_lectura_en": _como_utc(primera),
+                "ultima_lectura_en": _como_utc(ultima),
+            }
+            for dispositivo, total, con_temperatura, conformes, debajo, encima, minima, maxima, promedio, primera, ultima
+            in (await self._session.execute(stmt)).all()
+        ]
+
+    async def tiempo_en_rango(
+        self,
+        device_id: str,
+        desde: datetime,
+        hasta: datetime,
+        minimo_celsius: float,
+        maximo_celsius: float,
+        cobertura_maxima_segundos: int,
+    ) -> dict:
+        """HU-38: tiempo del periodo dentro y fuera de 2-8 °C de un equipo,
+        ponderado por duración y calculado en la base de datos (LEAD) sobre
+        TODAS las lecturas del nodo. Cada lectura cubre hasta la siguiente,
+        como mucho `cobertura_maxima_segundos` (el umbral de silencio de
+        SIN_DATOS) y nunca más allá de `hasta`. Lo no cubierto, o cubierto por
+        una lectura sin temperatura interna, es «sin datos» (lo calcula el
+        llamador: periodo - en rango - fuera)."""
+        epoca = self._epoca(_HORA_CAPTURA)
+        serie = (
+            select(
+                epoca.label("t"),
+                func.lead(epoca).over(order_by=(_HORA_CAPTURA, _T.seq_no, _T.id)).label("sig"),
+                _T.temperatura_interna.label("temp"),
+            )
+            .where(*self._en_periodo(device_id, desde, hasta), _T.origen == ORIGEN_DISPOSITIVO, _CON_HORA)
+            .subquery()
+        )
+        fin = _como_utc(hasta).timestamp()
+        tope = serie.c.t + cobertura_maxima_segundos
+        hasta_siguiente = case((and_(serie.c.sig.is_not(None), serie.c.sig < tope), serie.c.sig), else_=tope)
+        final = case((hasta_siguiente > fin, fin), else_=hasta_siguiente)
+        duracion = case((final > serie.c.t, final - serie.c.t), else_=0)
+        dentro = and_(serie.c.temp >= minimo_celsius, serie.c.temp <= maximo_celsius)
+        fuera = or_(serie.c.temp < minimo_celsius, serie.c.temp > maximo_celsius)
+        en_rango, fuera_rango = (
+            await self._session.execute(
+                select(
+                    func.coalesce(func.sum(case((dentro, duracion), else_=0)), 0),
+                    func.coalesce(func.sum(case((fuera, duracion), else_=0)), 0),
+                )
+            )
+        ).one()
+        return {"en_rango_segundos": float(en_rango or 0), "fuera_segundos": float(fuera_rango or 0)}
+
+    async def serie_reporte(
+        self, device_id: str | None, desde: datetime, hasta: datetime, bucket_segundos: int
+    ) -> list[dict]:
+        """HU-38: curva del reporte, un punto por equipo e intervalo (alineado
+        a múltiplos de `bucket_segundos`): media, mínimo y máximo de la
+        temperatura interna y lecturas fuera de rango, sobre todo el periodo."""
+        indice = self._indice_bucket(bucket_segundos).label("indice")
+        temperatura = _T.temperatura_interna
+        stmt = (
+            select(
+                _T.device_id,
+                indice,
+                func.count(_T.id),
+                func.count(temperatura),
+                func.avg(temperatura),
+                func.min(temperatura),
+                func.max(temperatura),
+                func.coalesce(func.sum(case((_FUERA_DE_RANGO, 1), else_=0)), 0),
+            )
+            .where(*self._filtro_captura(device_id, desde, hasta), _T.origen == ORIGEN_DISPOSITIVO, _CON_HORA)
+            .group_by(_T.device_id, indice)
+            .order_by(_T.device_id, indice)
+        )
+        return [
+            {
+                "device_id": dispositivo,
+                "inicio": datetime.fromtimestamp(int(i) * bucket_segundos, tz=timezone.utc),
+                "lecturas": int(n),
+                "lecturas_con_temperatura": int(con_temperatura),
+                "media": _real(media),
+                "minimo": _real(minimo),
+                "maximo": _real(maximo),
+                "fuera_de_rango": int(fuera or 0),
+            }
+            for dispositivo, i, n, con_temperatura, media, minimo, maximo, fuera
+            in (await self._session.execute(stmt)).all()
+        ]
+
+    async def iterar_periodo(
+        self, device_id: str | None, desde: datetime, hasta: datetime, lote: int = 1000
+    ) -> AsyncIterator[LecturaTermica]:
+        """HU-38: TODAS las lecturas del periodo (mismo criterio de captura
+        que el resumen), en orden cronológico, con un cursor del servidor en
+        lotes de `lote` filas: el CSV completo se escribe sin cargar el
+        periodo en memoria."""
+        stmt = (
+            select(_T)
+            .where(*self._filtro_captura(device_id, desde, hasta))
+            .order_by(_HORA_CAPTURA, _T.device_id, _T.seq_no.nulls_first(), _T.id)
+            .execution_options(yield_per=lote)
+        )
+        resultado = await self._session.stream_scalars(stmt)
+        async for modelo in resultado:
+            yield _to_entity(modelo)
+            self._session.expunge(modelo)
 
     # ── HU-31 / HU-36: serie agregada ─────────────────────────────────────
 

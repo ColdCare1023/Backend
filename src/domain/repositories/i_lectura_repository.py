@@ -1,4 +1,5 @@
 from abc import ABC, abstractmethod
+from collections.abc import AsyncIterator
 from datetime import datetime
 from uuid import UUID
 
@@ -97,6 +98,40 @@ class ILecturaRepository(ABC):
         y lecturas por riesgo efectivo. None si el repositorio no lo soporta
         (el llamador calcula sobre las lecturas que ya tiene)."""
         return None
+
+    # ── HU-38: resumen completo del reporte (agregados SQL, sin tope) ─────
+    # No abstractos: None significa «no soportado» y el reporte lo declara.
+
+    async def estadisticas_por_equipo(
+        self, device_id: str | None, desde: datetime, hasta: datetime, minimo_celsius: float, maximo_celsius: float
+    ) -> list[dict] | None:
+        """Los agregados de `estadisticas_periodo`, uno por equipo."""
+        return None
+
+    async def tiempo_en_rango(
+        self,
+        device_id: str,
+        desde: datetime,
+        hasta: datetime,
+        minimo_celsius: float,
+        maximo_celsius: float,
+        cobertura_maxima_segundos: int,
+    ) -> dict | None:
+        """Segundos dentro y fuera del rango (`en_rango_segundos`,
+        `fuera_segundos`), ponderados por la duración de cada lectura."""
+        return None
+
+    async def serie_reporte(
+        self, device_id: str | None, desde: datetime, hasta: datetime, bucket_segundos: int
+    ) -> list[dict] | None:
+        """Media, mínimo y máximo por equipo e intervalo del periodo."""
+        return None
+
+    def iterar_periodo(
+        self, device_id: str | None, desde: datetime, hasta: datetime, lote: int = 1000
+    ) -> AsyncIterator[LecturaTermica]:
+        """Todas las lecturas del periodo en orden cronológico, por lotes."""
+        raise NotImplementedError
 
     # ── HU-31 / HU-36: serie agregada ─────────────────────────────────────
     # No abstractos: una implementación que no los necesite (p. ej. un doble

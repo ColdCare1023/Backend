@@ -330,6 +330,18 @@ class SQLAlchemyAlertaRepository(IAlertaRepository):
         )
         return {str(nivel): int(cantidad) for nivel, cantidad in (await self._session.execute(stmt)).all()}
 
+    async def contar_por_estado(
+        self, device_id: str | None, desde: datetime | None, hasta: datetime | None
+    ) -> dict[str, int]:
+        """HU-38: episodios del periodo por estado (pendiente, reconocida,
+        atendida), con el mismo anclaje que `contar_por_nivel`."""
+        stmt = (
+            self._con_lectura_inicial(select(ThermalAlertModel.estado, func.count(ThermalAlertModel.id)))
+            .where(*self._filtros_periodo(device_id, desde, hasta))
+            .group_by(ThermalAlertModel.estado)
+        )
+        return {str(estado): int(cantidad) for estado, cantidad in (await self._session.execute(stmt)).all()}
+
     async def _con_captura(self, stmt) -> list[AlertaTermica]:
         """Entidades con `capturada_en` (hora de captura de la lectura inicial)."""
         alertas = []

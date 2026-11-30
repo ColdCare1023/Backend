@@ -596,6 +596,96 @@ class DispositivoReporteBPAResponse(BaseModel):
     ubicacion: UbicacionPeriodoResponse | None = None
 
 
+class TiempoReporteResponse(BaseModel):
+    """HU-38: tiempo del periodo dentro y fuera de 2-8 °C y sin datos."""
+
+    desde: datetime
+    hasta: datetime
+    en_rango_segundos: float
+    fuera_segundos: float
+    sin_datos_segundos: float
+
+
+class EquipoResumenReporteResponse(BaseModel):
+    device_id: str
+    total_lecturas: int
+    lecturas_con_temperatura: int
+    lecturas_en_rango: int
+    lecturas_bajo_rango: int
+    lecturas_sobre_rango: int
+    temp_minima: float | None = None
+    temp_maxima: float | None = None
+    temp_promedio: float | None = None
+    primera_lectura_en: datetime | None = None
+    ultima_lectura_en: datetime | None = None
+    tiempo: TiempoReporteResponse | None = None
+
+
+class PuntoSerieReporteResponse(BaseModel):
+    device_id: str
+    inicio: datetime
+    lecturas: int
+    lecturas_con_temperatura: int
+    media: float | None = None
+    minimo: float | None = None
+    maximo: float | None = None
+    fuera_de_rango: int = 0
+
+
+class SerieReporteResponse(BaseModel):
+    desde: datetime
+    hasta: datetime
+    intervalo_segundos: int
+    puntos: list[PuntoSerieReporteResponse] = []
+
+
+class BrechasReporteResponse(BaseModel):
+    total: int
+    segundos: float
+    abiertas: int = 0
+
+
+class VerificacionReporteResponse(BaseModel):
+    realizada_en: str
+    resultado: str
+    device_id: str | None = None
+    desde: str | None = None
+    hasta: str | None = None
+    total_bloques_verificados: int | None = None
+
+
+class ResumenReporteBPAResponse(BaseModel):
+    """HU-38: cifras del periodo COMPLETO (agregados SQL), independientes del
+    tope de filas de los listados `lecturas`, `alertas` y
+    `registros_trazabilidad`."""
+
+    completo: bool = True
+    total_lecturas: int
+    lecturas_con_temperatura: int
+    lecturas_en_rango: int
+    lecturas_fuera_rango: int
+    lecturas_bajo_rango: int
+    lecturas_sobre_rango: int
+    lecturas_sin_hora: int = 0
+    porcentaje_en_rango: float
+    temp_minima: float | None = None
+    temp_maxima: float | None = None
+    temp_promedio: float | None = None
+    por_nivel: dict[str, int] = {}
+    total_alertas: int
+    alertas_por_nivel: dict[str, int] = {}
+    alertas_por_estado: dict[str, int] = {}
+    total_registros_trazabilidad: int
+    ultima_verificacion: VerificacionReporteResponse | None = None
+    # None: la fuente no está disponible (no es cero).
+    acciones_correctivas: int | None = None
+    incidentes: int | None = None
+    brechas: BrechasReporteResponse | None = None
+    tiempo: TiempoReporteResponse
+    por_equipo: list[EquipoResumenReporteResponse] = []
+    serie: SerieReporteResponse
+
+
 class ReporteBPAResponse(BaseModel):
     device_id: str | None
     fecha_desde: datetime
@@ -614,6 +704,11 @@ class ReporteBPAResponse(BaseModel):
     limite_por_coleccion: int | None = None
     # HU-51 esc. 4 (aditivo): un elemento por equipo registrado del reporte.
     dispositivos: list[DispositivoReporteBPAResponse] = []
+    # HU-38 (aditivo): resumen del periodo completo. `resumen_completo` es
+    # True cuando todas sus cifras cubren el periodo entero; las banderas
+    # `*_truncadas` se refieren SOLO a los listados por fila de arriba.
+    resumen: ResumenReporteBPAResponse | None = None
+    resumen_completo: bool = False
 
 
 class DispositivoResponse(BaseModel):

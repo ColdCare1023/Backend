@@ -387,12 +387,23 @@ class GeneradorReporteBPAPDF:
             )
         )
         bloques = [Paragraph("1. Resumen del período", e["seccion"]), self._tarjetas_kpi(est), Spacer(1, 8), tabla]
+        if "lecturas_fuera_rango" in est:
+            # HU-38: lecturas fuera de 2-8 °C del periodo completo.
+            bloques += [
+                Spacer(1, 4),
+                Paragraph(
+                    f"Lecturas fuera de 2–8 °C: <b>{_miles(est['lecturas_fuera_rango'])}</b> "
+                    f"({_miles(est.get('lecturas_bajo_rango', 0))} por debajo de 2 °C y "
+                    f"{_miles(est.get('lecturas_sobre_rango', 0))} por encima de 8 °C).",
+                    e["cuerpo"],
+                ),
+            ]
         if est.get("fuente") == "periodo_completo":
             # HU-38 esc. 3: las cifras no dependen del tope de las tablas de detalle.
             bloques += [
                 Spacer(1, 4),
                 Paragraph(
-                    f"Cifras calculadas sobre la totalidad del período ({est['total_lecturas']} lecturas y "
+                    f"Cifras calculadas sobre la totalidad del período ({_miles(est['total_lecturas'])} lecturas y "
                     f"{est.get('episodios_criticos', 0)} episodio(s) de excursión crítica), con independencia del "
                     "tope de filas de las tablas de detalle.",
                     e["nota"],
@@ -548,22 +559,21 @@ class GeneradorReporteBPAPDF:
         ]
 
         detalle = (
-            f"El detalle de este reporte está <b>INCOMPLETO</b>. El período solicitado contiene más "
-            f"{' y más '.join(recortadas)} de los que admite un solo documento "
-            f"(tope de <b>{limite:,}</b> registros por categoría). "
-            "El resumen de la sección 1 y el conteo de excursiones críticas sí cubren el período completo, "
-            "todas las excursiones críticas se listan en la sección 5 y todos los eventos operativos "
-            "(incidentes, fallas de sensor, buffer saturado y brechas) en la sección 6. Para obtener el detalle completo, "
-            "divida el período en rangos más cortos y conserve todos los reportes parciales como un único legajo."
+            f"La tabla de {' y la de '.join(recortadas)} de este reporte está <b>INCOMPLETA</b>: el período "
+            f"contiene más registros de los que admite un solo documento (tope de <b>{limite:,}</b> por "
+            "categoría). El resumen de la sección 1 y el conteo de excursiones críticas sí cubren el período "
+            "completo, todas las excursiones críticas se listan en la sección 5 y todos los eventos operativos "
+            "(incidentes, fallas de sensor, buffer saturado y brechas) en la sección 6. Para obtener el detalle "
+            "completo, divida el período en rangos más cortos."
         ).replace(",", ".")
-        if truncamiento.get("trazabilidad_truncada"):
+        if truncamiento.get("trazabilidad_truncada") and truncamiento.get("trazabilidad_total"):
             detalle += (
                 f" La cadena de trazabilidad tiene <b>{_miles(truncamiento.get('trazabilidad_total'))}</b> eslabones "
                 "en el período: la sección 7 indica cómo obtener su verificación completa."
             )
 
         contenido = [
-            [Paragraph("<b>⚠ Reporte parcial: faltan registros del período en el detalle</b>", e["cuerpo"])],
+            [Paragraph("<b>Reporte parcial: faltan registros del período en el detalle</b>", e["cuerpo"])],
             [Paragraph(detalle, e["cuerpo"])],
         ]
         tabla = Table(contenido, colWidths=[172 * mm])
@@ -583,9 +593,44 @@ class GeneradorReporteBPAPDF:
         )
         return [tabla]
 
-    def _seccion_lecturas(self, lecturas: list[dict]) -> list:
+    def _seccion_resumen_diario(self, dias: list[dict] | None) -> list:
+        """HU-38: serie del periodo por día (UTC), agregada en SQL sobre TODAS
+        las lecturas. Con varios equipos, un renglón por día y equipo."""
+        if not dias:
+            return []
+        e = self._estilos
+        varios = len({d.get("device_id") for d in dias}) > 1
+        encabezado = ["Día (UTC)", *(["Dispositivo"] if varios else []), "Lecturas", "Mín", "Máx", "Media",
+                      "Fuera de 2–8 °C"]
+        filas = [
+            [
+                str(d.get("dia")),
+                *([str(d.get("device_id") or "—")] if varios else []),
+                _miles(d.get("lecturas", 0)),
+                _fmt_num(d.get("minimo"), " °C"),
+                _fmt_num(d.get("maximo"), " °C"),
+                _fmt_num(d.get("media"), " °C"),
+                _miles(d.get("fuera_de_rango", 0)),
+            ]
+            for d in dias
+        ]
+        anchos = [26 * mm, *([34 * mm] if varios else []), 22 * mm, 20 * mm, 20 * mm, 20 * mm, 28 * mm]
+        bloques = [Paragraph("<b>Resumen diario del período</b>", e["cuerpo"]), Spacer(1, 3)]
+        bloques += self._tablas_paginadas(encabezado, filas, anchos, [("ALIGN", (1, 1), (-1, -1), "CENTER")])
+        bloques += [
+            Spacer(1, 4),
+            Paragraph("Cada día agrega todas las lecturas del período, no la muestra de la tabla siguiente.", e["nota"]),
+            Spacer(1, 8),
+        ]
+        return bloques
+
+    def _seccion_lecturas(
+        self, lecturas: list[dict], total: int | None = None, resumen_diario: list[dict] | None = None
+    ) -> list:
         e = self._estilos
         bloques = [Paragraph("4. Registro histórico de lecturas térmicas", e["seccion"])]
+        bloques += self._seccion_resumen_diario(resumen_diario)
+        total = len(lecturas) if total is None else max(total, len(lecturas))
         if not lecturas:
             bloques.append(Paragraph("No se registraron lecturas en el período seleccionado.", e["cuerpo"]))
             return bloques
@@ -630,13 +675,14 @@ class GeneradorReporteBPAPDF:
         tabla.setStyle(estilo)
         bloques.append(tabla)
 
-        if len(lecturas) > MAX_FILAS_LECTURAS:
+        if total > len(mostradas):
             bloques.append(Spacer(1, 4))
             bloques.append(
                 Paragraph(
-                    f"Se muestran las {MAX_FILAS_LECTURAS} lecturas más recientes de un total de "
-                    f"{len(lecturas)} en el período. Las estadísticas de la sección 1 se calcularon "
-                    "sobre la totalidad de los registros, no sobre esta muestra.",
+                    f"Se muestran las {len(mostradas)} lecturas más recientes de un total de "
+                    f"{_miles(total)} en el período. Las estadísticas de la sección 1 y el resumen diario se "
+                    "calcularon sobre la totalidad de los registros, no sobre esta muestra. El detalle completo "
+                    "está en el CSV del reporte.",
                     e["nota"],
                 )
             )
@@ -1025,10 +1071,7 @@ class GeneradorReporteBPAPDF:
         mostrados = min(MAX_FILAS_TRAZABILIDAD, len(registros))
         texto = f"Se listan los {mostrados} eslabones más recientes de un total de {_miles(total)} en el período."
         if recortada:
-            texto += (
-                f" La consulta de este documento se recortó a {_miles(truncamiento.get('limite_por_coleccion', 0))} "
-                "eslabones; el total proviene de un conteo del período completo."
-            )
+            texto += " El total proviene de un conteo del período completo."
         periodo = f"&amp;desde={_texto(fecha_desde)}&amp;hasta={_texto(fecha_hasta)}" if fecha_desde and fecha_hasta else ""
         if device_id:
             verificacion = (
@@ -1117,6 +1160,7 @@ class GeneradorReporteBPAPDF:
         acciones: list[dict] | None = None,
         equipos: list[dict] | None = None,
         eventos_operativos: dict | None = None,
+        resumen_diario: list[dict] | None = None,
     ) -> bytes:
         self._generado_en = datetime.now(tz=timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
 
@@ -1150,7 +1194,9 @@ class GeneradorReporteBPAPDF:
         historia += [KeepTogether(self._seccion_integridad(veredicto_integridad))]
         historia += self._seccion_checklist(checklists)
         historia.append(PageBreak())
-        historia += self._seccion_lecturas(lecturas)
+        historia += self._seccion_lecturas(
+            lecturas, total=estadisticas.get("total_lecturas"), resumen_diario=resumen_diario
+        )
         historia.append(PageBreak())
         historia += self._seccion_alertas(alertas)
         historia += self._seccion_acciones(acciones or [])
