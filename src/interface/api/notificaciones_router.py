@@ -194,6 +194,11 @@ async def _vincular(session, datos: dict) -> dict | None:
     )
     if not filas:
         return None
+    # EMAIL_DESTINOS_COPIA: el rebote de una copia queda auditado, pero no
+    # devuelve a pendiente el aviso del principal, que sí se entregó (si no,
+    # el reintento le reenviaría el correo al responsable).
+    if filas[0].get("copia"):
+        return None
     return {"alerta_id": _uuid(filas[0].get("alerta_id")), "incidente_id": _uuid(filas[0].get("incidente_id"))}
 
 
