@@ -22,6 +22,8 @@ ENTREGABLES = [
 AFIRMACIONES_OBSOLETAS = [
     r"producción\s+(se\s+)?construye\s+con\s+Railpack",
     r"tampoco\s+(se\s+)?aplic\w*\s+`?railway\.json",
+    # Con el panel en Railpack, Railway aplicaba igual `railway.json` (log de build).
+    r"dependía\s+de\s+lo\s+que\s+se\s+escribiera\s+a\s+mano\s+en\s+el\s+panel",
 ]
 
 
