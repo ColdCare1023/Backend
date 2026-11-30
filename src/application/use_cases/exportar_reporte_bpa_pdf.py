@@ -172,9 +172,10 @@ class ExportarReporteBPAPDFUseCase:
         self, alertas: list, device_id: str | None, desde: datetime, hasta: datetime
     ) -> list[dict]:
         """HU-38 esc. 1 y 3: acciones de TODAS las alertas incluidas, no solo de
-        las que caben en la tabla recortada: las del periodo con una consulta
-        propia sin tope y, aparte, las de las alertas listadas que ese filtro
-        no cubre (críticas recuperadas por el instante de captura)."""
+        las que caben en la tabla recortada, con una consulta propia sin tope.
+        Se ancla, como el listado y las críticas recuperadas, en la hora de
+        captura de la lectura inicial: cubre todas las alertas listadas y no
+        hace falta consultarlas aparte."""
         if self._accion_repository is None:
             return []
         por_alerta = {a.id: a for a in alertas}
@@ -183,12 +184,8 @@ class ExportarReporteBPAPDFUseCase:
             pendientes = list(por_alerta)
             pares: list[tuple] = []
         else:
-            desde_utc, hasta_utc = _como_utc(desde), _como_utc(hasta)
-            pendientes = [
-                a.id for a in alertas
-                if a.created_at is None or not desde_utc <= _como_utc(a.created_at) <= hasta_utc
-            ]
             pares = list(del_periodo)
+            pendientes = []
         if pendientes:
             vistas = {accion.id for accion, _ in pares}
             pares += [
@@ -407,8 +404,10 @@ class ExportarReporteBPAPDFUseCase:
             self._lectura_repository.listar,
             device_id=device_id, desde=fecha_desde, hasta=fecha_hasta,
         )
+        # HU-38 esc. 3: el listado se ancla en la hora de captura, igual que
+        # el conteo por nivel y las acciones correctivas.
         alertas, alertas_truncadas = await listar_detectando_truncamiento(
-            self._alerta_repository.listar,
+            self._alerta_repository.listar_del_periodo,
             device_id=device_id, desde=fecha_desde, hasta=fecha_hasta,
         )
         trazabilidad, trazabilidad_truncada = await listar_detectando_truncamiento(
@@ -442,9 +441,14 @@ class ExportarReporteBPAPDFUseCase:
             criticas = await self._alerta_repository.listar_por_nivel(
                 "excursion_critica", device_id, fecha_desde, fecha_hasta
             )
+            # Misma ancla que el listado sin recorte: captura, luego llegada.
+            minimo = datetime.min.replace(tzinfo=timezone.utc)
             alertas = sorted(
                 [*alertas, *(a for a in criticas if a.id not in vistas)],
-                key=lambda a: _como_utc(a.created_at) if a.created_at else datetime.min.replace(tzinfo=timezone.utc),
+                key=lambda a: (
+                    _como_utc(a.capturada_en or a.created_at) if (a.capturada_en or a.created_at) else minimo,
+                    _como_utc(a.created_at) if a.created_at else minimo,
+                ),
                 reverse=True,
             )
         estadisticas = await self._estadisticas(device_id, fecha_desde, fecha_hasta, lecturas, alertas)
@@ -499,6 +503,8 @@ class ExportarReporteBPAPDFUseCase:
                 alertas=[
                     {
                         "created_at": a.created_at,
+                        # HU-38 esc. 3: la apertura del episodio es su captura.
+                        "capturada_en": a.capturada_en,
                         "device_id": a.device_id,
                         "nivel_riesgo": a.nivel_riesgo.value if a.nivel_riesgo is not None else None,
                         "mensaje": a.mensaje,

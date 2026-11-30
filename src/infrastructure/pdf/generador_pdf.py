@@ -663,7 +663,10 @@ class GeneradorReporteBPAPDF:
         for alerta in en_orden:
             filas.append(
                 [
-                    _fmt_dt(alerta.get("created_at")),
+                    # HU-38 esc. 3: la apertura es la captura de la lectura
+                    # inicial (lo que ancla la alerta en el periodo), no la
+                    # llegada al backend (`created_at`), que puede ser posterior.
+                    _fmt_dt(alerta.get("capturada_en") or alerta.get("created_at")),
                     str(alerta.get("device_id") or "—"),
                     _ETIQUETA_RIESGO.get(alerta.get("nivel_riesgo"), str(alerta.get("nivel_riesgo"))),
                     Paragraph(_texto(alerta.get("mensaje")), e["celda"]),
@@ -728,6 +731,20 @@ class GeneradorReporteBPAPDF:
             celda_ubicacion = (
                 f"{_texto(inicio)} → {_texto(ubicacion)}" if inicio != ubicacion else _texto(ubicacion)
             )
+            sin_registro = d.get("sin_registro_hasta")
+            tras_baja = d.get("sin_registro_desde")
+            if d.get("sin_registro_todo_el_periodo"):
+                # Alta posterior o baja anterior al período: no estaba en servicio.
+                celda_ubicacion = (
+                    f"Sin registro (alta del equipo el {_fmt_dt(sin_registro)})"
+                    if sin_registro
+                    else f"Sin registro (baja del equipo el {_fmt_dt(tras_baja)})"
+                )
+            else:
+                if sin_registro:
+                    celda_ubicacion = f"Sin registro hasta el alta ({_fmt_dt(sin_registro)}); luego {celda_ubicacion}"
+                if tras_baja:
+                    celda_ubicacion = f"{celda_ubicacion}. Sin registro desde la baja ({_fmt_dt(tras_baja)})"
             fecha = d.get("fecha_instalacion_periodo", d.get("fecha_instalacion"))
             instalador = d.get("instalado_por_nombre")
             filas.append(
@@ -755,7 +772,7 @@ class GeneradorReporteBPAPDF:
                         e["nota"],
                     )
                 )
-            if d.get("cambios_posteriores_al_periodo"):
+            if d.get("cambios_posteriores_al_periodo") and not d.get("sin_registro_todo_el_periodo"):
                 bloques.append(
                     Paragraph(
                         f"{_texto(d.get('id'))}: la instalación cambió después del período "

@@ -22,8 +22,9 @@ class IAccionCorrectivaRepository(ABC):
         self, device_id: str | None, desde: datetime | None, hasta: datetime | None
     ) -> list[tuple[AccionCorrectiva, str]] | None:
         """HU-38 esc. 3: acciones de TODAS las alertas del periodo (mismo filtro
-        que `IAlertaRepository.listar`: `created_at` de la alerta), sin tope, con
-        el `device_id` de su alerta. None si el repositorio no lo soporta."""
+        que `IAlertaRepository.listar_del_periodo`: hora de captura de la
+        lectura inicial de la alerta), sin tope, con el `device_id` de su
+        alerta. None si el repositorio no lo soporta."""
         return None
 
     @abstractmethod

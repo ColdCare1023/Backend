@@ -362,6 +362,9 @@ class AlertaResponse(BaseModel):
     # HU-20 esc. 3: alerta preventiva abierta que ya volvió a Normal y espera
     # completar la ventana de normalización para resolverse (None = no).
     normalizacion_desde: datetime | None = None
+    # Aditivo (HU-38 esc. 3): hora de captura de la lectura inicial, la que
+    # ancla la alerta en el periodo del reporte BPA. Solo en ese reporte.
+    capturada_en: datetime | None = None
 
 
 class AccionCorrectivaCreateRequest(_PeticionEstricta):
@@ -562,6 +565,14 @@ class UbicacionPeriodoResponse(BaseModel):
     cambios_ubicacion: list[CambioUbicacionReporteResponse] = []
     cambios_historial_total: int = 0
     cambios_posteriores_al_periodo: int = 0
+    # Aditivo: alta del equipo cuando cae después del inicio del periodo. Hasta
+    # ese instante el periodo no tiene registro del equipo y no se le atribuye
+    # ubicación (si el alta es posterior al fin, ninguna). None: ya existía.
+    sin_registro_hasta: datetime | None = None
+    # Aditivo (HU-43): baja del equipo cuando cae antes del fin del periodo.
+    # Desde ese instante no se le atribuye ubicación (si la baja es anterior
+    # al inicio, ninguna). None: seguía en servicio al cierre.
+    sin_registro_desde: datetime | None = None
 
 
 class DispositivoReporteBPAResponse(BaseModel):

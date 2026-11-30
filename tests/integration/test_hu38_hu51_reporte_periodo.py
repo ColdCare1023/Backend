@@ -9,7 +9,7 @@ periodo reconstruida del historial, referencia al historial e instalador."""
 from datetime import datetime, timedelta, timezone
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import select, update
 
 from src.application.use_cases import exportar_reporte_bpa, exportar_reporte_bpa_pdf
 from src.application.use_cases.exportar_reporte_bpa_pdf import ExportarReporteBPAPDFUseCase
@@ -17,7 +17,12 @@ from src.application.use_cases.verificar_integridad_registro import (
     ProteccionDegradacion,
     VerificarIntegridadRegistroUseCase,
 )
-from src.infrastructure.database.models import CorrectiveActionModel, ThermalAlertModel, ThermalReadingModel
+from src.infrastructure.database.models import (
+    CorrectiveActionModel,
+    DeviceModel,
+    ThermalAlertModel,
+    ThermalReadingModel,
+)
 from src.infrastructure.database.repositories.accion_correctiva_repository import (
     SQLAlchemyAccionCorrectivaRepository,
 )
@@ -184,6 +189,45 @@ async def test_ninguna_excursion_critica_se_omite_si_las_alertas_se_recortan(
     assert datos["estadisticas"]["episodios_por_nivel"]["riesgo_preventivo"] == 3
 
 
+async def test_con_recorte_las_criticas_recuperadas_se_ordenan_por_captura(
+    client, token_tecnico, token_farmaceutico, db_session_factory, monkeypatch
+):
+    """HU-38 esc. 3: el listado recortado y las críticas recuperadas se
+    ordenan con la misma ancla que sin recorte (captura), no por llegada."""
+    async with db_session_factory() as session:
+        temprana = ThermalReadingModel(
+            device_id=DEVICE, timestamp=AHORA - timedelta(minutes=90), temperatura_interna=9.5,
+            estado_conectividad="online", apertura_refrigerador=False, riesgo_efectivo="excursion_critica",
+        )
+        tardia = ThermalReadingModel(
+            device_id=DEVICE, timestamp=AHORA - timedelta(minutes=20), temperatura_interna=8.5,
+            estado_conectividad="online", apertura_refrigerador=False, riesgo_efectivo="riesgo_preventivo",
+        )
+        session.add_all([temprana, tardia])
+        await session.flush()
+        for mensaje, nivel, lectura, creada in (
+            ("p1", "riesgo_preventivo", tardia, AHORA - timedelta(minutes=20)),
+            ("p2", "riesgo_preventivo", tardia, AHORA - timedelta(minutes=19)),
+            ("c1", "excursion_critica", temprana, AHORA + timedelta(minutes=30)),  # llegó tarde
+            ("p3", "riesgo_preventivo", temprana, AHORA - timedelta(minutes=85)),
+        ):
+            alerta = ThermalAlertModel(
+                reading_id=lectura.id, device_id=DEVICE, nivel_riesgo=nivel, mensaje=mensaje,
+                lectura_inicial_id=lectura.id, lectura_mas_reciente_id=lectura.id, created_at=creada,
+            )
+            session.add(alerta)
+            await session.flush()
+            alerta.episodio_abierto = None
+            await session.flush()
+        await session.commit()
+    monkeypatch.setattr(exportar_reporte_bpa, "LIMITE_REGISTROS_REPORTE", 2)
+
+    datos = await _reporte(db_session_factory, AHORA - timedelta(hours=2), AHORA + timedelta(minutes=1))
+
+    assert datos["truncamiento"]["alertas_truncadas"] is True
+    assert [a["mensaje"] for a in datos["alertas"]] == ["p2", "p1", "c1"]
+
+
 async def test_las_acciones_de_todas_las_alertas_del_periodo_se_incluyen_aunque_se_recorten(
     client, token_tecnico, token_farmaceutico, db_session_factory, monkeypatch
 ):
@@ -200,11 +244,20 @@ async def test_las_acciones_de_todas_las_alertas_del_periodo_se_incluyen_aunque_
     alertas.append(("riesgo_preventivo", AHORA - timedelta(hours=5)))  # fuera del periodo
     async with db_session_factory() as session:
         lectura = (await session.execute(select(ThermalReadingModel).limit(1))).scalar_one()
+        # La alerta de fuera del periodo nace de una lectura capturada fuera:
+        # el periodo se ancla en la captura de la lectura inicial.
+        lectura_fuera = ThermalReadingModel(
+            device_id=DEVICE, timestamp=AHORA - timedelta(hours=5), temperatura_interna=8.5,
+            estado_conectividad="online", apertura_refrigerador=False, riesgo_efectivo="riesgo_preventivo",
+        )
+        session.add(lectura_fuera)
+        await session.flush()
         usuario = await SQLAlchemyUsuarioRepository(session).obtener_por_email("farmaceutico@farmacia.example.org")
         for i, (nivel, creada) in enumerate(alertas):
+            origen = lectura if i < esperadas else lectura_fuera
             alerta = ThermalAlertModel(
-                reading_id=lectura.id, device_id=DEVICE, nivel_riesgo=nivel, mensaje=f"{nivel}-{i}",
-                lectura_inicial_id=lectura.id, lectura_mas_reciente_id=lectura.id, created_at=creada,
+                reading_id=origen.id, device_id=DEVICE, nivel_riesgo=nivel, mensaje=f"{nivel}-{i}",
+                lectura_inicial_id=origen.id, lectura_mas_reciente_id=origen.id, created_at=creada,
             )
             session.add(alerta)
             await session.flush()
@@ -225,6 +278,172 @@ async def test_las_acciones_de_todas_las_alertas_del_periodo_se_incluyen_aunque_
     assert descripciones == sorted(f"accion-{i}" for i in range(esperadas))  # …las acciones no
     assert {a["device_id"] for a in datos["acciones"]} == {DEVICE}
     assert all(a["vigente"] for a in datos["acciones"])
+
+
+async def test_conteo_listado_y_acciones_se_anclan_en_la_captura_sin_recorte(
+    client, token_farmaceutico, db_session_factory
+):
+    """HU-38 esc. 3, sin recorte: una crítica CAPTURADA dentro del periodo y
+    RECIBIDA después de `hasta` (buffer offline) se cuenta, se lista y lleva
+    sus acciones, en el PDF y en el JSON. Y una alerta recibida dentro pero
+    capturada antes de `desde` no entra en ninguno de los tres."""
+    desde, hasta = AHORA - timedelta(hours=2), AHORA - timedelta(minutes=10)
+    async with db_session_factory() as session:
+        session.add(DeviceModel(id=DEVICE, created_at=AHORA - timedelta(days=30)))
+        await session.flush()
+        dentro = ThermalReadingModel(
+            device_id=DEVICE, timestamp=AHORA - timedelta(minutes=30), temperatura_interna=9.5,
+            estado_conectividad="online", apertura_refrigerador=False, riesgo_efectivo="excursion_critica",
+        )
+        antes = ThermalReadingModel(
+            device_id=DEVICE, timestamp=AHORA - timedelta(hours=5), temperatura_interna=8.5,
+            estado_conectividad="online", apertura_refrigerador=False, riesgo_efectivo="riesgo_preventivo",
+        )
+        session.add_all([dentro, antes])
+        await session.flush()
+        usuario = await SQLAlchemyUsuarioRepository(session).obtener_por_email("farmaceutico@farmacia.example.org")
+        for nivel, lectura, creada in (
+            ("excursion_critica", dentro, AHORA),  # recibida después de `hasta`
+            ("riesgo_preventivo", antes, AHORA - timedelta(hours=1)),  # recibida dentro, capturada antes
+        ):
+            alerta = ThermalAlertModel(
+                reading_id=lectura.id, device_id=DEVICE, nivel_riesgo=nivel, mensaje=nivel,
+                lectura_inicial_id=lectura.id, lectura_mas_reciente_id=lectura.id, created_at=creada,
+            )
+            session.add(alerta)
+            await session.flush()
+            alerta.episodio_abierto = None
+            session.add(CorrectiveActionModel(
+                alert_id=alerta.id, usuario_id=usuario.id, descripcion=f"accion-{nivel}",
+                decision="Inmovilizar", justificacion="Superó 8 °C",
+            ))
+            await session.flush()
+        await session.commit()
+
+    datos = await _reporte(db_session_factory, desde, hasta)
+
+    assert datos["truncamiento"]["alertas_truncadas"] is False
+    assert datos["estadisticas"]["episodios_por_nivel"] == {"excursion_critica": 1}
+    assert [a["mensaje"] for a in datos["alertas"]] == ["excursion_critica"]
+    assert [a["descripcion"] for a in datos["acciones"]] == ["accion-excursion_critica"]
+    _apertura_dentro_del_periodo(datos["alertas"][0], AHORA - timedelta(minutes=30), recibida=AHORA)
+
+    respuesta = client.get(
+        "/api/reportes/bpa",
+        params={"fecha_desde": desde.isoformat(), "fecha_hasta": hasta.isoformat(), "device_id": DEVICE},
+        headers=auth_header(token_farmaceutico),
+    )
+    assert respuesta.status_code == 200, respuesta.text
+    assert [a["mensaje"] for a in respuesta.json()["alertas"]] == ["excursion_critica"]
+    _capturada_en_json(respuesta.json()["alertas"][0], AHORA - timedelta(minutes=30))
+
+
+def _apertura_dentro_del_periodo(alerta: dict, captura: datetime, recibida: datetime) -> None:
+    """La tabla del PDF fecha la apertura por la CAPTURA de la lectura inicial
+    (dentro del periodo), no por la llegada (`created_at`, después de `hasta`)."""
+    assert alerta["capturada_en"].replace(tzinfo=timezone.utc) == captura
+    texto = _textos(GeneradorReporteBPAPDF()._seccion_alertas([alerta]))
+    assert captura.strftime("%Y-%m-%d %H:%M:%S") in texto
+    assert recibida.strftime("%Y-%m-%d %H:%M:%S") not in texto
+
+
+def _capturada_en_json(alerta: dict, captura: datetime) -> None:
+    assert datetime.fromisoformat(alerta["capturada_en"]).replace(tzinfo=timezone.utc) == captura
+
+
+async def test_una_unsynced_reanclada_se_ancla_en_su_hora_estimada(
+    client, token_farmaceutico, db_session_factory
+):
+    """HU-38 esc. 3 + HU-31: la hora de captura de una lectura `unsynced`
+    reanclada es `timestamp_estimado`; su `timestamp` es la LLEGADA. Una
+    crítica capturada dentro del periodo y drenada del buffer después de
+    `hasta` se cuenta, se lista y lleva sus acciones, igual que la lectura."""
+    desde, hasta = AHORA - timedelta(hours=2), AHORA - timedelta(minutes=10)
+    async with db_session_factory() as session:
+        session.add(DeviceModel(id=DEVICE, created_at=AHORA - timedelta(days=30)))
+        await session.flush()
+        lectura = ThermalReadingModel(
+            device_id=DEVICE, timestamp=AHORA, timestamp_estimado=AHORA - timedelta(minutes=30),
+            time_quality="unsynced", temperatura_interna=9.5, estado_conectividad="online",
+            apertura_refrigerador=False, riesgo_efectivo="excursion_critica",
+        )
+        session.add(lectura)
+        await session.flush()
+        alerta = ThermalAlertModel(
+            reading_id=lectura.id, device_id=DEVICE, nivel_riesgo="excursion_critica", mensaje="drenada",
+            lectura_inicial_id=lectura.id, lectura_mas_reciente_id=lectura.id, created_at=AHORA,
+        )
+        session.add(alerta)
+        await session.flush()
+        alerta.episodio_abierto = None
+        usuario = await SQLAlchemyUsuarioRepository(session).obtener_por_email("farmaceutico@farmacia.example.org")
+        session.add(CorrectiveActionModel(
+            alert_id=alerta.id, usuario_id=usuario.id, descripcion="accion-drenada",
+            decision="Inmovilizar", justificacion="Superó 8 °C",
+        ))
+        await session.commit()
+
+    datos = await _reporte(db_session_factory, desde, hasta)
+
+    assert datos["estadisticas"]["por_nivel"] == {"excursion_critica": 1}
+    assert datos["estadisticas"]["episodios_por_nivel"] == {"excursion_critica": 1}
+    assert [a["mensaje"] for a in datos["alertas"]] == ["drenada"]
+    assert [a["descripcion"] for a in datos["acciones"]] == ["accion-drenada"]
+    _apertura_dentro_del_periodo(datos["alertas"][0], AHORA - timedelta(minutes=30), recibida=AHORA)
+
+    respuesta = client.get(
+        "/api/reportes/bpa",
+        params={"fecha_desde": desde.isoformat(), "fecha_hasta": hasta.isoformat(), "device_id": DEVICE},
+        headers=auth_header(token_farmaceutico),
+    )
+    assert respuesta.status_code == 200, respuesta.text
+    assert [a["mensaje"] for a in respuesta.json()["alertas"]] == ["drenada"]
+    _capturada_en_json(respuesta.json()["alertas"][0], AHORA - timedelta(minutes=30))
+
+
+async def test_las_acciones_salen_de_una_sola_consulta_del_periodo(
+    client, token_farmaceutico, db_session_factory, monkeypatch
+):
+    """HU-38 esc. 3: el listado, las críticas recuperadas y la consulta de
+    acciones comparten el filtro del periodo; no se consulta aparte, en
+    lotes, por cada alerta listada que no tiene acciones."""
+    consultas_por_alerta: list = []
+
+    async def _espia(self, alert_ids):
+        consultas_por_alerta.append(list(alert_ids))
+        return []
+
+    monkeypatch.setattr(SQLAlchemyAccionCorrectivaRepository, "listar_por_alertas", _espia)
+    async with db_session_factory() as session:
+        session.add(DeviceModel(id=DEVICE, created_at=AHORA - timedelta(days=30)))
+        lectura = ThermalReadingModel(
+            device_id=DEVICE, timestamp=AHORA - timedelta(minutes=30), temperatura_interna=9.5,
+            estado_conectividad="online", apertura_refrigerador=False, riesgo_efectivo="excursion_critica",
+        )
+        session.add(lectura)
+        await session.flush()
+        usuario = await SQLAlchemyUsuarioRepository(session).obtener_por_email("farmaceutico@farmacia.example.org")
+        for nivel, con_accion in (("excursion_critica", True), ("riesgo_preventivo", False)):
+            alerta = ThermalAlertModel(
+                reading_id=lectura.id, device_id=DEVICE, nivel_riesgo=nivel, mensaje=nivel,
+                lectura_inicial_id=lectura.id, lectura_mas_reciente_id=lectura.id, created_at=AHORA,
+            )
+            session.add(alerta)
+            await session.flush()
+            alerta.episodio_abierto = None
+            if con_accion:
+                session.add(CorrectiveActionModel(
+                    alert_id=alerta.id, usuario_id=usuario.id, descripcion="accion",
+                    decision="Inmovilizar", justificacion="Superó 8 °C",
+                ))
+            await session.flush()
+        await session.commit()
+
+    datos = await _reporte(db_session_factory, AHORA - timedelta(hours=1), AHORA - timedelta(minutes=10))
+
+    assert len(datos["alertas"]) == 2
+    assert [a["descripcion"] for a in datos["acciones"]] == ["accion"]
+    assert consultas_por_alerta == []
 
 
 def test_las_acciones_correctivas_se_listan_todas_en_tablas_paginadas():
@@ -385,11 +604,19 @@ async def test_un_cambio_posterior_al_periodo_no_altera_la_ubicacion_reportada(
         headers=auth_header(token_admin),
     )
     assert cambio.status_code == 200
+    # El alta se fecha antes del periodo consultado (la API la sella ahora):
+    # a un periodo anterior al alta no se le atribuye ubicación.
+    async with db_session_factory() as session:
+        await session.execute(
+            update(DeviceModel).where(DeviceModel.id == DEVICE).values(created_at=AHORA - timedelta(days=10))
+        )
+        await session.commit()
 
     anterior = (await _reporte(db_session_factory, AHORA - timedelta(days=3), AHORA - timedelta(days=1)))["equipos"]
     [equipo] = anterior
     assert equipo["ubicacion"] == "Estante 2"  # la ficha actual…
     assert equipo["ubicacion_periodo"] == "Estante 1"  # …pero en el periodo regía la anterior
+    assert equipo["sin_registro_hasta"] is None
     assert equipo["fecha_instalacion_periodo"] is None
     assert equipo["cambios_posteriores_al_periodo"] >= 1
     assert equipo["cambios_ubicacion"] == []
@@ -406,6 +633,63 @@ async def test_un_cambio_posterior_al_periodo_no_altera_la_ubicacion_reportada(
     assert "por Admin Test" in texto
     assert "historial-configuracion" in texto
     assert "cambió después del período" in texto
+
+
+async def test_antes_del_alta_el_pdf_declara_sin_registro_y_no_atribuye_ubicacion(
+    client, token_admin, token_farmaceutico, db_session_factory
+):
+    alta = client.post(
+        "/api/dispositivos",
+        json={"device_id": DEVICE, "ubicacion": "Estante 1", "sensores_habilitados": ["ds18b20"]},
+        headers=auth_header(token_admin),
+    )
+    assert alta.status_code == 201
+
+    [antes] = (await _reporte(db_session_factory, AHORA - timedelta(days=3), AHORA - timedelta(days=1)))["equipos"]
+    assert antes["ubicacion_periodo"] is None and antes["ubicacion_inicio_periodo"] is None
+    assert antes["instalado_por_periodo"] is None
+    assert antes["sin_registro_hasta"] > AHORA - timedelta(days=1)
+
+    [cruza] = (await _reporte(db_session_factory, AHORA - timedelta(days=1), AHORA + timedelta(hours=1)))["equipos"]
+    assert cruza["ubicacion_inicio_periodo"] == cruza["ubicacion_periodo"] == "Estante 1"
+    assert cruza["sin_registro_hasta"] is not None
+
+    texto_antes = _textos(GeneradorReporteBPAPDF()._seccion_equipos([antes]))
+    assert "Sin registro" in texto_antes and "Estante 1" not in texto_antes
+    texto_cruza = _textos(GeneradorReporteBPAPDF()._seccion_equipos([cruza]))
+    assert "Sin registro hasta el alta" in texto_cruza and "Estante 1" in texto_cruza
+
+
+async def test_tras_la_baja_el_pdf_declara_sin_registro_y_no_atribuye_ubicacion(
+    client, token_admin, token_farmaceutico, db_session_factory
+):
+    alta = client.post(
+        "/api/dispositivos",
+        json={"device_id": DEVICE, "ubicacion": "Estante 1", "sensores_habilitados": ["ds18b20"]},
+        headers=auth_header(token_admin),
+    )
+    assert alta.status_code == 201
+    baja = AHORA - timedelta(days=2)
+    async with db_session_factory() as session:
+        await session.execute(
+            update(DeviceModel)
+            .where(DeviceModel.id == DEVICE)
+            .values(created_at=AHORA - timedelta(days=10), activo=False, dado_de_baja_en=baja)
+        )
+        await session.commit()
+
+    [despues] = (await _reporte(db_session_factory, AHORA - timedelta(days=1), AHORA))["equipos"]
+    assert despues["ubicacion_periodo"] is None and despues["ubicacion_inicio_periodo"] is None
+    assert despues["instalado_por_periodo"] is None
+    assert despues["sin_registro_desde"].replace(tzinfo=timezone.utc) == baja
+
+    [cruza] = (await _reporte(db_session_factory, AHORA - timedelta(days=3), AHORA))["equipos"]
+    assert cruza["ubicacion_periodo"] == "Estante 1"
+
+    texto_despues = _textos(GeneradorReporteBPAPDF()._seccion_equipos([despues]))
+    assert "Sin registro (baja del equipo el" in texto_despues and "Estante 1" not in texto_despues
+    texto_cruza = _textos(GeneradorReporteBPAPDF()._seccion_equipos([cruza]))
+    assert "Sin registro desde la baja" in texto_cruza and "Estante 1" in texto_cruza
 
 
 @pytest.mark.parametrize("clave_en_la_descarga", [True, False])

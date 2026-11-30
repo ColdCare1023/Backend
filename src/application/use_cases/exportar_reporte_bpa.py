@@ -102,8 +102,10 @@ class ExportarReporteBPAUseCase:
             self._lectura_repository.listar,
             device_id=device_id, desde=fecha_desde, hasta=fecha_hasta,
         )
+        # HU-38 esc. 3: el listado se ancla en la hora de captura, igual que
+        # el conteo por nivel y las acciones correctivas.
         alertas, alertas_truncadas = await listar_detectando_truncamiento(
-            self._alerta_repository.listar,
+            self._alerta_repository.listar_del_periodo,
             device_id=device_id, desde=fecha_desde, hasta=fecha_hasta,
         )
         trazabilidad, trazabilidad_truncada = await listar_detectando_truncamiento(
