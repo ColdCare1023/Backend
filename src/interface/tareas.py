@@ -35,6 +35,7 @@ from src.infrastructure.database.repositories.lectura_repository import SQLAlche
 from src.infrastructure.database.repositories.trazabilidad_repository import (
     SQLAlchemyTrazabilidadRepository,
 )
+from src.infrastructure.database.session import es_bd_inaccesible
 from src.infrastructure.notifications.despachador import DespachadorNotificaciones
 from src.interface.api.sse_broadcaster import SSEBroadcaster
 from src.interface.limitador_auditoria import LIMITE_AUDITORIA, auditar_suprimidos
@@ -81,6 +82,8 @@ class VigilanteSinDatos:
         # Episodio de ingesta sin conectar visto por el vigilante y nivel de log ya emitido.
         self._espera_desde: datetime | None = None
         self._nivel_espera = 0
+        # N3: episodio de BD inaccesible ya avisado (un WARNING por episodio).
+        self._bd_inaccesible = False
         self.ultima_pasada: datetime | None = None
 
     @property
@@ -162,10 +165,24 @@ class VigilanteSinDatos:
         while True:
             try:
                 await self.ejecutar_una_vez()
-            except Exception:
+            except Exception as exc:
                 # Una BD caída en una pasada no detiene la vigilancia: la
                 # siguiente lo vuelve a intentar.
-                logger.exception("Falló la pasada de vigilancia SIN_DATOS.")
+                if not es_bd_inaccesible(exc):
+                    logger.exception("Falló la pasada de vigilancia SIN_DATOS.")
+                elif not self._bd_inaccesible:
+                    # N3: la BD inaccesible es un estado de operación (D4), no un
+                    # fallo del código: un WARNING sin traceback por episodio,
+                    # no un ERROR con el traceback de asyncpg en cada pasada.
+                    self._bd_inaccesible = True
+                    logger.warning(
+                        "Vigilancia SIN_DATOS en pausa: la base de datos no responde (%s); se reintenta cada %.0f s.",
+                        type(exc).__name__, self._periodo,
+                    )
+            else:
+                if self._bd_inaccesible:
+                    self._bd_inaccesible = False
+                    logger.info("Vigilancia SIN_DATOS reanudada: la base de datos volvió a responder.")
             await asyncio.sleep(self._periodo)
 
     def iniciar(self) -> None:
