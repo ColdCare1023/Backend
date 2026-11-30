@@ -71,6 +71,9 @@ class DarDeBajaDispositivoUseCase:
         # válida. La sesión abierta la expulsa el router tras el COMMIT.
         await self._device_repository.revocar_credencial(device_id, cuando)
         actualizado["mqtt_token_activo"] = False
+        anulado = await anular_aprovisionamiento_pendiente(self._device_repository, device_id, dispositivo)
+        if anulado:
+            actualizado.update(broker_pendiente=None, broker_pendiente_motivo=None, broker_pendiente_desde=None)
 
         # HU-49 esc. 1: la baja y el reemplazo constan en el historial de
         # configuración con su actor (antes el reemplazo quedaba sin autor).
@@ -92,15 +95,18 @@ class DarDeBajaDispositivoUseCase:
                 valor_nuevo=device_id, actor_id=admin_id,
             )
 
+        payload = {
+            "device_id_anterior": device_id,
+            "motivo_baja": motivo,
+            "device_id_reemplazo_si_existe": device_id_reemplazo,
+            "timestamp_baja": cuando.isoformat(),
+            "admin_id": str(admin_id) if admin_id else None,
+        }
+        if anulado:
+            payload["pendiente_anulado"] = anulado
         await self._registrar_hash.execute(
             tipo_evento="BAJA_HARDWARE",
-            payload={
-                "device_id_anterior": device_id,
-                "motivo_baja": motivo,
-                "device_id_reemplazo_si_existe": device_id_reemplazo,
-                "timestamp_baja": cuando.isoformat(),
-                "admin_id": str(admin_id) if admin_id else None,
-            },
+            payload=payload,
             device_id=device_id,
             usuario_id=admin_id,
         )
@@ -271,21 +277,28 @@ class RevocarCredencialDispositivoUseCase:
         self._device_repository = device_repository
         self._registrar_hash = registrar_hash
 
-    async def execute(self, device_id: str, admin_id: UUID, motivo: str) -> None:
+    async def execute(self, device_id: str, admin_id: UUID, motivo: str) -> str | None:
+        """Devuelve la operación del broker que la revocación dejó sin efecto
+        («aprovisionar»), o None."""
         dispositivo = await self._device_repository.obtener(device_id)
         if dispositivo is None:
             raise RecursoNoEncontradoError(f"Dispositivo {device_id} no encontrado")
 
         cuando = datetime.now(tz=timezone.utc)
         await self._device_repository.revocar_credencial(device_id, cuando)
+        anulado = await anular_aprovisionamiento_pendiente(self._device_repository, device_id, dispositivo)
 
+        payload = {"device_id": device_id, "admin_id": str(admin_id), "motivo": motivo}
+        if anulado:
+            payload["pendiente_anulado"] = anulado
         await self._registrar_hash.execute(
             tipo_evento="REVOCACION_CREDENCIAL_DISPOSITIVO",
-            payload={"device_id": device_id, "admin_id": str(admin_id), "motivo": motivo},
+            payload=payload,
             device_id=device_id,
             usuario_id=admin_id,
             timestamp=cuando,
         )
+        return anulado
 
 
 class RegistrarAltaDispositivoUseCase:
@@ -500,6 +513,20 @@ OPERACION_BROKER_RETIRAR = "retirar"
 # la credencial vigente. HU-44 esc. 3: en una revocación, si el broker no la
 # cerró (y no queda ya otro pendiente), queda pendiente; confirmarla la reintenta.
 OPERACION_BROKER_EXPULSAR_SESION = "expulsar_sesion"
+
+
+async def anular_aprovisionamiento_pendiente(
+    device_repository: IDeviceRepository, device_id: str, dispositivo: dict
+) -> str | None:
+    """HU-44 esc. 3: revocar o dar de baja deja sin efecto un «aprovisionar»
+    pendiente (alta en modo manual o rotación esperando el relevo): el token a
+    cargar es justo el que se acaba de invalidar. Si siguiera pendiente,
+    confirmarlo volvería a cargar en el broker un token revocado. Devuelve la
+    operación anulada (para el eslabón de la revocación o la baja) o None."""
+    if dispositivo.get("broker_pendiente") != OPERACION_BROKER_APROVISIONAR:
+        return None
+    await device_repository.limpiar_pendiente_broker(device_id)
+    return OPERACION_BROKER_APROVISIONAR
 
 # Eventos (bitácora y cadena del dispositivo) del resultado de una llamada a la
 # API del broker. BROKER_OPERACION_PENDIENTE (lo que el broker no confirmó)

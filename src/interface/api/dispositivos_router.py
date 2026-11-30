@@ -202,12 +202,22 @@ async def _registrar_expulsion(
 ) -> None:
     """Resultado de `desconectar_cliente`: True (cerrada o sin sesión abierta)
     queda como sincronizada; False, como fallida. None = sin API del broker
-    configurada: no se intentó y no se inventa ningún resultado."""
+    configurada: no se intentó y no se inventa ningún resultado.
+
+    HU-44 esc. 3: una expulsión exitosa resuelve también un «expulsar_sesion»
+    que hubiera quedado pendiente (p. ej. de una revocación anterior); si no,
+    la respuesta diría a la vez que la sesión se cerró y que sigue pendiente."""
     if resultado is None:
         return
     await _registrar_sincronizacion(
         session, device_id, OPERACION_BROKER_EXPULSAR_SESION, resultado, actor_id, ip, origen, motivo_operacion
     )
+    if resultado is True:
+        await RegistrarResultadoBrokerUseCase(
+            SQLAlchemyDeviceRepository(session),
+            RegistrarHashEncadenadoUseCase(SQLAlchemyTrazabilidadRepository(session)),
+        ).execute(device_id, OPERACION_BROKER_EXPULSAR_SESION, True, "", actor_id)
+        await session.commit()
 
 
 async def _marcar_expulsion_pendiente(
@@ -222,10 +232,11 @@ async def _marcar_expulsion_pendiente(
     """HU-44 esc. 3: el broker no cerró la sesión abierta de un nodo cuya
     credencial se retiró. Además de la fila BROKER_OPERACION_FALLIDA, queda
     pendiente «expulsar_sesion» (visible y auditado) hasta que confirmarla la
-    reintente con éxito. Si ya hay otra operación pendiente (p. ej. «retirar»
-    en modo manual) se conserva: confirmarla también vuelve a expulsar."""
+    reintente con éxito. Solo un «retirar» pendiente (modo manual) se conserva:
+    confirmarlo también vuelve a expulsar. Un «aprovisionar» ya no puede estar
+    aquí: la revocación lo anula (`anular_aprovisionamiento_pendiente`)."""
     dispositivo = await SQLAlchemyDeviceRepository(session).obtener(device_id)
-    if dispositivo is not None and dispositivo.get("broker_pendiente") not in (None, OPERACION_BROKER_EXPULSAR_SESION):
+    if dispositivo is not None and dispositivo.get("broker_pendiente") == OPERACION_BROKER_RETIRAR:
         return
     await _registrar_resultado_broker(
         session, broker, device_id, OPERACION_BROKER_EXPULSAR_SESION, False, actor_id, ip,
@@ -792,7 +803,7 @@ async def revocar_credencial(
         repositorio, RegistrarHashEncadenadoUseCase(SQLAlchemyTrazabilidadRepository(session))
     )
     try:
-        await use_case.execute(device_id, admin.id, body.motivo)
+        anulado = await use_case.execute(device_id, admin.id, body.motivo)
     except RecursoNoEncontradoError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
 
@@ -800,11 +811,15 @@ async def revocar_credencial(
     auditoria = AuditarAccionCriticaUseCase(
         SQLAlchemyAuditLogRepository(session), SQLAlchemyTrazabilidadRepository(session)
     )
+    detalle: dict = {"motivo": body.motivo}
+    if anulado:
+        # HU-44 esc. 3: el aprovisionamiento pendiente (relevo o alta manual) se anuló.
+        detalle["pendiente_anulado"] = anulado
     await auditoria.execute(
         usuario_id=admin.id,
         accion="REVOCAR_CREDENCIAL_DISPOSITIVO",
         recurso=f"dispositivos/{device_id}/credenciales",
-        detalle={"motivo": body.motivo},
+        detalle=detalle,
         ip_origen=ip,
     )
     # HU-44: la revocación cierra la retención; lo que el limitador solo contó
@@ -880,6 +895,13 @@ async def confirmar_operacion_broker(
                 detail="Falta el token: con el broker por API se confirma con el token ya cargado en el nodo.",
             )
         credencial = await repositorio_previo.obtener_credencial(device_id) or {}
+        if not credencial.get("mqtt_token_activo") or not credencial.get("activo"):
+            # HU-44 esc. 3: cargar el relevo de una credencial revocada (o de un
+            # equipo dado de baja) devolvería al broker un token invalidado.
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="La credencial del dispositivo está revocada: no se carga en el broker. Rote la credencial.",
+            )
         hash_vigente = credencial.get("mqtt_token_hash")
         if not hash_vigente or not await verify_password_async(body.token, hash_vigente):
             raise HTTPException(

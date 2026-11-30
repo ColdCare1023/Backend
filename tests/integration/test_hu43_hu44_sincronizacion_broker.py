@@ -10,11 +10,14 @@ BROKER_OPERACION_SINCRONIZADA (append-only, encadenada en la cadena del
 dispositivo, como los demás eventos del broker) y una expulsión que el broker
 no hizo deja BROKER_OPERACION_FALLIDA."""
 
+from datetime import datetime, timezone
+
 import pytest
 from sqlalchemy import select
 
 from src.infrastructure.config import get_settings
 from src.infrastructure.database.models import AuditLogModel, TraceabilityRecordModel, UserModel
+from src.infrastructure.database.repositories.device_repository import SQLAlchemyDeviceRepository
 from src.interface.api.dispositivos_router import get_broker_admin
 from tests.conftest import auth_header
 
@@ -30,8 +33,11 @@ class _BrokerApi:
     def __init__(self) -> None:
         self.credencial: bool | None = True
         self.expulsion: bool | None = True
+        # Tokens que el backend intentó cargar en el broker, en orden.
+        self.aprovisionados: list[str] = []
 
     async def aprovisionar_credencial(self, device_id: str, token: str):
+        self.aprovisionados.append(token)
         return self.credencial
 
     async def eliminar_credencial(self, device_id: str):
@@ -347,6 +353,143 @@ def test_retiro_pendiente_tiene_prioridad_sobre_la_expulsion_fallida(client, tok
     assert cuerpo["broker_pendiente"] == "retirar"
     assert "consola de EMQX" in cuerpo["mensaje_broker"]
     assert _estado(client, token_admin)["broker_pendiente"] == "retirar"
+
+
+def _rotar_con_relevo(client, token_admin) -> str:
+    """HU-44 esc. 2 con el broker por API: queda «aprovisionar» esperando el relevo."""
+    respuesta = client.post(
+        f"/api/dispositivos/{DEVICE_ID}/credenciales/rotar", json={"motivo": "programada"},
+        headers=auth_header(token_admin),
+    )
+    assert respuesta.status_code == 200
+    assert _estado(client, token_admin)["broker_pendiente_motivo"] == "esperando_relevo"
+    return respuesta.json()["token"]
+
+
+def _revocar(client, token_admin) -> dict:
+    respuesta = client.post(
+        f"/api/dispositivos/{DEVICE_ID}/credenciales/revocar", json={"motivo": "expuesto"},
+        headers=auth_header(token_admin),
+    )
+    assert respuesta.status_code == 200
+    return respuesta.json()
+
+
+async def test_hu44_esc3_revocar_durante_el_relevo_no_vuelve_a_cargar_el_token_revocado(
+    client, token_admin, broker, db_session_factory
+):
+    """HU-44 esc. 3: una rotación esperando el relevo deja «aprovisionar»
+    pendiente. Si después se revoca y el broker no expulsa la sesión, el
+    pendiente es la expulsión (no el aprovisionamiento anulado) y confirmarlo
+    reintenta la expulsión sin volver a cargar en EMQX el token revocado."""
+    _alta(client, token_admin)
+    token = _rotar_con_relevo(client, token_admin)
+    broker.expulsion = False
+
+    cuerpo = _revocar(client, token_admin)
+
+    assert cuerpo["credencial_broker_retirada"] is True
+    assert cuerpo["sesion_broker_cerrada"] is False
+    assert cuerpo["broker_pendiente"] == "expulsar_sesion"
+    assert cuerpo["broker_pendiente_motivo"] == "api_broker_error"
+    assert "reintentar la expulsión" in cuerpo["mensaje_broker"]
+    revocacion = (await _eslabones(db_session_factory, "REVOCACION_CREDENCIAL_DISPOSITIVO"))[-1]
+    assert revocacion.payload["pendiente_anulado"] == "aprovisionar"
+
+    cargados_antes = list(broker.aprovisionados)
+    broker.expulsion = True
+    confirmada = client.post(
+        f"/api/dispositivos/{DEVICE_ID}/broker/confirmar", json={"token": token}, headers=auth_header(token_admin),
+    )
+
+    assert confirmada.status_code == 200, confirmada.text
+    assert confirmada.json()["broker_pendiente"] is None
+    assert confirmada.json()["mqtt_token_activo"] is False
+    assert broker.aprovisionados == cargados_antes  # el token revocado no volvió al broker
+
+
+def test_hu44_esc3_revocar_anula_el_aprovisionamiento_pendiente(client, token_admin, broker):
+    """Revocada la credencial, no queda nada que aprovisionar: el pendiente del
+    relevo se anula y no hay operación que confirmar."""
+    _alta(client, token_admin)
+    token = _rotar_con_relevo(client, token_admin)
+
+    cuerpo = _revocar(client, token_admin)
+
+    assert cuerpo["broker_pendiente"] is None
+    assert cuerpo["mensaje_broker"] is None
+    assert client.post(
+        f"/api/dispositivos/{DEVICE_ID}/broker/confirmar", json={"token": token}, headers=auth_header(token_admin),
+    ).status_code == 409
+
+
+def test_hu44_esc3_baja_anula_el_aprovisionamiento_pendiente(client, token_admin, broker):
+    _alta(client, token_admin)
+    _rotar_con_relevo(client, token_admin)
+
+    respuesta = client.post(
+        f"/api/dispositivos/{DEVICE_ID}/baja", json={"motivo": "falla_hardware"}, headers=auth_header(token_admin),
+    )
+
+    assert respuesta.status_code == 200
+    assert respuesta.json()["broker_pendiente"] is None
+
+
+async def test_hu44_esc3_confirmar_el_relevo_de_una_credencial_revocada_se_rechaza(
+    client, token_admin, broker, db_session_factory
+):
+    """Defensa para filas anteriores a la anulación: un «aprovisionar»
+    esperando el relevo sobre una credencial ya revocada no se confirma, porque
+    cargaría en el broker un token que el backend ya no acepta."""
+    _alta(client, token_admin)
+    token = _rotar_con_relevo(client, token_admin)
+    _revocar(client, token_admin)
+    async with db_session_factory() as session:
+        await SQLAlchemyDeviceRepository(session).marcar_pendiente_broker(
+            DEVICE_ID, "aprovisionar", "esperando_relevo", None, datetime.now(tz=timezone.utc)
+        )
+        await session.commit()
+    cargados_antes = list(broker.aprovisionados)
+
+    respuesta = client.post(
+        f"/api/dispositivos/{DEVICE_ID}/broker/confirmar", json={"token": token}, headers=auth_header(token_admin),
+    )
+
+    assert respuesta.status_code == 409
+    assert "revocada" in respuesta.json()["detail"]
+    assert broker.aprovisionados == cargados_antes
+    assert _estado(client, token_admin)["broker_pendiente"] == "aprovisionar"
+
+
+def test_hu44_esc3_una_expulsion_posterior_exitosa_limpia_el_pendiente(client, token_admin, broker):
+    """HU-44 esc. 3: si una revocación posterior sí expulsa la sesión, el
+    pendiente de expulsión se limpia: la respuesta no puede decir a la vez que
+    la sesión se cerró y que su expulsión sigue pendiente."""
+    _alta(client, token_admin)
+    broker.expulsion = False
+    assert _revocar(client, token_admin)["broker_pendiente"] == "expulsar_sesion"
+    broker.expulsion = True
+
+    cuerpo = _revocar(client, token_admin)
+
+    assert cuerpo["sesion_broker_cerrada"] is True
+    assert cuerpo["broker_pendiente"] is None
+    assert cuerpo["mensaje_broker"] is None
+    assert _estado(client, token_admin)["broker_pendiente"] is None
+
+
+def test_hu44_esc3_baja_con_expulsion_exitosa_limpia_el_pendiente(client, token_admin, broker):
+    _alta(client, token_admin)
+    broker.expulsion = False
+    _revocar(client, token_admin)
+    broker.expulsion = True
+
+    respuesta = client.post(
+        f"/api/dispositivos/{DEVICE_ID}/baja", json={"motivo": "falla_hardware"}, headers=auth_header(token_admin),
+    )
+
+    assert respuesta.status_code == 200
+    assert respuesta.json()["broker_pendiente"] is None
 
 
 async def test_sin_api_del_broker_no_se_inventa_ningun_resultado(

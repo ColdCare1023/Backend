@@ -181,13 +181,26 @@ sin cuerpo) con el resultado en el broker, para no informar éxito en silencio:
 | Campo | Valores |
 |---|---|
 | `credencial_broker_retirada` | `true` retirada; `false` la API falló (pendiente `retirar`); `null` no se intentó (modo manual o sin API: pendiente `retirar`) |
-| `sesion_broker_cerrada` | `true` cerrada o sin sesión; `false` no la cerró (pendiente `expulsar_sesion` si no hay otro); `null` sin API del broker |
+| `sesion_broker_cerrada` | `true` cerrada o sin sesión; `false` no la cerró (pendiente `expulsar_sesion`, salvo que siga pendiente `retirar`); `null` sin API del broker |
 | `broker_pendiente`, `broker_pendiente_motivo` | Lo que sigue pendiente, igual que en el dispositivo |
 | `mensaje_broker` | Instrucción si el broker no confirmó todo; `null` si confirmó todo |
 
 Confirmar un pendiente `expulsar_sesion` (o `retirar`) vuelve a expulsar la
 sesión; si el broker tampoco la cierra entonces, el pendiente `expulsar_sesion`
 se mantiene.
+
+Una expulsión posterior que sí cierra la sesión (otra revocación, la baja, el
+reenvío del desafío) limpia el pendiente `expulsar_sesion`. La expulsión
+automática de la ingesta no lo limpia: no tiene actor ni sesión de base de
+datos, y el pendiente se resuelve al confirmarlo.
+
+Revocar o dar de baja **anula** un `aprovisionar` pendiente (alta en modo
+manual o rotación «esperando_relevo»): el token por cargar es el que se acaba
+de invalidar. Queda `pendiente_anulado: "aprovisionar"` en el eslabón
+`REVOCACION_CREDENCIAL_DISPOSITIVO` (o `BAJA_HARDWARE`) y en el `detalle` de
+`REVOCAR_CREDENCIAL_DISPOSITIVO`. Además, `POST .../broker/confirmar` rechaza
+con **409** el relevo de una credencial revocada o de un equipo dado de baja,
+sin llamar a la API del broker.
 
 ## Límites conocidos
 
