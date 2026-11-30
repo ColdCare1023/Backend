@@ -131,8 +131,9 @@ async def detectar_brechas(
 
     `sin_telemetria_es_brecha` (HU-38 esc. 3): un nodo ya registrado que no
     envió ninguna lectura en el periodo es una única brecha, del alta (o del
-    inicio) hasta el fin útil. La serie en vivo no lo activa: allí un periodo
-    sin lecturas es el estado vacío de HU-31 esc. 2."""
+    inicio) hasta el fin útil; si envió lecturas sin hora de captura
+    (`lecturas_sin_hora`), no la hay. La serie en vivo no lo activa: allí un
+    periodo sin lecturas es el estado vacío de HU-31 esc. 2."""
     huecos: list[tuple[datetime, datetime, bool]] = []
     truncadas = False
     # Tiempo previo al alta del equipo: no cuenta como silencio.
@@ -151,7 +152,13 @@ async def detectar_brechas(
         huecos.extend((a, b, False) for a, b in internos[:max_brechas])
         if ultima is not None and (fin_util - ultima).total_seconds() > umbral_segundos:
             huecos.append((ultima, fin_util, hasta >= ahora))
-    elif sin_telemetria_es_brecha and (fin_util - inicio_util).total_seconds() > umbral_segundos:
+    elif (
+        sin_telemetria_es_brecha
+        # Lecturas `unsynced` sin reanclar: el nodo sí reportó, pero su hora
+        # de captura no se conoce; no se afirma que no hubo telemetría.
+        and not resumen.lecturas_sin_hora
+        and (fin_util - inicio_util).total_seconds() > umbral_segundos
+    ):
         huecos.append((inicio_util, fin_util, hasta >= ahora))
 
     if episodios is None:

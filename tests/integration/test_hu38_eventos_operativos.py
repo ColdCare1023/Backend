@@ -288,6 +288,33 @@ async def test_hu38_esc3_un_equipo_sin_telemetria_en_todo_el_periodo_es_una_brec
     assert DEVICE_MUDO in texto
 
 
+async def test_hu38_esc3_un_nodo_sin_hora_que_reporto_no_es_una_brecha_de_todo_el_periodo(
+    client, token_admin, token_farmaceutico, db_session_factory
+):
+    """HU-38 esc. 3 / HU-07: un nodo sin hora NTP que reportó todo el periodo
+    con lecturas `unsynced` aún no reancladas no las ubica en la serie, pero
+    sí envió telemetría: el PDF no puede declarar el periodo completo como
+    «tramo sin telemetría del nodo» mientras cuenta esas lecturas aparte."""
+    _alta(client, token_admin)
+    await _registrado_hace(db_session_factory, DEVICE, timedelta(days=3))
+    inicio = AHORA - timedelta(hours=4)
+    async with db_session_factory() as session:
+        session.add_all(
+            ThermalReadingModel(
+                device_id=DEVICE, timestamp=inicio + timedelta(minutes=i), time_quality="unsynced",
+                uptime_ms=i * 60_000, timestamp_estimado=None,
+                temperatura_interna=5.0, temperatura_ambiental=21.0, humedad_ambiental=50.0,
+                apertura_refrigerador=False, estado_conectividad="online", boot_id=1, seq_no=i + 1,
+            )
+            for i in range(100)
+        )
+        await session.commit()
+
+    datos = await _reporte(db_session_factory, inicio, inicio + timedelta(minutes=100))
+
+    assert datos["eventos_operativos"]["brechas"] == []
+
+
 DEVICE_RETIRADO = "FARM-HU38-EV-03"
 
 
