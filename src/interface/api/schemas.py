@@ -562,6 +562,10 @@ class UbicacionPeriodoResponse(BaseModel):
     cambios_ubicacion: list[CambioUbicacionReporteResponse] = []
     cambios_historial_total: int = 0
     cambios_posteriores_al_periodo: int = 0
+    # Aditivo: alta del equipo cuando cae después del inicio del periodo. Hasta
+    # ese instante el periodo no tiene registro del equipo y no se le atribuye
+    # ubicación (si el alta es posterior al fin, ninguna). None: ya existía.
+    sin_registro_hasta: datetime | None = None
 
 
 class DispositivoReporteBPAResponse(BaseModel):

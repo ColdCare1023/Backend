@@ -728,6 +728,12 @@ class GeneradorReporteBPAPDF:
             celda_ubicacion = (
                 f"{_texto(inicio)} → {_texto(ubicacion)}" if inicio != ubicacion else _texto(ubicacion)
             )
+            sin_registro = d.get("sin_registro_hasta")
+            if d.get("sin_registro_todo_el_periodo"):
+                # Alta posterior al período: el equipo no existía en él.
+                celda_ubicacion = f"Sin registro (alta del equipo el {_fmt_dt(sin_registro)})"
+            elif sin_registro:
+                celda_ubicacion = f"Sin registro hasta el alta ({_fmt_dt(sin_registro)}); luego {celda_ubicacion}"
             fecha = d.get("fecha_instalacion_periodo", d.get("fecha_instalacion"))
             instalador = d.get("instalado_por_nombre")
             filas.append(
@@ -755,7 +761,7 @@ class GeneradorReporteBPAPDF:
                         e["nota"],
                     )
                 )
-            if d.get("cambios_posteriores_al_periodo"):
+            if d.get("cambios_posteriores_al_periodo") and not d.get("sin_registro_todo_el_periodo"):
                 bloques.append(
                     Paragraph(
                         f"{_texto(d.get('id'))}: la instalación cambió después del período "

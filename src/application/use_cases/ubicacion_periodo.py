@@ -42,7 +42,11 @@ async def equipos_del_periodo(
     """HU-51 esc. 4: ubicación e instalación VIGENTES DURANTE el periodo,
     reconstruidas del historial de configuración (no la ficha actual, que
     pudo cambiar después), los cambios dentro del periodo y la referencia
-    al historial completo."""
+    al historial completo.
+
+    Solo se atribuye ubicación al tramo en que el equipo existe (desde su
+    alta, `created_at`): lo anterior se declara sin registro en
+    `sin_registro_hasta` (el alta, o None si el equipo ya existía al inicio)."""
     if device_id:
         uno = await device_repository.obtener(device_id)
         dispositivos = [uno] if uno else []
@@ -51,6 +55,9 @@ async def equipos_del_periodo(
     desde, hasta = _como_utc(desde), _como_utc(hasta)
     equipos = []
     for d in dispositivos:
+        alta = _como_utc(d["created_at"]) if d.get("created_at") else None
+        sin_registro_hasta = alta if alta is not None and alta > desde else None
+        existia = alta is None or alta <= hasta
         historial = await device_repository.listar_historial_configuracion(d["id"])
         cambios = [
             h for h in historial
@@ -68,23 +75,39 @@ async def equipos_del_periodo(
             instalador = max(previos, key=lambda h: _como_utc(h["created_at"]))["actor_id"] if previos else None
         else:
             instalador = d.get("instalado_por")
+        if not existia:  # alta posterior al periodo: nada que atribuirle
+            instalador = None
         nombre_instalador = await nombre_de_usuario(instalador) if instalador and nombre_de_usuario else None
         equipos.append(
             {
                 **d,
-                "ubicacion_periodo": _valor_en("ubicacion", d.get("ubicacion"), historial, hasta),
-                "ubicacion_inicio_periodo": _valor_en("ubicacion", d.get("ubicacion"), historial, desde),
-                "fecha_instalacion_periodo": _valor_en(
-                    "fecha_instalacion", _texto(d.get("fecha_instalacion")), historial, hasta
+                "ubicacion_periodo": (
+                    _valor_en("ubicacion", d.get("ubicacion"), historial, hasta) if existia else None
                 ),
-                "observaciones_instalacion_periodo": _valor_en(
-                    "observaciones_instalacion", d.get("observaciones_instalacion"), historial, hasta
+                # Si el alta cae dentro del periodo, la vigente desde el alta.
+                "ubicacion_inicio_periodo": (
+                    _valor_en("ubicacion", d.get("ubicacion"), historial, sin_registro_hasta or desde)
+                    if existia
+                    else None
+                ),
+                "fecha_instalacion_periodo": (
+                    _valor_en("fecha_instalacion", _texto(d.get("fecha_instalacion")), historial, hasta)
+                    if existia
+                    else None
+                ),
+                "observaciones_instalacion_periodo": (
+                    _valor_en("observaciones_instalacion", d.get("observaciones_instalacion"), historial, hasta)
+                    if existia
+                    else None
                 ),
                 "instalado_por_periodo": str(instalador) if instalador else None,
                 "instalado_por_nombre": nombre_instalador,
                 "cambios_ubicacion": cambios,
                 "cambios_historial_total": len(historial),
                 "cambios_posteriores_al_periodo": len(posteriores),
+                "sin_registro_hasta": sin_registro_hasta,
+                # Solo para el PDF (el JSON lo deduce comparando con fecha_hasta).
+                "sin_registro_todo_el_periodo": not existia,
             }
         )
     return equipos

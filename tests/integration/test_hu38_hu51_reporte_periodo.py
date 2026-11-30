@@ -9,7 +9,7 @@ periodo reconstruida del historial, referencia al historial e instalador."""
 from datetime import datetime, timedelta, timezone
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import select, update
 
 from src.application.use_cases import exportar_reporte_bpa, exportar_reporte_bpa_pdf
 from src.application.use_cases.exportar_reporte_bpa_pdf import ExportarReporteBPAPDFUseCase
@@ -455,11 +455,19 @@ async def test_un_cambio_posterior_al_periodo_no_altera_la_ubicacion_reportada(
         headers=auth_header(token_admin),
     )
     assert cambio.status_code == 200
+    # El alta se fecha antes del periodo consultado (la API la sella ahora):
+    # a un periodo anterior al alta no se le atribuye ubicación.
+    async with db_session_factory() as session:
+        await session.execute(
+            update(DeviceModel).where(DeviceModel.id == DEVICE).values(created_at=AHORA - timedelta(days=10))
+        )
+        await session.commit()
 
     anterior = (await _reporte(db_session_factory, AHORA - timedelta(days=3), AHORA - timedelta(days=1)))["equipos"]
     [equipo] = anterior
     assert equipo["ubicacion"] == "Estante 2"  # la ficha actual…
     assert equipo["ubicacion_periodo"] == "Estante 1"  # …pero en el periodo regía la anterior
+    assert equipo["sin_registro_hasta"] is None
     assert equipo["fecha_instalacion_periodo"] is None
     assert equipo["cambios_posteriores_al_periodo"] >= 1
     assert equipo["cambios_ubicacion"] == []
@@ -476,6 +484,31 @@ async def test_un_cambio_posterior_al_periodo_no_altera_la_ubicacion_reportada(
     assert "por Admin Test" in texto
     assert "historial-configuracion" in texto
     assert "cambió después del período" in texto
+
+
+async def test_antes_del_alta_el_pdf_declara_sin_registro_y_no_atribuye_ubicacion(
+    client, token_admin, token_farmaceutico, db_session_factory
+):
+    alta = client.post(
+        "/api/dispositivos",
+        json={"device_id": DEVICE, "ubicacion": "Estante 1", "sensores_habilitados": ["ds18b20"]},
+        headers=auth_header(token_admin),
+    )
+    assert alta.status_code == 201
+
+    [antes] = (await _reporte(db_session_factory, AHORA - timedelta(days=3), AHORA - timedelta(days=1)))["equipos"]
+    assert antes["ubicacion_periodo"] is None and antes["ubicacion_inicio_periodo"] is None
+    assert antes["instalado_por_periodo"] is None
+    assert antes["sin_registro_hasta"] > AHORA - timedelta(days=1)
+
+    [cruza] = (await _reporte(db_session_factory, AHORA - timedelta(days=1), AHORA + timedelta(hours=1)))["equipos"]
+    assert cruza["ubicacion_inicio_periodo"] == cruza["ubicacion_periodo"] == "Estante 1"
+    assert cruza["sin_registro_hasta"] is not None
+
+    texto_antes = _textos(GeneradorReporteBPAPDF()._seccion_equipos([antes]))
+    assert "Sin registro" in texto_antes and "Estante 1" not in texto_antes
+    texto_cruza = _textos(GeneradorReporteBPAPDF()._seccion_equipos([cruza]))
+    assert "Sin registro hasta el alta" in texto_cruza and "Estante 1" in texto_cruza
 
 
 @pytest.mark.parametrize("clave_en_la_descarga", [True, False])
