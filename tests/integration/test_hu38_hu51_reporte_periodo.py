@@ -17,7 +17,7 @@ from src.application.use_cases.verificar_integridad_registro import (
     ProteccionDegradacion,
     VerificarIntegridadRegistroUseCase,
 )
-from src.infrastructure.database.models import ThermalAlertModel, ThermalReadingModel
+from src.infrastructure.database.models import CorrectiveActionModel, ThermalAlertModel, ThermalReadingModel
 from src.infrastructure.database.repositories.accion_correctiva_repository import (
     SQLAlchemyAccionCorrectivaRepository,
 )
@@ -28,6 +28,7 @@ from src.infrastructure.database.repositories.lectura_repository import SQLAlche
 from src.infrastructure.database.repositories.reporte_repository import SQLAlchemyReporteRepository
 from src.infrastructure.database.repositories.trazabilidad_repository import SQLAlchemyTrazabilidadRepository
 from src.infrastructure.database.repositories.usuario_repository import SQLAlchemyUsuarioRepository
+from src.infrastructure.pdf import generador_pdf
 from src.infrastructure.pdf.generador_pdf import GeneradorReporteBPAPDF
 from src.interface.api.mappers import nombre_visible
 from tests.conftest import auth_header
@@ -181,6 +182,66 @@ async def test_ninguna_excursion_critica_se_omite_si_las_alertas_se_recortan(
     assert sorted(a["mensaje"] for a in criticas) == [f"excursion_critica-{i}" for i in range(3)]
     assert datos["estadisticas"]["episodios_criticos"] == 3
     assert datos["estadisticas"]["episodios_por_nivel"]["riesgo_preventivo"] == 3
+
+
+async def test_las_acciones_de_todas_las_alertas_del_periodo_se_incluyen_aunque_se_recorten(
+    client, token_tecnico, token_farmaceutico, db_session_factory, monkeypatch
+):
+    """HU-38 esc. 3: con volumen alto el listado de alertas se recorta, pero
+    las acciones correctivas se cargan con una consulta propia sin tope: las
+    de las preventivas que quedan fuera de la tabla también se declaran."""
+    criticas, preventivas = 3, 120
+    _ingestar(client, token_tecnico, 5.0, minutos_atras=90)
+    alertas = [("excursion_critica", AHORA - timedelta(minutes=80, seconds=-i)) for i in range(criticas)]
+    alertas += [("riesgo_preventivo", AHORA - timedelta(minutes=70, seconds=-i)) for i in range(preventivas)]
+    # Crítica insertada tras el cierre (ingesta tardía): entra por su captura.
+    alertas.append(("excursion_critica", AHORA + timedelta(minutes=30)))
+    esperadas = len(alertas)
+    alertas.append(("riesgo_preventivo", AHORA - timedelta(hours=5)))  # fuera del periodo
+    async with db_session_factory() as session:
+        lectura = (await session.execute(select(ThermalReadingModel).limit(1))).scalar_one()
+        usuario = await SQLAlchemyUsuarioRepository(session).obtener_por_email("farmaceutico@farmacia.example.org")
+        for i, (nivel, creada) in enumerate(alertas):
+            alerta = ThermalAlertModel(
+                reading_id=lectura.id, device_id=DEVICE, nivel_riesgo=nivel, mensaje=f"{nivel}-{i}",
+                lectura_inicial_id=lectura.id, lectura_mas_reciente_id=lectura.id, created_at=creada,
+            )
+            session.add(alerta)
+            await session.flush()
+            alerta.episodio_abierto = None  # episodio cerrado: admite varios del mismo nivel
+            session.add(CorrectiveActionModel(
+                alert_id=alerta.id, usuario_id=usuario.id, descripcion=f"accion-{i}",
+                decision="Inmovilizar", justificacion="Superó 8 °C",
+            ))
+            await session.flush()
+        await session.commit()
+    monkeypatch.setattr(exportar_reporte_bpa, "LIMITE_REGISTROS_REPORTE", 2)
+
+    datos = await _reporte(db_session_factory, AHORA - timedelta(hours=2), AHORA + timedelta(minutes=1))
+
+    assert datos["truncamiento"]["alertas_truncadas"] is True
+    assert len(datos["alertas"]) < esperadas  # la tabla de alertas sigue recortada…
+    descripciones = sorted(a["descripcion"] for a in datos["acciones"])
+    assert descripciones == sorted(f"accion-{i}" for i in range(esperadas))  # …las acciones no
+    assert {a["device_id"] for a in datos["acciones"]} == {DEVICE}
+    assert all(a["vigente"] for a in datos["acciones"])
+
+
+def test_las_acciones_correctivas_se_listan_todas_en_tablas_paginadas():
+    n = generador_pdf.FILAS_POR_TABLA_EVENTOS * 2 + 7  # obliga a partir la tabla
+    base = datetime(2026, 11, 1, tzinfo=timezone.utc)
+    bloques = GeneradorReporteBPAPDF()._seccion_acciones(
+        [{"created_at": base + timedelta(minutes=k), "device_id": DEVICE, "decision": "Inmovilizar",
+          "descripcion": f"accion-{k}", "justificacion": "Superó 8 °C", "vigente": True}
+         for k in range(n)]
+    )
+    texto = _textos(bloques)
+
+    assert all(f"accion-{k}" in texto for k in range(n))
+    tablas = [b for b in bloques if hasattr(b, "_cellvalues")]
+    assert len(tablas) == 3
+    assert all(len(t._cellvalues) <= generador_pdf.FILAS_POR_TABLA_EVENTOS + 1 for t in tablas)
+    assert all(t.repeatRows == 1 and t._cellvalues[0][0] == "Fecha" for t in tablas)
 
 
 # ── HU-38 esc. 2: digest completo y última verificación HU-37 ─────────────

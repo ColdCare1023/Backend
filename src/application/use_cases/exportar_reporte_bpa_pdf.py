@@ -183,23 +183,48 @@ class ExportarReporteBPAPDFUseCase:
         # HU-54: el mismo umbral de silencio que declara SIN_DATOS define las brechas.
         self._n_intervalos_sin_datos = n_intervalos_sin_datos
 
-    async def _acciones_de(self, alertas: list) -> list[dict]:
-        if self._accion_repository is None or not alertas:
+    async def _acciones_de(
+        self, alertas: list, device_id: str | None, desde: datetime, hasta: datetime
+    ) -> list[dict]:
+        """HU-38 esc. 1 y 3: acciones de TODAS las alertas incluidas, no solo de
+        las que caben en la tabla recortada: las del periodo con una consulta
+        propia sin tope y, aparte, las de las alertas listadas que ese filtro
+        no cubre (críticas recuperadas por el instante de captura)."""
+        if self._accion_repository is None:
             return []
         por_alerta = {a.id: a for a in alertas}
-        acciones = await self._accion_repository.listar_por_alertas(list(por_alerta))
-        rectificadas = {a.corrige_accion_id for a in acciones if a.corrige_accion_id}
+        del_periodo = await self._accion_repository.listar_por_periodo_de_alertas(device_id, desde, hasta)
+        if del_periodo is None:  # repositorio sin consulta propia: solo las listadas
+            pendientes = list(por_alerta)
+            pares: list[tuple] = []
+        else:
+            desde_utc, hasta_utc = _como_utc(desde), _como_utc(hasta)
+            pendientes = [
+                a.id for a in alertas
+                if a.created_at is None or not desde_utc <= _como_utc(a.created_at) <= hasta_utc
+            ]
+            pares = list(del_periodo)
+        if pendientes:
+            vistas = {accion.id for accion, _ in pares}
+            pares += [
+                (a, por_alerta[a.alert_id].device_id)
+                for a in await self._accion_repository.listar_por_alertas(pendientes)
+                if a.id not in vistas
+            ]
+            minimo = datetime.min.replace(tzinfo=timezone.utc)
+            pares.sort(key=lambda par: _como_utc(par[0].created_at) if par[0].created_at else minimo)
+        rectificadas = {a.corrige_accion_id for a, _ in pares if a.corrige_accion_id}
         return [
             {
                 "created_at": a.created_at,
-                "device_id": por_alerta[a.alert_id].device_id,
+                "device_id": device,
                 "decision": a.decision,
                 "descripcion": a.descripcion,
                 "justificacion": a.justificacion,
                 "motivo_rectificacion": a.motivo_rectificacion,
                 "vigente": a.id not in rectificadas,
             }
-            for a in acciones
+            for a, device in pares
         ]
 
     async def _equipos_del_reporte(self, device_id: str | None, desde: datetime, hasta: datetime) -> list[dict]:
@@ -491,7 +516,7 @@ class ExportarReporteBPAPDFUseCase:
         estadisticas = await self._estadisticas(device_id, fecha_desde, fecha_hasta, lecturas, alertas)
 
         # HU-38 esc. 1: acciones de las alertas del periodo y datos del equipo.
-        acciones = await self._acciones_de(alertas)
+        acciones = await self._acciones_de(alertas, device_id, fecha_desde, fecha_hasta)
         equipos = await self._equipos_del_reporte(device_id, fecha_desde, fecha_hasta)
         eventos_operativos = await self._eventos_operativos(device_id, fecha_desde, fecha_hasta, equipos)
 

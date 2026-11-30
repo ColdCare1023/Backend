@@ -1,4 +1,5 @@
 from abc import ABC, abstractmethod
+from datetime import datetime
 from uuid import UUID
 
 from src.domain.entities.accion_correctiva import AccionCorrectiva
@@ -16,6 +17,14 @@ class IAccionCorrectivaRepository(ABC):
         for alert_id in alert_ids:
             acciones.extend(await self.listar_por_alerta(alert_id))
         return acciones
+
+    async def listar_por_periodo_de_alertas(
+        self, device_id: str | None, desde: datetime | None, hasta: datetime | None
+    ) -> list[tuple[AccionCorrectiva, str]] | None:
+        """HU-38 esc. 3: acciones de TODAS las alertas del periodo (mismo filtro
+        que `IAlertaRepository.listar`: `created_at` de la alerta), sin tope, con
+        el `device_id` de su alerta. None si el repositorio no lo soporta."""
+        return None
 
     @abstractmethod
     async def obtener_por_id(self, accion_id: UUID) -> AccionCorrectiva | None: ...

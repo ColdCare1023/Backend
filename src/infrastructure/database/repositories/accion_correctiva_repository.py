@@ -1,3 +1,4 @@
+from datetime import datetime
 from uuid import UUID
 
 from sqlalchemy import select
@@ -5,7 +6,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.domain.entities.accion_correctiva import AccionCorrectiva
 from src.domain.repositories.i_accion_correctiva_repository import IAccionCorrectivaRepository
-from src.infrastructure.database.models import CorrectiveActionModel
+from src.infrastructure.database.models import CorrectiveActionModel, ThermalAlertModel
 
 
 def _to_entity(model: CorrectiveActionModel) -> AccionCorrectiva:
@@ -64,6 +65,24 @@ class SQLAlchemyAccionCorrectivaRepository(IAccionCorrectivaRepository):
             result = await self._session.execute(stmt)
             acciones.extend(_to_entity(m) for m in result.scalars().all())
         return acciones
+
+    async def listar_por_periodo_de_alertas(
+        self, device_id: str | None, desde: datetime | None, hasta: datetime | None
+    ) -> list[tuple[AccionCorrectiva, str]]:
+        """HU-38 esc. 3: consulta propia, sin el tope de 10 000 alertas del
+        detalle del reporte: ninguna acción del periodo queda fuera."""
+        stmt = select(CorrectiveActionModel, ThermalAlertModel.device_id).join(
+            ThermalAlertModel, ThermalAlertModel.id == CorrectiveActionModel.alert_id
+        )
+        if device_id:
+            stmt = stmt.where(ThermalAlertModel.device_id == device_id)
+        if desde is not None:
+            stmt = stmt.where(ThermalAlertModel.created_at >= desde)
+        if hasta is not None:
+            stmt = stmt.where(ThermalAlertModel.created_at <= hasta)
+        stmt = stmt.order_by(CorrectiveActionModel.created_at.asc(), CorrectiveActionModel.id.asc())
+        result = await self._session.execute(stmt)
+        return [(_to_entity(m), device) for m, device in result.all()]
 
     async def obtener_por_id(self, accion_id: UUID) -> AccionCorrectiva | None:
         model = await self._session.get(CorrectiveActionModel, accion_id)
