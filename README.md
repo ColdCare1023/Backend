@@ -230,6 +230,7 @@ no deja la ingesta parada aunque haya habido cortes antes.
 | `EMAIL_FROM_NOMBRE` | — | `ColdCare` | Nombre visible del remitente en el relé de Apps Script |
 | `EMAIL_FROM` | sí si correo | `ColdCare <avisos@tu-dominio>` | `SMTP_FROM` como respaldo |
 | `EMAIL_DESTINO_RESPALDO` | sí si correo | `qf@farmacia.pe` | Si el dispositivo no tiene `responsable_email`; `SMTP_TO` como respaldo |
+| `EMAIL_DESTINOS_COPIA` | — | `jefatura@example.com,calidad@example.com` | Copias fijas de cada correo de excursión crítica, además del responsable (o del respaldo). Un envío por dirección, con su propia fila `NOTIFICACION_ENVIADA`/`NOTIFICACION_FALLIDA` (correo enmascarado) y sus propios reintentos; el fallo de una no frena a las demás. Repetidas sin distinguir mayúsculas se envían una vez. Vacío (por defecto): sin copias |
 | `FRONTEND_URL` | sí si correo | `https://coldcare.vercel.app` | Enlace a la alerta en el correo y base de las páginas de código (`/recuperar-contrasena`) |
 | `PASSWORD_RESET_URL` | sí si correo (HTTPS) | `https://coldcare.vercel.app/restablecer-password` | Página del enlace de recuperación heredado (`#token=`). Si queda en su valor de desarrollo, se usa `FRONTEND_URL/restablecer-password` |
 | `OTP_LOGIN_ENABLED` | — | `true` | Segundo factor del login con contraseña (código de 6 dígitos por correo). Exige el correo habilitado. `false` es el interruptor de emergencia si el correo deja de salir |
