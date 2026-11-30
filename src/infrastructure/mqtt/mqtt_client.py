@@ -442,30 +442,35 @@ async def consumir_con_exclusion(
     el candado comprobado.
     """
     reintento = settings.mqtt_exclusion_reintento_segundos
-    avisado = False
+    # Un WARNING por cambio de estado («ocupado» / «sin_conexion»), no uno por
+    # reintento: con PostgreSQL caído no se culpa a otra instancia.
+    avisado: str | None = None
     while True:
         try:
             obtenido = await exclusion.adquirir()
+            estado = None if obtenido else "ocupado"
         except asyncio.CancelledError:
             raise
         except Exception as exc:
             # Sin poder comprobarlo no se conecta: otra instancia podría tenerlo.
-            logger.warning("No se pudo comprobar el candado de instancia (%s); reintento en %g s.",
-                           type(exc).__name__, reintento)
-            obtenido = False
-            avisado = False
-        if not obtenido:
-            if not avisado:
+            estado = "sin_conexion"
+            if avisado != estado:
                 logger.warning(
-                    "El consumidor MQTT lo tiene otra instancia del backend (candado de instancia "
-                    "ocupado): este proceso NO se conecta al broker y reintenta cada %g s.", reintento
+                    "No se pudo comprobar el candado de instancia: PostgreSQL no responde (%s). Este "
+                    "proceso NO se conecta al broker y reintenta cada %g s.", type(exc).__name__, reintento,
                 )
-                avisado = True
+        if estado == "ocupado" and avisado != estado:
+            logger.warning(
+                "El consumidor MQTT lo tiene otra instancia del backend (candado de instancia "
+                "ocupado): este proceso NO se conecta al broker y reintenta cada %g s.", reintento
+            )
+        if estado is not None:
+            avisado = estado
             await asyncio.sleep(reintento)
             continue
-        if avisado:
+        if avisado is not None:
             logger.warning("Candado de instancia obtenido: este proceso toma el consumidor MQTT.")
-        avisado = False
+        avisado = None
         consumidor = asyncio.create_task(consumir_con_reconexion(settings, manejador))
         try:
             while True:
@@ -488,12 +493,14 @@ async def consumir_con_exclusion(
                         "Se perdió el candado de instancia y PostgreSQL no responde (%s): "
                         "se desconecta el consumidor MQTT de este proceso.", type(exc).__name__,
                     )
+                    avisado = "sin_conexion"
                     break
                 if not recuperado:
                     logger.warning(
                         "Se perdió el candado de instancia y otra instancia lo tomó: "
                         "se desconecta el consumidor MQTT de este proceso."
                     )
+                    avisado = "ocupado"
                     break
         finally:
             consumidor.cancel()

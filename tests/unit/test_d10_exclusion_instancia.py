@@ -241,3 +241,40 @@ async def test_tomar_el_candado_con_postgres_sin_responder_vence_el_tiempo_maxim
         await asyncio.wait_for(exclusion.adquirir(), timeout=2)
     assert exclusion.estado()["situacion"] == "sin_conexion"
     await exclusion.liberar()
+
+
+@pytest.mark.asyncio
+async def test_con_postgres_caido_avisa_una_vez_y_sin_culpar_a_otra_instancia(monkeypatch, caplog):
+    """Con PostgreSQL caído nadie tiene el candado: un solo WARNING por cambio
+    de estado, y no el de «otra instancia» (con 5 s de reintento eran ~1440
+    avisos falsos por hora). Al volver a estar ocupado, ese aviso sí sale."""
+    monkeypatch.setattr(mqtt_client, "consumir_con_reconexion", None)  # no debe llamarse
+    monkeypatch.setattr(mqtt_client.logger, "disabled", False)
+    monkeypatch.setattr(mqtt_client.logger, "propagate", True)
+
+    class _CaidaLuegoOcupada:
+        intentos = 0
+
+        async def adquirir(self) -> bool:
+            self.intentos += 1
+            if self.intentos <= 5:
+                raise ConnectionRefusedError("sin base")
+            return False
+
+        async def vigente(self) -> bool:  # pragma: no cover
+            return False
+
+    exclusion = _CaidaLuegoOcupada()
+
+    async def manejador(client, message):  # pragma: no cover
+        return None
+
+    with caplog.at_level(logging.WARNING, logger="infrastructure.mqtt.mqtt_client"):
+        async with mqtt_client.mqtt_session(_settings(), manejador, exclusion):
+            while exclusion.intentos < 10:
+                await asyncio.sleep(0.01)
+
+    avisos = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert len(avisos) == 2, avisos
+    assert "PostgreSQL" in avisos[0] and "otra instancia" not in avisos[0]
+    assert "otra instancia" in avisos[1]
