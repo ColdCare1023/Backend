@@ -48,14 +48,28 @@ N × intervalo.
   el periodo de la tarea).
 - **Broker caído o ingesta desconectada.** La ausencia no es del nodo: mientras
   el consumidor no está conectado, el silencio no corre. `/health/detalle`
-  informa `mqtt.conectado: false` y `vigilancia_sin_datos.en_espera_de_ingesta: true`,
-  y el log deja un WARNING por episodio. Al reconectar, la cuenta sigue con lo
-  acumulado antes del corte.
-- **Conexión inestable** (p. ej. dos instancias con el mismo `client_id`). Como
-  se acumula el tiempo escuchando y no se reinicia la cuenta en cada
-  reconexión, un nodo mudo se sigue detectando. Si hay más de 256
-  reconexiones, lo anterior al tramo más antiguo que se conserva se cuenta como
-  escuchado: ante la duda se detecta.
+  informa `mqtt.conectado: false` y `vigilancia_sin_datos.en_espera_de_ingesta: true`.
+- **Vuelta tras un corte de al menos 5 s** (`CORTE_BREVE_SEGUNDOS`). El nodo
+  también tiene que reconectar al broker, con su backoff de 5 a 60 s
+  (`IoT/src/network/MQTTManager.h`), y después drenar su buffer (primer
+  reintento a los 5 s). Por eso, los primeros 70 s escuchando desde la vuelta
+  (`GRACIA_RECONEXION_NODO_SEGUNDOS`) no se le atribuyen, aunque la conexión
+  vuelva a caer un instante dentro de ese plazo. Después, la cuenta sigue con
+  lo acumulado antes del corte. Ejemplo: broker caído 90 s y backend de vuelta
+  en T0+96 s. Un nodo que reintenta en T0+140 s no abre nada. Un nodo mudo
+  abre el incidente en T0+96+70+25 s (5 s escuchados antes del corte más los
+  25 s que faltan para el umbral).
+- **Conexión inestable** (p. ej. dos instancias con el mismo `client_id`).
+  Los cortes de menos de 5 s no abren gracia. Como se acumula el tiempo
+  escuchando y no se reinicia la cuenta en cada reconexión, un nodo mudo se
+  sigue detectando. Si hay más de 256 reconexiones, lo anterior al tramo más
+  antiguo que se conserva se cuenta como escuchado: ante la duda, se detecta.
+- **Primer tramo tras arrancar el backend: sin gracia.** Con el broker en pie,
+  los nodos siguen conectados y la sesión persistente entrega lo encolado al
+  suscribirse. Limitación conocida: si el broker y el backend reinician a la
+  vez, el backend no puede saberlo, y un nodo que tarde más que el umbral en
+  reconectar abriría un SIN_DATOS. En producción el broker es gestionado
+  (EMQX Cloud) y no comparte máquina con el backend.
 - La **resolución** no cambia: la cierra una lectura real del nodo. Arrancar el
   backend no da por resuelto un SIN_DATOS abierto antes del reinicio.
 

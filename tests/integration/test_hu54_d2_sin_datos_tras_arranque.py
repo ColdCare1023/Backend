@@ -113,24 +113,69 @@ async def test_un_nodo_mudo_se_detecta_tras_el_umbral_desde_la_conexion(db_sessi
     assert [a.device_id for a in despachador.avisos] == [DEVICE_ID]
 
 
+async def _lectura(db_session_factory, recibida_en: datetime) -> None:
+    async with db_session_factory() as session:
+        session.add(ThermalReadingModel(
+            device_id=DEVICE_ID, timestamp=recibida_en, received_at=recibida_en,
+            temperatura_interna=5.0, temperatura_ambiental=21.0, humedad_ambiental=50.0, origen="dispositivo",
+        ))
+        await session.commit()
+
+
+def _broker_caido_y_vuelto(vuelta: datetime) -> EstadoConexionMQTT:
+    """Conectada desde antes de T0, el broker cae en T0+5 y el backend vuelve en `vuelta`."""
+    ingesta = EstadoConexionMQTT()
+    ingesta.marcar(True, cuando=T0 - timedelta(minutes=5))
+    ingesta.marcar(False, cuando=T0 + timedelta(seconds=5))
+    ingesta.marcar(True, cuando=vuelta)
+    return ingesta
+
+
 async def test_caida_del_broker_no_se_atribuye_al_nodo(db_session_factory, nodo):
-    """Caso `broker` del banco: 45 s sin broker y 17,8 s hasta reconectar. Solo
-    cuenta el tiempo escuchando: 5 s antes del corte y lo que pase tras volver."""
+    """Caso `broker` del banco: 45 s sin broker y 17,8 s hasta reconectar.
+    Durante el corte el silencio no corre (5 s atribuibles)."""
     ingesta = EstadoConexionMQTT()
     ingesta.marcar(True, cuando=T0 - timedelta(minutes=5))
     ingesta.marcar(False, cuando=T0 + timedelta(seconds=5))
     vigilante = _vigilante(db_session_factory, ingesta)
 
-    # Durante la caída: 60 s de silencio real, 5 s atribuibles.
     assert await vigilante.ejecutar_una_vez(T0 + timedelta(seconds=60)) == []
     assert vigilante.en_espera_de_ingesta is True
 
     ingesta.marcar(True, cuando=T0 + timedelta(seconds=63))
-    # 5 s + 22 s escuchando: todavía por debajo de 30 s.
-    assert await vigilante.ejecutar_una_vez(T0 + timedelta(seconds=85)) == []
+    # Antes la reconexión del nodo se le cargaba: incidente a los 26 s de volver.
+    assert await vigilante.ejecutar_una_vez(T0 + timedelta(seconds=89)) == []
     assert await _incidentes(db_session_factory) == []
-    # 5 s + 26 s: el nodo lleva el umbral callado con el backend escuchando.
-    cambios = await vigilante.ejecutar_una_vez(T0 + timedelta(seconds=89))
+
+
+async def test_tras_la_caida_del_broker_el_nodo_que_reconecta_tarde_no_abre_sin_datos(db_session_factory, nodo):
+    """Revisión D2: broker caído ~90 s; el backend vuelve en T0+96, pero el nodo
+    va por su backoff (+10, +20, +40, +80 s) y no reintenta hasta ~T0+140. Antes
+    la pasada de T0+121 sumaba 5 + 25 s escuchando y abría un SIN_DATOS falso."""
+    despachador = _Despachador()
+    vigilante = _vigilante(db_session_factory, _broker_caido_y_vuelto(T0 + timedelta(seconds=96)), despachador)
+
+    assert await vigilante.ejecutar_una_vez(T0 + timedelta(seconds=121)) == []
+    assert await vigilante.ejecutar_una_vez(T0 + timedelta(seconds=151)) == []
+    await _lectura(db_session_factory, T0 + timedelta(seconds=145))  # el nodo reconecta y drena
+    assert await vigilante.ejecutar_una_vez(T0 + timedelta(seconds=181)) == []
+
+    assert await _incidentes(db_session_factory) == []
+    assert despachador.avisos == []
+
+
+async def test_tras_la_caida_del_broker_un_nodo_mudo_se_detecta_pasada_la_gracia(db_session_factory, nodo):
+    """La gracia no oculta un nodo de verdad mudo: tras ella cuenta lo
+    escuchado antes del corte (5 s) y lo que falta hasta el umbral (25 s)."""
+    from src.infrastructure.mqtt.mqtt_client import GRACIA_RECONEXION_NODO_SEGUNDOS as GRACIA
+
+    vuelta = T0 + timedelta(seconds=96)
+    vigilante = _vigilante(db_session_factory, _broker_caido_y_vuelto(vuelta))
+    deteccion = vuelta + timedelta(seconds=GRACIA + 25)
+
+    assert await vigilante.ejecutar_una_vez(deteccion - timedelta(seconds=1)) == []
+    cambios = await vigilante.ejecutar_una_vez(deteccion)
+
     assert [c.tipo for c in cambios] == ["abierto"]
 
 
