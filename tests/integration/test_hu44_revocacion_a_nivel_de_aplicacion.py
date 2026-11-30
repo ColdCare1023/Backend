@@ -81,7 +81,7 @@ def _revocar(client, token_admin) -> None:
         json={"motivo": "token expuesto"},
         headers=auth_header(token_admin),
     )
-    assert respuesta.status_code == 204
+    assert respuesta.status_code == 200  # HU-44 esc. 3: ahora con el resultado en el cuerpo
 
 
 def _telemetria(reading_id: str) -> dict:

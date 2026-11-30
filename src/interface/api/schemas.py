@@ -570,10 +570,11 @@ class DispositivoResponse(BaseModel):
     responsable_email: str | None = None
     # HU-53 (v3.3, retirada): se conserva por compatibilidad; ya no se usa.
     responsable_telefono: str | None = None
-    # HU-43/HU-44: operación en el broker sin confirmar («aprovisionar» o
-    # «retirar»). Mientras no sea None, la consola de EMQX no refleja el estado
-    # de la credencial que muestra el sistema.
-    broker_pendiente: Literal["aprovisionar", "retirar"] | None = None
+    # HU-43/HU-44: operación en el broker sin confirmar («aprovisionar»,
+    # «retirar» o, si una revocación no logró cerrar la sesión abierta,
+    # «expulsar_sesion»). Mientras no sea None, la consola de EMQX no refleja
+    # el estado de la credencial que muestra el sistema.
+    broker_pendiente: Literal["aprovisionar", "retirar", "expulsar_sesion"] | None = None
     broker_pendiente_motivo: str | None = None
     broker_pendiente_desde: datetime | None = None
     broker_pendiente_por: UUID | None = None
@@ -778,6 +779,29 @@ class RevocarCredencialRequest(_PeticionEstricta):
     motivo: str = Field(min_length=1, max_length=200)
 
 
+class RevocacionCredencialResponse(BaseModel):
+    """HU-44 esc. 3: resultado de la revocación en el broker. En el backend la
+    credencial queda revocada de inmediato; aquí consta qué hizo el broker,
+    para no informar éxito en silencio si no lo hizo."""
+
+    device_id: str
+    revocada_en: datetime
+    # True: el broker retiró el usuario del nodo. False: la API del broker
+    # falló (queda pendiente «retirar»). None: no se intentó (modo manual o
+    # API sin configurar; queda pendiente «retirar» en la consola).
+    credencial_broker_retirada: bool | None = None
+    # True: el broker cerró la sesión abierta (o no había). False: no la cerró
+    # (queda pendiente «expulsar_sesion» si no hay otro pendiente). None: sin
+    # API del broker configurada.
+    sesion_broker_cerrada: bool | None = None
+    # Operación que sigue pendiente en el broker tras la revocación (la misma
+    # que muestra el dispositivo) y su motivo.
+    broker_pendiente: Literal["aprovisionar", "retirar", "expulsar_sesion"] | None = None
+    broker_pendiente_motivo: str | None = None
+    # Instrucción cuando el broker no confirmó todo.
+    mensaje_broker: str | None = None
+
+
 class CredencialDispositivoResponse(BaseModel):
     """El token en claro solo aparece aquí, en la respuesta de rotación, y
     nunca más — el backend solo conserva su hash."""
@@ -880,6 +904,32 @@ class VersionModeloResponse(BaseModel):
     motivos_bloqueo: list[str] = Field(default_factory=list)
 
 
+class PrediccionPreventivaEvidenciaResponse(BaseModel):
+    """HU-18 esc. 4: predicción del modelo preventivo registrada para la lectura
+    (en modo sombra no tiene efecto operativo). `conjunto_features` es la
+    versión del esquema de características con que corrió."""
+
+    modo: str
+    estado: str
+    clase: Literal["normal", "riesgo_preventivo"] | None = None
+    # Probabilidad de riesgo_preventivo (predict_proba); None sin clase.
+    puntuacion: float | None = None
+    puntuacion_calibrada: bool = False
+    umbral: float | None = None
+    horizonte_min: int | None = None
+    modelo_version: str | None = None
+    modelo_sha256: str | None = None
+    conjunto_features: str | None = None
+    inferido_en: datetime | None = None
+    probabilidades: dict[str, float] | None = None
+    motivo: str | None = None
+    # Estado de la versión en el registro de gobierno (historial.json) en el
+    # instante de la inferencia; None si no constaba.
+    estado_registro: str | None = None
+    # aprobada / no_aprobada / sin_aprobacion_registrada (vigente al inferir).
+    politica_operativa: str | None = None
+
+
 class InferenciaLecturaResponse(BaseModel):
     """HU-47: vista de solo lectura — no existe endpoint de escritura para
     este recurso, así que no hay forma de modificarlo vía la API."""
@@ -912,6 +962,9 @@ class InferenciaLecturaResponse(BaseModel):
     politica_operativa: str | None = None
     # HU-20: la clase la produjo el modelo legado (datos sintéticos).
     ia_experimental: bool = False
+    # HU-18 esc. 4: predicción del modelo preventivo para esta lectura, si
+    # existe. Evidencia: no altera `riesgo_efectivo` ni `clasificacion_final`.
+    prediccion_preventiva: PrediccionPreventivaEvidenciaResponse | None = None
 
 
 # IOT-004: tamaño de la partición de aplicación del nodo (1280 KB, IoT ADR-18).

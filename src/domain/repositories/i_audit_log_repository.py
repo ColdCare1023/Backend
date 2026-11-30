@@ -27,7 +27,9 @@ class IAuditLogRepository(ABC):
         usuario_id: UUID | None = None,
         accion: str | None = None,
         resultado: str | None = None,
+        ip_origen: str | None = None,
     ) -> list[dict]:
         """HU-42/HU-50: el auditor filtra la bitácora por periodo, actor, tipo
-        de acción o resultado y obtiene una vista de solo lectura."""
+        de acción, resultado o IP de origen (coincidencia exacta) y obtiene una
+        vista de solo lectura."""
         ...

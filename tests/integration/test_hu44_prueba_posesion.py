@@ -454,7 +454,7 @@ async def test_revocar_durante_la_retencion_audita_lo_contado(client, token_admi
         headers=auth_header(token_admin),
     )
 
-    assert respuesta.status_code == 204
+    assert respuesta.status_code == 200  # HU-44 esc. 3: ahora con el resultado en el cuerpo
     cierre = await _filas_suprimidos(db_session_factory)
     assert len(cierre) == 1
     assert cierre[0].detalle == {"suprimidos_sin_auditar": {"pop_fallida:firma_invalida": 2}, "cierre": "revocacion"}

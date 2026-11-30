@@ -1,4 +1,5 @@
 from datetime import datetime
+from uuid import UUID
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -79,3 +80,13 @@ class SQLAlchemyPrediccionPreventivaRepository(IPrediccionPreventivaRepository):
         stmt = stmt.order_by(PrediccionPreventivaModel.timestamp_inferencia.desc()).limit(limite)
         resultado = await self._session.execute(stmt)
         return [_to_entity(m) for m in resultado.scalars().all()]
+
+    async def obtener_por_lectura(self, lectura_id: UUID) -> PrediccionPreventiva | None:
+        stmt = (
+            select(PrediccionPreventivaModel)
+            .where(PrediccionPreventivaModel.lectura_id == lectura_id)
+            .order_by(PrediccionPreventivaModel.created_at.desc())
+            .limit(1)
+        )
+        model = (await self._session.execute(stmt)).scalars().first()
+        return _to_entity(model) if model is not None else None

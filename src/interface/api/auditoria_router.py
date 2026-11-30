@@ -2,6 +2,7 @@ import csv
 import io
 import json
 from datetime import datetime, timezone
+from ipaddress import IPv4Address, IPv6Address
 from typing import Literal
 from uuid import UUID
 
@@ -19,6 +20,13 @@ from src.interface.api.schemas import AuditLogResponse
 router = APIRouter(prefix="/api/auditoria", tags=["auditoria"])
 
 ResultadoFiltro = Literal["exitoso", "fallido", "denegado", "bloqueado"]
+# HU-50 esc. 3: la IP de origen se valida (IPv4 o IPv6, sin máscara) y se
+# compara en su forma canónica, que es la que registra el backend.
+IpFiltro = IPv4Address | IPv6Address
+
+
+def _ip(valor: IpFiltro | None) -> str | None:
+    return str(valor) if valor is not None else None
 
 # HU-50 esc. 4: lo que el panel y su exportación declaran sobre sí mismos.
 ALCANCE_BITACORA = (
@@ -45,6 +53,8 @@ async def listar_auditoria(
     usuario_id: UUID | None = None,
     accion: str | None = None,
     resultado: ResultadoFiltro | None = None,
+    # HU-50 esc. 3: correlación por IP (p. ej. logins fallidos sin actor).
+    ip_origen: IpFiltro | None = None,
 ) -> list[AuditLogResponse]:
     repositorio = SQLAlchemyAuditLogRepository(session)
     registros = await repositorio.listar(
@@ -55,6 +65,7 @@ async def listar_auditoria(
         usuario_id=usuario_id,
         accion=accion,
         resultado=resultado,
+        ip_origen=_ip(ip_origen),
     )
     return [AuditLogResponse(**registro) for registro in registros]
 
@@ -81,6 +92,7 @@ async def exportar_auditoria(
     usuario_id: UUID | None = None,
     accion: str | None = None,
     resultado: ResultadoFiltro | None = None,
+    ip_origen: IpFiltro | None = None,
 ) -> Response:
     """HU-42 esc. 1 / HU-50 esc. 4: exporta la bitácora filtrada en CSV. La
     propia exportación es una operación sensible y queda auditada (quién, qué
@@ -93,6 +105,7 @@ async def exportar_auditoria(
         usuario_id=usuario_id,
         accion=accion,
         resultado=resultado,
+        ip_origen=_ip(ip_origen),
     )
     truncado = len(filas) > MAX_FILAS_EXPORTACION
     filas = filas[:MAX_FILAS_EXPORTACION]
@@ -126,6 +139,7 @@ async def exportar_auditoria(
         "usuario_id": str(usuario_id) if usuario_id else None,
         "accion": accion,
         "resultado": resultado,
+        "ip_origen": _ip(ip_origen),
     }
     await AuditarAccionCriticaUseCase(repositorio, SQLAlchemyTrazabilidadRepository(session)).execute(
         usuario_id=usuario.id,
