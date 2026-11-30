@@ -213,6 +213,24 @@ class SQLAlchemyAlertaRepository(IAlertaRepository):
         result = await self._session.execute(stmt)
         return [_to_entity(m) for m in result.scalars().all()]
 
+    async def listar_reintentos_pendientes(self, desde: datetime, max_intentos: int) -> list[AlertaTermica]:
+        """HU-52 esc. 2: avisos que ya fallaron al menos una vez y aún tienen
+        reintentos (estado persistente en la fila), llegados desde `desde`.
+        No exige el episodio abierto: la excursión ocurrió y su aviso fue
+        intentado; el proveedor caído no debe dejarla sin aviso."""
+        stmt = (
+            select(ThermalAlertModel)
+            .where(
+                ThermalAlertModel.notificada_en.is_(None),
+                ThermalAlertModel.notificacion_intentos > 0,
+                ThermalAlertModel.notificacion_intentos < max_intentos,
+                ThermalAlertModel.created_at >= desde,
+            )
+            .order_by(ThermalAlertModel.created_at.asc())
+        )
+        result = await self._session.execute(stmt)
+        return [_to_entity(m) for m in result.scalars().all()]
+
     async def obtener_ultimo_cerrado(
         self, device_id: str, nivel_riesgo: NivelRiesgo
     ) -> AlertaTermica | None:

@@ -267,6 +267,15 @@ class Settings(BaseSettings):
 
     # HU-53: reintentos del aviso ante fallo del proveedor (backoff 30 s, 2 min, 5 min).
     notificacion_max_intentos: int = 3
+    # HU-52 esc. 2 (decisión provisional R5): un aviso con al menos un intento
+    # fallido y reintentos por hacer es estado persistente (intentos en su
+    # fila). Al arrancar se recupera si su episodio llegó en las últimas N
+    # horas, aunque supere la hora de VENTANA_RECUPERACION. 0 = solo esa hora.
+    notificacion_recuperacion_reintentos_horas: int = Field(default=24, ge=0, le=168)
+    # HU-52 esc. 2: secreto compartido del endpoint de avisos de estado del
+    # proveedor (rebote/falla). Vacío o de menos de 32 caracteres = endpoint
+    # desactivado (404). Se envía en la cabecera X-ColdCare-Webhook-Secreto.
+    email_webhook_secreto: str = ""
 
     telegram_enabled: bool = False
     telegram_bot_token: str = ""

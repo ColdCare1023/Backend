@@ -164,11 +164,25 @@ class DespachadorNotificaciones:
         self._worker = None
 
     async def recuperar_pendientes(self) -> int:
-        desde = datetime.now(tz=timezone.utc) - VENTANA_RECUPERACION
+        ahora = datetime.now(tz=timezone.utc)
+        desde = ahora - VENTANA_RECUPERACION
+        # HU-52 esc. 2: los reintentos programados en memoria se pierden con el
+        # reinicio, pero su estado es persistente (intentos en la fila). Se
+        # recuperan dentro de una ventana acotada y configurable.
+        horas_reintentos = self._settings.notificacion_recuperacion_reintentos_horas
+        desde_reintentos = ahora - timedelta(hours=horas_reintentos) if horas_reintentos > 0 else None
         async with self._session_factory() as session:
-            alertas = await SQLAlchemyAlertaRepository(session).listar_pendientes_de_notificar(
-                desde, self._max_intentos
-            )
+            repositorio_alertas = SQLAlchemyAlertaRepository(session)
+            alertas = await repositorio_alertas.listar_pendientes_de_notificar(desde, self._max_intentos)
+            if desde_reintentos is not None:
+                vistas = {a.id for a in alertas}
+                alertas += [
+                    a
+                    for a in await repositorio_alertas.listar_reintentos_pendientes(
+                        desde_reintentos, self._max_intentos
+                    )
+                    if a.id not in vistas
+                ]
             lecturas = SQLAlchemyLecturaRepository(session)
             avisos: list[AvisoExcursion | AvisoSinDatos] = []
             for alerta in alertas:
@@ -184,9 +198,18 @@ class DespachadorNotificaciones:
                         nivel=alerta.nivel_riesgo,
                     )
                 )
-            for incidente in await SQLAlchemyIncidenteRepository(session).listar_pendientes_de_notificar(
-                desde, self._max_intentos
-            ):
+            repositorio_incidentes = SQLAlchemyIncidenteRepository(session)
+            incidentes = await repositorio_incidentes.listar_pendientes_de_notificar(desde, self._max_intentos)
+            if desde_reintentos is not None:
+                vistos = {i.id for i in incidentes}
+                incidentes += [
+                    i
+                    for i in await repositorio_incidentes.listar_reintentos_pendientes(
+                        desde_reintentos, self._max_intentos
+                    )
+                    if i.id not in vistos
+                ]
+            for incidente in incidentes:
                 avisos.append(
                     AvisoSinDatos(
                         incidente_id=incidente.id, device_id=incidente.device_id, abierto_en=incidente.abierto_en,

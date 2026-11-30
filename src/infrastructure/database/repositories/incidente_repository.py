@@ -120,6 +120,17 @@ class SQLAlchemyIncidenteRepository(IIncidenteRepository):
         )
         return [_to_entity(m) for m in (await self._session.execute(stmt)).scalars().all()]
 
+    async def listar_reintentos_pendientes(self, desde: datetime, max_intentos: int) -> list[IncidenteOperativo]:
+        """HU-52 esc. 2: mismo criterio que las alertas (intentos fallidos con
+        reintentos por hacer, registrados desde `desde`)."""
+        stmt = select(IncidenteOperativoModel).where(
+            IncidenteOperativoModel.notificado_en.is_(None),
+            IncidenteOperativoModel.notificacion_intentos > 0,
+            IncidenteOperativoModel.notificacion_intentos < max_intentos,
+            IncidenteOperativoModel.created_at >= desde,
+        )
+        return [_to_entity(m) for m in (await self._session.execute(stmt)).scalars().all()]
+
     async def marcar_notificado(self, incidente_id: UUID, cuando: datetime) -> None:
         model = await self._modelo(incidente_id)
         model.notificado_en = cuando
