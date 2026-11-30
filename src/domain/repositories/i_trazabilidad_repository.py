@@ -72,6 +72,10 @@ class ITrazabilidadRepository(ABC):
         offset: int = 0,
     ) -> list[RegistroTrazabilidad]: ...
 
+    async def ultimo_de_tipo(self, chain_id: str, tipo_evento: str) -> RegistroTrazabilidad | None:
+        """Eslabón más reciente (por chain_seq) de `tipo_evento` en la cadena."""
+        raise NotImplementedError
+
     async def contar(
         self,
         device_id: str | None = None,

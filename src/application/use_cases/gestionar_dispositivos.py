@@ -581,9 +581,19 @@ class RegistrarResultadoBrokerUseCase:
         self._registrar_hash = registrar_hash
 
     async def execute(
-        self, device_id: str, operacion: str, resultado: bool | None, motivo: str, actor_id: UUID | None
+        self,
+        device_id: str,
+        operacion: str,
+        resultado: bool | None,
+        motivo: str,
+        actor_id: UUID | None,
+        reemplaza: str | None = None,
     ) -> bool:
-        """Devuelve True si la operación quedó pendiente."""
+        """Devuelve True si la operación quedó pendiente.
+
+        `reemplaza`: operación aún adeudada que este pendiente sustituye en
+        `broker_pendiente` (p. ej. «expulsar_sesion» de una revocación). Va
+        en el eslabón para que no se pierda en silencio."""
         if resultado is True:
             dispositivo = await self._device_repository.obtener(device_id)
             if dispositivo is not None and dispositivo.get("broker_pendiente") == operacion:
@@ -591,14 +601,17 @@ class RegistrarResultadoBrokerUseCase:
             return False
         cuando = datetime.now(tz=timezone.utc)
         await self._device_repository.marcar_pendiente_broker(device_id, operacion, motivo, actor_id, cuando)
+        payload = {
+            "device_id": device_id,
+            "operacion": operacion,
+            "motivo": motivo,
+            "actor_id": str(actor_id) if actor_id else None,
+        }
+        if reemplaza:
+            payload["reemplaza"] = reemplaza
         await self._registrar_hash.execute(
             tipo_evento="BROKER_OPERACION_PENDIENTE",
-            payload={
-                "device_id": device_id,
-                "operacion": operacion,
-                "motivo": motivo,
-                "actor_id": str(actor_id) if actor_id else None,
-            },
+            payload=payload,
             device_id=device_id,
             usuario_id=actor_id,
             timestamp=cuando,

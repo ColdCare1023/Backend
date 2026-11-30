@@ -461,6 +461,43 @@ async def test_hu44_esc3_confirmar_el_relevo_de_una_credencial_revocada_se_recha
     assert _estado(client, token_admin)["broker_pendiente"] == "aprovisionar"
 
 
+async def test_hu44_esc3_una_rotacion_no_borra_en_silencio_la_expulsion_pendiente(
+    client, token_admin, broker, db_session_factory
+):
+    """HU-44 esc. 3: la revocación no cerró la sesión abierta («expulsar_sesion»
+    pendiente). Una rotación posterior deja «aprovisionar» esperando el relevo:
+    el reemplazo queda auditado y encadenado, y si al confirmar el relevo la
+    expulsión vuelve a fallar, la expulsión sigue pendiente en vez de perderse."""
+    _alta(client, token_admin)
+    broker.expulsion = False
+    assert _revocar(client, token_admin)["broker_pendiente"] == "expulsar_sesion"
+
+    token = _rotar_con_relevo(client, token_admin)
+
+    [reemplazo] = [
+        e for e in await _eventos(db_session_factory, "BROKER_OPERACION_PENDIENTE")
+        if e.detalle["operacion"] == "aprovisionar"
+    ]
+    assert reemplazo.detalle["reemplaza"] == "expulsar_sesion"
+    assert (await _eslabones(db_session_factory, "BROKER_OPERACION_PENDIENTE"))[-1].payload["reemplaza"] == (
+        "expulsar_sesion"
+    )
+
+    confirmada = client.post(
+        f"/api/dispositivos/{DEVICE_ID}/broker/confirmar", json={"token": token}, headers=auth_header(token_admin),
+    )
+
+    assert confirmada.status_code == 200, confirmada.text
+    assert confirmada.json()["broker_pendiente"] == "expulsar_sesion"
+
+    broker.expulsion = True
+    reintento = client.post(
+        f"/api/dispositivos/{DEVICE_ID}/broker/confirmar", json={}, headers=auth_header(token_admin),
+    )
+    assert reintento.status_code == 200
+    assert reintento.json()["broker_pendiente"] is None
+
+
 def test_hu44_esc3_una_expulsion_posterior_exitosa_limpia_el_pendiente(client, token_admin, broker):
     """HU-44 esc. 3: si una revocación posterior sí expulsa la sesión, el
     pendiente de expulsión se limpia: la respuesta no puede decir a la vez que

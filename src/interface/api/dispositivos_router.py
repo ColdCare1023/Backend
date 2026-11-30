@@ -137,17 +137,30 @@ async def _registrar_resultado_broker(
     HU-43 esc. 4: si la API del broker SÍ la confirmó, el resultado también
     queda auditado y encadenado (BROKER_OPERACION_SINCRONIZADA)."""
     motivo = motivo or _motivo_pendiente(broker, resultado)
+    # HU-44 esc. 3: una sola columna de pendiente. Si el nuevo sustituye una
+    # expulsión aún no hecha, el reemplazo se audita y encadena, y al confirmar
+    # el nuevo se vuelve a exigir la expulsión (`_expulsion_adeudada`).
+    reemplaza = (
+        OPERACION_BROKER_EXPULSAR_SESION
+        if resultado is not True
+        and operacion != OPERACION_BROKER_EXPULSAR_SESION
+        and await _expulsion_adeudada(session, device_id)
+        else None
+    )
     pendiente = await RegistrarResultadoBrokerUseCase(
         SQLAlchemyDeviceRepository(session), RegistrarHashEncadenadoUseCase(SQLAlchemyTrazabilidadRepository(session))
-    ).execute(device_id, operacion, resultado, motivo, actor_id)
+    ).execute(device_id, operacion, resultado, motivo, actor_id, reemplaza=reemplaza)
     if pendiente:
+        detalle_pendiente = {"operacion": operacion, "motivo": motivo}
+        if reemplaza:
+            detalle_pendiente["reemplaza"] = reemplaza
         await AuditarAccionCriticaUseCase(
             SQLAlchemyAuditLogRepository(session), SQLAlchemyTrazabilidadRepository(session)
         ).execute(
             usuario_id=actor_id,
             accion="BROKER_OPERACION_PENDIENTE",
             recurso=f"dispositivos/{device_id}/broker",
-            detalle={"operacion": operacion, "motivo": motivo},
+            detalle=detalle_pendiente,
             ip_origen=ip,
             device_id=device_id,
         )
@@ -155,6 +168,20 @@ async def _registrar_resultado_broker(
     else:
         await _registrar_sincronizacion(session, device_id, operacion, True, actor_id, ip, origen, motivo_operacion)
     return pendiente
+
+
+async def _expulsion_adeudada(session, device_id: str) -> bool:
+    """HU-44 esc. 3: la sesión abierta de una credencial retirada sigue sin
+    expulsarse: el pendiente es «expulsar_sesion», o el pendiente vigente lo
+    reemplazó (su eslabón BROKER_OPERACION_PENDIENTE lo declara)."""
+    dispositivo = await SQLAlchemyDeviceRepository(session).obtener(device_id)
+    pendiente = (dispositivo or {}).get("broker_pendiente")
+    if pendiente == OPERACION_BROKER_EXPULSAR_SESION:
+        return True
+    if not pendiente:
+        return False
+    ultimo = await SQLAlchemyTrazabilidadRepository(session).ultimo_de_tipo(device_id, "BROKER_OPERACION_PENDIENTE")
+    return bool(ultimo and (ultimo.payload or {}).get("reemplaza") == OPERACION_BROKER_EXPULSAR_SESION)
 
 
 async def _registrar_sincronizacion(
@@ -919,6 +946,7 @@ async def confirmar_operacion_broker(
                 status_code=status.HTTP_502_BAD_GATEWAY,
                 detail="La API del broker no aceptó el token; la operación sigue pendiente.",
             )
+    expulsion_adeudada = await _expulsion_adeudada(session, device_id)
     use_case = ConfirmarOperacionBrokerUseCase(
         SQLAlchemyDeviceRepository(session), RegistrarHashEncadenadoUseCase(SQLAlchemyTrazabilidadRepository(session))
     )
@@ -953,9 +981,12 @@ async def confirmar_operacion_broker(
         session, device_id, expulsada, admin.id, request.client.host if request.client else None,
         "consola_confirmada",
     )
-    if expulsada is False and operacion in (OPERACION_BROKER_RETIRAR, OPERACION_BROKER_EXPULSAR_SESION):
+    if expulsada is False and (
+        operacion in (OPERACION_BROKER_RETIRAR, OPERACION_BROKER_EXPULSAR_SESION) or expulsion_adeudada
+    ):
         # HU-44 esc. 3: la credencial ya no está en el broker, pero la sesión
-        # abierta sigue: el reintento fallido no limpia el pendiente.
+        # abierta sigue: el reintento fallido no limpia el pendiente. Tampoco
+        # cuando el pendiente confirmado había reemplazado esa expulsión.
         await _marcar_expulsion_pendiente(
             session, broker, device_id, admin.id, request.client.host if request.client else None,
             "consola_confirmada",
