@@ -187,6 +187,22 @@ class SQLAlchemyTrazabilidadRepository(ITrazabilidadRepository):
         )
         await self._session.flush()
 
+    async def contar(
+        self,
+        device_id: str | None = None,
+        desde: datetime | None = None,
+        hasta: datetime | None = None,
+    ) -> int:
+        tabla = TraceabilityRecordModel
+        stmt = select(func.count()).select_from(tabla)
+        if device_id:
+            stmt = stmt.where(tabla.device_id == device_id)
+        if desde is not None:
+            stmt = stmt.where(tabla.timestamp >= desde)
+        if hasta is not None:
+            stmt = stmt.where(tabla.timestamp <= hasta)
+        return int((await self._session.execute(stmt)).scalar_one())
+
     async def listar_cadenas(self) -> list[dict]:
         """HU-26: una fila por chain_id con su número de eslabones y el último
         instante registrado, para elegir qué cadena verificar."""

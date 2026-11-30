@@ -15,6 +15,7 @@ insertar 10 001 lecturas, igual que en `test_reporte_truncamiento.py`.
 from datetime import datetime, timedelta, timezone
 
 import pytest
+from sqlalchemy import func, select
 
 from src.application.use_cases import exportar_reporte_bpa
 from src.application.use_cases.consultar_serie_termica import CAUSA_BUFFER_AGOTADO, MAX_BRECHAS
@@ -24,6 +25,7 @@ from src.infrastructure.database.models import (
     EpisodioBufferSaturadoModel,
     IncidenteOperativoModel,
     ThermalReadingModel,
+    TraceabilityRecordModel,
 )
 from src.infrastructure.database.repositories.accion_correctiva_repository import (
     SQLAlchemyAccionCorrectivaRepository,
@@ -293,6 +295,66 @@ def test_hu38_esc3_el_pdf_se_maqueta_con_miles_de_eventos():
         eventos_operativos=eventos,
     )
     assert pdf.startswith(b"%PDF-")
+
+
+# ── Trazabilidad: el recorte se declara con el total ──────────────────────
+
+
+async def test_hu38_esc3_la_trazabilidad_recortada_declara_el_total_y_la_verificacion_completa(
+    client, token_admin, token_tecnico, token_farmaceutico, db_session_factory, monkeypatch
+):
+    _alta(client, token_admin)
+    for i in range(6):
+        respuesta = client.post(
+            "/api/lecturas",
+            json={"device_id": DEVICE, "timestamp": (AHORA - timedelta(minutes=30 - i)).isoformat(),
+                  "temperatura_interna": 5.0, "temperatura_ambiental": 21.0, "humedad_ambiental": 50.0,
+                  "apertura_refrigerador": False, "estado_conectividad": "online"},
+            headers=auth_header(token_tecnico),
+        )
+        assert respuesta.status_code == 201, respuesta.text
+    monkeypatch.setattr(exportar_reporte_bpa, "LIMITE_REGISTROS_REPORTE", 3)
+    desde, hasta = AHORA - timedelta(hours=1), AHORA + timedelta(minutes=1)
+
+    datos = await _reporte(db_session_factory, desde, hasta)
+
+    async with db_session_factory() as session:
+        total = (
+            await session.execute(
+                select(func.count()).select_from(TraceabilityRecordModel).where(
+                    TraceabilityRecordModel.device_id == DEVICE,
+                    TraceabilityRecordModel.timestamp >= desde,
+                    TraceabilityRecordModel.timestamp <= hasta,
+                )
+            )
+        ).scalar_one()
+    truncamiento = datos["truncamiento"]
+    assert truncamiento["trazabilidad_truncada"] is True
+    assert truncamiento["trazabilidad_total"] == total > 3
+
+    texto = _textos(GeneradorReporteBPAPDF()._seccion_trazabilidad(
+        datos["trazabilidad"], truncamiento=truncamiento, device_id=DEVICE,
+        fecha_desde=truncamiento["periodo_desde"], fecha_hasta=truncamiento["periodo_hasta"],
+    ))
+    assert f"de un total de {total}" in texto
+    assert "/api/trazabilidad/verificar-dispositivo" in texto
+    assert truncamiento["periodo_desde"] in texto  # el periodo exacto, para reproducirla
+    aviso = _textos(GeneradorReporteBPAPDF()._aviso_truncamiento(truncamiento))
+    assert f"<b>{total}</b> eslabones" in aviso and "sección 7" in aviso
+
+
+def test_hu38_esc3_la_trazabilidad_declara_el_total_aunque_solo_se_muestren_60():
+    registros = [
+        {"timestamp": datetime(2026, 11, 1, tzinfo=timezone.utc) + timedelta(seconds=k), "tipo_evento": "LECTURA",
+         "previous_hash": "0" * 64, "hash_actual": "1" * 64}
+        for k in range(generador_pdf.MAX_FILAS_TRAZABILIDAD + 15)
+    ]
+    texto = _textos(GeneradorReporteBPAPDF()._seccion_trazabilidad(
+        registros, truncamiento={"trazabilidad_truncada": False, "trazabilidad_total": len(registros)},
+        device_id=DEVICE, fecha_desde="2026-11-01", fecha_hasta="2026-11-02",
+    ))
+    assert f"{generador_pdf.MAX_FILAS_TRAZABILIDAD} eslabones más recientes de un total de {len(registros)}" in texto
+    assert "/api/trazabilidad/verificar-dispositivo" in texto
 
 
 # ── API: el endpoint entrega los eventos al documento ─────────────────────

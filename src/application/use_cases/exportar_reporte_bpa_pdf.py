@@ -424,6 +424,15 @@ class ExportarReporteBPAPDFUseCase:
             "alertas_truncadas": alertas_truncadas,
             "trazabilidad_truncada": trazabilidad_truncada,
             "limite_por_coleccion": LIMITE_REGISTROS_REPORTE,
+            # HU-38 esc. 3: si la trazabilidad se recorta, el PDF declara el total
+            # del periodo y cómo verificarlo completo (con el periodo exacto).
+            "trazabilidad_total": (
+                await self._trazabilidad_repository.contar(device_id=device_id, desde=fecha_desde, hasta=fecha_hasta)
+                if trazabilidad_truncada
+                else len(trazabilidad)
+            ),
+            "periodo_desde": _como_utc(fecha_desde).astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "periodo_hasta": _como_utc(fecha_hasta).astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         }
         checklists = await self._checklist_repository.listar_por_rango_fechas(
             fecha_desde.date().isoformat(), fecha_hasta.date().isoformat()

@@ -224,6 +224,11 @@ def _fmt_puerta(valor: Any) -> str:
     return "Abierta" if valor else "Cerrada"
 
 
+def _miles(valor: Any) -> str:
+    """Separador de miles con punto, como en el aviso de truncamiento."""
+    return f"{int(valor or 0):,}".replace(",", ".")
+
+
 def _fmt_duracion(desde: Any, hasta: Any) -> str:
     if not isinstance(desde, datetime) or not isinstance(hasta, datetime):
         return "—"
@@ -548,6 +553,11 @@ class GeneradorReporteBPAPDF:
             "(incidentes, fallas de sensor, buffer saturado y brechas) en la sección 6. Para obtener el detalle completo, "
             "divida el período en rangos más cortos y conserve todos los reportes parciales como un único legajo."
         ).replace(",", ".")
+        if truncamiento.get("trazabilidad_truncada"):
+            detalle += (
+                f" La cadena de trazabilidad tiene <b>{_miles(truncamiento.get('trazabilidad_total'))}</b> eslabones "
+                "en el período: la sección 7 indica cómo obtener su verificación completa."
+            )
 
         contenido = [
             [Paragraph("<b>⚠ Reporte parcial: faltan registros del período en el detalle</b>", e["cuerpo"])],
@@ -913,7 +923,14 @@ class GeneradorReporteBPAPDF:
             ))
         return bloques
 
-    def _seccion_trazabilidad(self, registros: list[dict]) -> list:
+    def _seccion_trazabilidad(
+        self,
+        registros: list[dict],
+        truncamiento: dict | None = None,
+        device_id: str | None = None,
+        fecha_desde: str | None = None,
+        fecha_hasta: str | None = None,
+    ) -> list:
         e = self._estilos
         bloques = [
             Paragraph("7. Cadena de trazabilidad (evidencia SHA-256)", e["seccion"]),
@@ -947,16 +964,50 @@ class GeneradorReporteBPAPDF:
             Paragraph(
                 "Los hashes se muestran truncados a 32 de sus 64 caracteres hexadecimales por legibilidad. "
                 "El valor completo de cada eslabón está disponible en el módulo de Trazabilidad del sistema "
-                "y es el que emplea la verificación automática."
-                + (
-                    f" Se listan los {MAX_FILAS_TRAZABILIDAD} eslabones más recientes de {len(registros)}."
-                    if len(registros) > MAX_FILAS_TRAZABILIDAD
-                    else ""
-                ),
+                "y es el que emplea la verificación automática.",
                 e["nota"],
             )
         )
+        bloques += self._aviso_trazabilidad_parcial(registros, truncamiento or {}, device_id, fecha_desde, fecha_hasta)
         return bloques
+
+    def _aviso_trazabilidad_parcial(
+        self, registros: list[dict], truncamiento: dict, device_id: str | None,
+        fecha_desde: str | None, fecha_hasta: str | None,
+    ) -> list:
+        """HU-38 esc. 3: si la sección no lista todos los eslabones del período
+        (se muestran los 60 más recientes y la consulta se recorta a 10 000),
+        lo declara con el total exacto y con la verificación que cubre el
+        período completo. Nunca se omiten eslabones en silencio."""
+        total = truncamiento.get("trazabilidad_total") or len(registros)
+        recortada = bool(truncamiento.get("trazabilidad_truncada"))
+        if total <= MAX_FILAS_TRAZABILIDAD and not recortada:
+            return []
+        mostrados = min(MAX_FILAS_TRAZABILIDAD, len(registros))
+        texto = f"Se listan los {mostrados} eslabones más recientes de un total de {_miles(total)} en el período."
+        if recortada:
+            texto += (
+                f" La consulta de este documento se recortó a {_miles(truncamiento.get('limite_por_coleccion', 0))} "
+                "eslabones; el total proviene de un conteo del período completo."
+            )
+        periodo = f"&amp;desde={_texto(fecha_desde)}&amp;hasta={_texto(fecha_hasta)}" if fecha_desde and fecha_hasta else ""
+        if device_id:
+            verificacion = (
+                f"GET /api/trazabilidad/verificar-dispositivo?device_id={_texto(device_id)}{periodo} (HU-37), que "
+                f"recomputa todos los eslabones del dispositivo en el período; listado completo, paginado: "
+                f"GET /api/trazabilidad?device_id={_texto(device_id)}&amp;limite=1000&amp;offset=0"
+            )
+        else:
+            verificacion = (
+                "GET /api/trazabilidad/verificar (todas las cadenas) o, por dispositivo, "
+                f"GET /api/trazabilidad/verificar-dispositivo?device_id=…{periodo} (HU-37); listado completo, "
+                "paginado: GET /api/trazabilidad?limite=1000&amp;offset=0"
+            )
+        texto += (
+            f" Para la verificación completa: {verificacion}. El veredicto de la sección 2 se calculó sobre la "
+            "cadena completa, no sobre esta muestra."
+        )
+        return [Spacer(1, 3), Paragraph(f"<b>Trazabilidad parcial en este documento.</b> {texto}", self._estilos["nota"])]
 
     def _seccion_checklist(self, checklists: list[dict]) -> list:
         e = self._estilos
@@ -1065,7 +1116,13 @@ class GeneradorReporteBPAPDF:
         historia += self._seccion_alertas(alertas)
         historia += self._seccion_acciones(acciones or [])
         historia += self._seccion_eventos_operativos(eventos_operativos)
-        historia += self._seccion_trazabilidad(trazabilidad)
+        historia += self._seccion_trazabilidad(
+            trazabilidad,
+            truncamiento=truncamiento,
+            device_id=device_id,
+            fecha_desde=(truncamiento or {}).get("periodo_desde", fecha_desde),
+            fecha_hasta=(truncamiento or {}).get("periodo_hasta", fecha_hasta),
+        )
         historia += self._cierre()
 
         doc.build(historia, onFirstPage=self._decorar_pagina, onLaterPages=self._decorar_pagina)
