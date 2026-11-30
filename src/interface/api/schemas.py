@@ -425,6 +425,10 @@ class DetalleInconsistenciaResponse(BaseModel):
     indice: int | None = None
     tipo_discrepancia: Literal["payload_alterado", "enlace_roto", "no_verificable"] | None = None
     aislada: bool = False
+    # D3: degradación de versión de hash (v1/v2 tras el primer v3 de la cadena,
+    # o con hora desde el corte TRAZABILIDAD_V3_DESDE). `tipo_discrepancia`
+    # conserva sus valores para el frontend desplegado.
+    motivo: Literal["degradacion_version_hash", "version_hash_tras_corte"] | None = None
 
 
 class VerificacionIntegridadResponse(BaseModel):
@@ -452,6 +456,11 @@ class VerificacionIntegridadResponse(BaseModel):
     no_verificables: list[DetalleInconsistenciaResponse] = Field(default_factory=list)
     # HU-38: hash_actual completo (64 hex) del último eslabón examinado.
     hash_final: str | None = None
+    # D3: protección frente a la degradación de versión. `limitada`: se
+    # admitieron eslabones v1/v2 y no hay corte externo configurado;
+    # `corte_externo`: los admitidos son anteriores a TRAZABILIDAD_V3_DESDE.
+    proteccion_degradacion: Literal["no_aplica", "corte_externo", "limitada"] = "no_aplica"
+    trazabilidad_v3_desde: datetime | None = None
 
 
 class CadenaTrazabilidadResponse(BaseModel):
@@ -487,6 +496,8 @@ class EstadoRegistroSegmentoResponse(BaseModel):
         "lectura_sin_eslabon",
     ] | None = None
     chain_seq: int | None = None
+    # D3: ver DetalleInconsistenciaResponse.motivo.
+    motivo: Literal["degradacion_version_hash", "version_hash_tras_corte"] | None = None
     # Fila de thermal_readings contrastada (o la propia fila sin eslabón) y
     # campos encadenados en que difiere del eslabón.
     lectura_id: UUID | None = None
@@ -516,6 +527,9 @@ class VerificacionSegmentoResponse(BaseModel):
     versiones_hash: list[int] = Field(default_factory=list)
     # Hash del eslabón inmediatamente anterior al periodo (o génesis): el ancla.
     hash_ancla: str | None = None
+    # D3: ver VerificacionIntegridadResponse.proteccion_degradacion.
+    proteccion_degradacion: Literal["no_aplica", "corte_externo", "limitada"] = "no_aplica"
+    trazabilidad_v3_desde: datetime | None = None
 
 
 class ReporteBPAResponse(BaseModel):

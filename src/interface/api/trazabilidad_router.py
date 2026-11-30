@@ -120,6 +120,8 @@ async def verificar_integridad(
         total_no_verificables=resultado.total_no_verificables,
         no_verificables=[_detalle_response(r) for r in resultado.no_verificables],
         hash_final=resultado.hash_final,
+        proteccion_degradacion=resultado.proteccion_degradacion.value,
+        trazabilidad_v3_desde=resultado.trazabilidad_v3_desde,
     )
 
 
@@ -142,6 +144,7 @@ def _detalle_response(d: DetalleInconsistencia) -> DetalleInconsistenciaResponse
         id=d.id, tipo_evento=d.tipo_evento, timestamp=d.timestamp,
         hash_esperado=d.hash_esperado, hash_almacenado=d.hash_almacenado, mensaje=d.mensaje,
         chain_id=d.chain_id, indice=d.indice, tipo_discrepancia=d.tipo_discrepancia.value, aislada=d.aislada,
+        motivo=d.motivo.value if d.motivo else None,
     )
 
 
@@ -197,6 +200,14 @@ async def verificar_integridad_por_dispositivo(
                 str(resultado.primer_lectura_sin_eslabon) if resultado.primer_lectura_sin_eslabon else None
             ),
             "hash_ancla": resultado.hash_ancla,
+            # D3: la constancia (y el reporte BPA que la cita) no queda como
+            # «íntegra» a secas si la protección contra la degradación de
+            # versión es limitada. Claves nuevas: las constancias anteriores
+            # no las llevan y se siguen leyendo igual.
+            "proteccion_degradacion": resultado.proteccion_degradacion.value,
+            "trazabilidad_v3_desde": (
+                resultado.trazabilidad_v3_desde.isoformat() if resultado.trazabilidad_v3_desde else None
+            ),
             "usuario_id": str(usuario.id),
         },
         device_id=device_id,
@@ -219,6 +230,7 @@ async def verificar_integridad_por_dispositivo(
                 estado=r.estado.value,
                 tipo_discrepancia=r.tipo_discrepancia.value if r.tipo_discrepancia else None,
                 chain_seq=r.chain_seq,
+                motivo=r.motivo.value if r.motivo else None,
                 lectura_id=r.lectura_id,
                 campos_discrepantes=list(r.campos_discrepantes),
                 origen_id=r.origen_id,
@@ -233,6 +245,8 @@ async def verificar_integridad_por_dispositivo(
         total_no_verificables=resultado.total_no_verificables,
         versiones_hash=list(resultado.versiones_hash),
         hash_ancla=resultado.hash_ancla,
+        proteccion_degradacion=resultado.proteccion_degradacion.value,
+        trazabilidad_v3_desde=resultado.trazabilidad_v3_desde,
     )
 
 

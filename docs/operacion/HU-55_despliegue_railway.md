@@ -55,6 +55,7 @@ El cron de respaldo (`respaldo-postgres`) ya tiene en su panel `Dockerfile.respa
 | `ENVIRONMENT` | `production` |
 | `DATABASE_URL` | referencia `${{Postgres.DATABASE_URL}}` |
 | `JWT_SECRET_KEY`, `TRAZABILIDAD_HMAC_KEY` | dos secretos aleatorios distintos de ≥ 32 bytes |
+| `TRAZABILIDAD_V3_DESDE` | opcional (D3). Fecha-hora ISO 8601 con zona horaria, p. ej. `2026-12-01T00:00:00-05:00`: desde esa hora todo eslabón de trazabilidad debe ser v3 (HMAC). Exige `TRAZABILIDAD_HMAC_KEY`; sin zona horaria el arranque falla. Vacía o ausente = sin corte (la verificación informa `proteccion_degradacion = limitada` si hay eslabones v2 legados). **Hoy no está definida en producción; la fecha está pendiente**. Cómo elegirla: `docs/operacion/HASH_CANONICO.md`, «Degradación de versión» |
 | `CORS_ORIGINS` | `["https://<frontend>.vercel.app"]` |
 | `ALLOWED_HOSTS` | `["<servicio>.up.railway.app"]` |
 | `MQTT_HOST`, `MQTT_PORT=8883`, `MQTT_USERNAME`, `MQTT_PASSWORD`, `MQTT_TLS_ENABLED=true` | instancia EMQX Cloud Serverless |

@@ -9,6 +9,7 @@ from uuid import UUID
 from src.application.use_cases.registrar_hash_encadenado import (
     RegistrarHashEncadenadoUseCase,
     clave_hmac_trazabilidad,
+    corte_v3_trazabilidad,
 )
 from src.domain.entities.lectura_termica import ORIGEN_DISPOSITIVO, ORIGEN_MANUAL, LecturaTermica
 from src.domain.entities.registro_trazabilidad import RegistroTrazabilidad
@@ -28,6 +29,14 @@ _MENSAJE_SIN_CLAVE = (
 )
 _MENSAJE_PAYLOAD_ALTERADO = "Alteración detectada: el payload fue modificado post-registro"
 _MENSAJE_ENLACE_ROTO = "Enlace roto: previous_hash no coincide con el hash almacenado del eslabón anterior"
+_MENSAJE_DEGRADACION = (
+    "Degradación de versión de hash: eslabón sin HMAC (v1/v2) posterior a un eslabón v3 de la misma "
+    "cadena; tras el primer v3, todo eslabón debe ser v3"
+)
+_MENSAJE_TRAS_CORTE = (
+    "Versión de hash no admitida: eslabón sin HMAC (v1/v2) con hora igual o posterior al corte "
+    "TRAZABILIDAD_V3_DESDE, desde el cual todo eslabón debe ser v3"
+)
 
 # HU-26 escenario 4: qué comprueba (y qué no) el resultado de la verificación.
 # Redacción del criterio de aceptación: comprueba consistencia y detecta las
@@ -48,6 +57,21 @@ ALCANCE_HMAC = (
     "Eslabones v3 (HMAC-SHA256): la protección supone que la clave de trazabilidad, guardada fuera "
     "de la base de datos, se mantenga secreta."
 )
+# D3: sin un corte externo a la base, la monotonía por cadena no distingue los
+# eslabones v1/v2 anteriores al primer v3 (ni una cadena reescrita entera sin
+# ningún v3) de una reescritura hecha sin la clave.
+ALCANCE_DEGRADACION_LIMITADA = (
+    "Protección contra la degradación de versión limitada: no hay un corte TRAZABILIDAD_V3_DESDE "
+    "configurado fuera de la base de datos. Tras el primer eslabón v3 de una cadena, uno con versión "
+    "anterior se informa como ruptura; pero los eslabones v1/v2 anteriores a ese primer v3, o una "
+    "cadena reescrita por completo sin ningún v3, no se distinguen de una reescritura hecha sin la clave."
+)
+ALCANCE_CORTE_V3 = (
+    "Corte de versión configurado fuera de la base de datos (TRAZABILIDAD_V3_DESDE = {corte}): desde "
+    "esa hora todo eslabón debe ser v3 y uno con versión anterior se informa como ruptura. Los "
+    "eslabones v1/v2 con hora anterior al corte se verifican con SHA-256 sin clave: una reescritura "
+    "completa de una cadena sin ningún v3 y con horas anteriores al corte podría no detectarse."
+)
 # Texto completo (ambos mecanismos): el que se declara cuando no se sabe qué
 # versiones intervienen. Se conserva el nombre por compatibilidad.
 ALCANCE_VERIFICACION = f"{ALCANCE_BASE} {ALCANCE_SIN_CLAVE} {ALCANCE_HMAC}"
@@ -65,6 +89,59 @@ def alcance_para_versiones(versiones: Iterable[int]) -> str:
     if any(v >= HASH_FORMULA_VERSION_HMAC for v in presentes):
         partes.append(ALCANCE_HMAC)
     return " ".join(partes)
+
+
+class MotivoRuptura(StrEnum):
+    """D3: por qué un eslabón cuyo sello y enlace cuadran es aun así una
+    ruptura. Se informa junto a `tipo_discrepancia`, que conserva sus valores
+    (el frontend desplegado los traduce): el sello almacenado no es el que el
+    sistema escribió, así que el contenido sellado se modificó tras registrarse."""
+
+    # Regla 1: v1/v2 posterior (por chain_seq) al primer v3 de su cadena.
+    DEGRADACION_VERSION_HASH = "degradacion_version_hash"
+    # Regla 2: v1/v2 con timestamp >= TRAZABILIDAD_V3_DESDE.
+    VERSION_HASH_TRAS_CORTE = "version_hash_tras_corte"
+
+
+class ProteccionDegradacion(StrEnum):
+    """D3: cuánto protege la verificación contra una degradación de versión."""
+
+    # Todos los eslabones admitidos son v3 (o no hubo eslabones).
+    NO_APLICA = "no_aplica"
+    # Hay eslabones v1/v2 admitidos, todos con hora anterior al corte externo.
+    CORTE_EXTERNO = "corte_externo"
+    # Hay eslabones v1/v2 admitidos y no hay corte externo configurado.
+    LIMITADA = "limitada"
+
+
+def _motivo_degradacion(
+    registro: RegistroTrazabilidad, hay_v3_previo: bool, corte: datetime | None
+) -> MotivoRuptura | None:
+    """D3: la versión de un eslabón la escribe quien escribe en la base, así
+    que no basta con verificar cada uno con la fórmula de SU versión."""
+    if registro.hash_version >= HASH_FORMULA_VERSION_HMAC:
+        return None
+    if hay_v3_previo:
+        return MotivoRuptura.DEGRADACION_VERSION_HASH
+    if corte is not None and _a_utc(registro.timestamp) >= corte:
+        return MotivoRuptura.VERSION_HASH_TRAS_CORTE
+    return None
+
+
+def _proteccion(hay_inferior_admitido: bool, corte: datetime | None) -> ProteccionDegradacion:
+    if not hay_inferior_admitido:
+        return ProteccionDegradacion.NO_APLICA
+    return ProteccionDegradacion.CORTE_EXTERNO if corte is not None else ProteccionDegradacion.LIMITADA
+
+
+def _alcance(versiones: Iterable[int], proteccion: ProteccionDegradacion, corte: datetime | None) -> str:
+    """HU-26 esc. 4 + D3: alcance por versión y límite frente a la degradación."""
+    texto = alcance_para_versiones(versiones)
+    if proteccion == ProteccionDegradacion.LIMITADA:
+        return f"{texto} {ALCANCE_DEGRADACION_LIMITADA}"
+    if proteccion == ProteccionDegradacion.CORTE_EXTERNO and corte is not None:
+        return f"{texto} {ALCANCE_CORTE_V3.format(corte=corte.isoformat())}"
+    return texto
 
 
 EVENTO_CORRUPCION_DETECTADA = "CORRUPCION_CADENA_DETECTADA"
@@ -118,6 +195,8 @@ class DetalleInconsistencia:
     indice: int = 0
     tipo_discrepancia: TipoDiscrepancia = TipoDiscrepancia.PAYLOAD_ALTERADO
     aislada: bool = False
+    # D3: degradación de versión (sello y enlace pueden cuadrar igual).
+    motivo: MotivoRuptura | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -147,6 +226,9 @@ class ResultadoVerificacion:
     # Versiones de hash de los eslabones examinados (alcance por versión).
     versiones_hash: tuple[int, ...] = ()
     chain_id: str | None = None
+    # D3: protección frente a la degradación de versión y corte externo vigente.
+    proteccion_degradacion: ProteccionDegradacion = ProteccionDegradacion.NO_APLICA
+    trazabilidad_v3_desde: datetime | None = None
 
 
 @dataclass(slots=True)
@@ -158,6 +240,8 @@ class _EstadoPorCadena:
     # Hash del eslabón previo a cada ruptura: el evento de emergencia se ancla ahí.
     anclas: dict[str, str] = field(default_factory=dict)
     integra_desde: datetime | None = None
+    # D3: la cadena ya tuvo un eslabón v3 (en orden de chain_seq).
+    hay_v3: bool = False
 
 
 def _detalle(
@@ -165,12 +249,20 @@ def _detalle(
     calculado: str | None,
     indice: int,
     tipo: TipoDiscrepancia,
+    motivo: MotivoRuptura | None = None,
 ) -> DetalleInconsistencia:
     mensaje = {
         TipoDiscrepancia.NO_VERIFICABLE: _MENSAJE_SIN_CLAVE,
         TipoDiscrepancia.ENLACE_ROTO: _MENSAJE_ENLACE_ROTO,
         TipoDiscrepancia.PAYLOAD_ALTERADO: _MENSAJE_PAYLOAD_ALTERADO,
     }[tipo]
+    if motivo is not None and tipo == TipoDiscrepancia.PAYLOAD_ALTERADO:
+        # Un enlace roto se explica por sí mismo; si el enlace cuadra, la
+        # ruptura es la degradación.
+        mensaje = {
+            MotivoRuptura.DEGRADACION_VERSION_HASH: _MENSAJE_DEGRADACION,
+            MotivoRuptura.VERSION_HASH_TRAS_CORTE: _MENSAJE_TRAS_CORTE,
+        }[motivo]
     return DetalleInconsistencia(
         id=registro.id,
         tipo_evento=registro.tipo_evento,
@@ -181,6 +273,7 @@ def _detalle(
         chain_id=registro.chain_id,
         indice=indice,
         tipo_discrepancia=tipo,
+        motivo=motivo,
     )
 
 
@@ -205,6 +298,12 @@ class VerificarIntegridadRegistroUseCase:
     - REGISTRO_AISLADO_CORRUPCION (HU-47, aislamiento): bloque génesis de un
       tramo nuevo; si todas las rupturas están aisladas, la cadena se informa
       como `ruptura_aislada` e íntegra desde ese bloque.
+
+    D3: la versión de hash la guarda cada eslabón, y quien escribe en la base
+    puede cambiarla. Por eso, además de la fórmula de su versión, un eslabón
+    v1/v2 es ruptura si sigue (por chain_seq) al primer v3 de su cadena, o si
+    su hora es igual o posterior al corte externo TRAZABILIDAD_V3_DESDE. Sin
+    corte, y con eslabones v1/v2 admitidos, se declara la protección limitada.
 
     Un eslabón v3 sin clave HMAC disponible NO es una ruptura: su enlace se
     comprueba igual, pero su sello no; la verificación se informa como
@@ -237,6 +336,8 @@ class VerificarIntegridadRegistroUseCase:
         # BE-019: recorrido en streaming, sin materializar la cadena entera en
         # memoria (es una tabla que solo crece, en una instancia de 512 MB).
         clave = clave_hmac_trazabilidad()
+        corte = corte_v3_trazabilidad()
+        hay_inferior_admitido = False
         cadenas: dict[str, _EstadoPorCadena] = {}
         rupturas: list[DetalleInconsistencia] = []
         no_verificables: list[DetalleInconsistencia] = []
@@ -263,6 +364,12 @@ class VerificarIntegridadRegistroUseCase:
             )
             # True: sello verificado; False: sello alterado; None: sin clave.
             sello = None if calculado is None else calculado == registro.hash_actual
+            # D3: degradación de versión (regla 1, monotonía; regla 2, corte).
+            motivo = _motivo_degradacion(registro, cadena.hay_v3, corte)
+            if registro.hash_version >= HASH_FORMULA_VERSION_HMAC:
+                cadena.hay_v3 = True
+            elif motivo is None:
+                hay_inferior_admitido = True
             # Como antes: todo lo que sigue a la primera ruptura de su cadena.
             tras_ruptura = cadena.rupturas > 0
             if tras_ruptura:
@@ -271,6 +378,7 @@ class VerificarIntegridadRegistroUseCase:
 
             if (
                 sello is not False
+                and motivo is None
                 and registro.tipo_evento == EVENTO_REGISTRO_AISLADO
                 and registro.previous_hash == GENESIS_HASH
             ):
@@ -285,6 +393,7 @@ class VerificarIntegridadRegistroUseCase:
                 continue
             if (
                 sello is not False
+                and motivo is None
                 and registro.tipo_evento == EVENTO_CORRUPCION_DETECTADA
                 and cadena.anclas.get(referido) == registro.previous_hash
             ):
@@ -298,11 +407,11 @@ class VerificarIntegridadRegistroUseCase:
                 continue
 
             enlace_ok = registro.previous_hash == cadena.anterior
-            if enlace_ok and sello is True:
+            if enlace_ok and sello is True and motivo is None:
                 cadena.posteriores_consistentes += tras_ruptura
                 cadena.anterior = registro.hash_actual
                 continue
-            if enlace_ok and sello is None:
+            if enlace_ok and sello is None and motivo is None:
                 # El enlace con lo almacenado se comprobó; el sello HMAC no se
                 # puede comprobar sin la clave: no se da por íntegro ni por roto.
                 _anotar_no_verificable(no_verificables, registro, indice)
@@ -315,16 +424,29 @@ class VerificarIntegridadRegistroUseCase:
             cadena.rupturas += 1
             total_rupturas += 1
             cadena.anclas[str(registro.id)] = cadena.anterior
+            if motivo is not None:
+                # El sello que debería tener: el HMAC (v3) de lo almacenado.
+                calculado = hash_esperado(
+                    HASH_FORMULA_VERSION_HMAC,
+                    registro.chain_id,
+                    registro.previous_hash,
+                    timestamp_canonico(registro.timestamp),
+                    registro.payload,
+                    clave,
+                )
             if len(rupturas) < MAX_RUPTURAS_DETALLADAS:
-                rupturas.append(_detalle(registro, calculado, indice, tipo))
+                rupturas.append(_detalle(registro, calculado, indice, tipo, motivo))
             # El curso real continúa desde el hash almacenado: el siguiente
             # eslabón se compara con lo que quedó guardado, no con lo ideal.
             cadena.anterior = registro.hash_actual
 
+        proteccion = _proteccion(hay_inferior_admitido, corte)
         comunes = {
             "total_registros": total,
             "hash_final": ultimo_hash,
-            "alcance": alcance_para_versiones(versiones),
+            "alcance": _alcance(versiones, proteccion, corte),
+            "proteccion_degradacion": proteccion,
+            "trazabilidad_v3_desde": corte,
             "total_no_verificables": total_no_verificables,
             "no_verificables": tuple(no_verificables),
             "versiones_hash": tuple(sorted(versiones)),
@@ -405,6 +527,7 @@ class VerificarIntegridadRegistroUseCase:
                 "hash_esperado": detalle.hash_esperado,
                 "hash_almacenado": detalle.hash_almacenado,
                 "tipo_discrepancia": detalle.tipo_discrepancia.value,
+                "motivo": detalle.motivo.value if detalle.motivo else None,
                 "registros_posteriores_afectados": posteriores,
             },
         )
@@ -449,6 +572,8 @@ class EstadoRegistroSegmento:
     estado: EstadoRegistro = EstadoRegistro.INTEGRO
     tipo_discrepancia: TipoDiscrepancia | None = None
     chain_seq: int | None = None
+    # D3: degradación de versión de hash.
+    motivo: MotivoRuptura | None = None
     # HU-37 esc. 2: fila de thermal_readings contrastada con este eslabón (o
     # la propia fila, si no tiene eslabón) y campos en que difiere de él.
     lectura_id: UUID | None = None
@@ -591,6 +716,9 @@ class ResultadoVerificacionSegmento:
     # HU-37 esc. 2: primera fila de thermal_readings sin eslabón (no es un
     # registro de trazabilidad: no se mezcla con primer_registro_inconsistente).
     primer_lectura_sin_eslabon: UUID | None = None
+    # D3: protección frente a la degradación de versión y corte externo vigente.
+    proteccion_degradacion: ProteccionDegradacion = ProteccionDegradacion.NO_APLICA
+    trazabilidad_v3_desde: datetime | None = None
 
 
 class VerificarIntegridadPorDispositivoYPeriodoUseCase:
@@ -605,6 +733,9 @@ class VerificarIntegridadPorDispositivoYPeriodoUseCase:
     anterior al periodo (o génesis si el periodo empieza en el primer
     registro de la cadena) y verifica secuencialmente todos los bloques del
     periodo, en orden de chain_seq.
+
+    D3: aplica las mismas reglas de degradación de versión que la
+    verificación completa (monotonía sobre la cadena entera y corte externo).
 
     Igual que la verificación completa, reconoce los bloques que el propio
     sistema ancla fuera de la secuencia (aviso de corrupción anclado al último
@@ -645,6 +776,7 @@ class VerificarIntegridadPorDispositivoYPeriodoUseCase:
         def en_periodo(registro: RegistroTrazabilidad) -> bool:
             return desde <= _a_utc(registro.timestamp) <= hasta
 
+        corte = corte_v3_trazabilidad()
         indices_en_rango = [i for i, r in enumerate(cadena) if en_periodo(r)]
         if not indices_en_rango and not lecturas:
             return ResultadoVerificacionSegmento(
@@ -654,6 +786,7 @@ class VerificarIntegridadPorDispositivoYPeriodoUseCase:
                 integra=True,
                 total_bloques_verificados=0,
                 registros_del_dispositivo=[],
+                trazabilidad_v3_desde=corte,
             )
         if indices_en_rango:
             inicio, fin = indices_en_rango[0], indices_en_rango[-1]
@@ -677,6 +810,12 @@ class VerificarIntegridadPorDispositivoYPeriodoUseCase:
         posicion = {str(r.id): i for i, r in enumerate(cadena)}
 
         clave = clave_hmac_trazabilidad()
+        # D3: la monotonía se evalúa sobre la cadena completa: el primer v3
+        # puede quedar antes del periodo.
+        primer_v3 = next(
+            (i for i, r in enumerate(cadena) if r.hash_version >= HASH_FORMULA_VERSION_HMAC), len(cadena)
+        )
+        hay_inferior_admitido = False
         registros_dispositivo: list[EstadoRegistroSegmento] = []
         corruptos = no_verificables = 0
         versiones: set[int] = set()
@@ -692,12 +831,17 @@ class VerificarIntegridadPorDispositivoYPeriodoUseCase:
                 clave,
             )
             sello = None if calculado is None else calculado == registro.hash_actual
+            motivo = _motivo_degradacion(registro, indice > primer_v3, corte)
+            if registro.hash_version < HASH_FORMULA_VERSION_HMAC and motivo is None:
+                hay_inferior_admitido = True
             enlace_ok = registro.previous_hash == previous_hash or self._anclaje_del_sistema(
                 registro, cadena, posicion
             )
             if not enlace_ok:
                 estado, tipo = EstadoRegistro.CORRUPTO, TipoDiscrepancia.ENLACE_ROTO
-            elif sello is False:
+            elif sello is False or motivo is not None:
+                # D3: un v1/v2 degradado se informa como sello alterado (más
+                # el motivo), aunque su SHA-256 sin clave cuadre.
                 estado, tipo = EstadoRegistro.CORRUPTO, TipoDiscrepancia.PAYLOAD_ALTERADO
             elif sello is None:
                 estado, tipo = EstadoRegistro.NO_VERIFICABLE, TipoDiscrepancia.NO_VERIFICABLE
@@ -741,6 +885,7 @@ class VerificarIntegridadPorDispositivoYPeriodoUseCase:
                     estado=estado,
                     tipo_discrepancia=tipo,
                     chain_seq=registro.chain_seq,
+                    motivo=motivo,
                     lectura_id=lectura_id,
                     campos_discrepantes=campos,
                 )
@@ -810,6 +955,7 @@ class VerificarIntegridadPorDispositivoYPeriodoUseCase:
             estado_segmento = EstadoSegmento.NO_CONCLUIDA
         else:
             estado_segmento = EstadoSegmento.INTEGRA
+        proteccion = _proteccion(hay_inferior_admitido, corte)
         return ResultadoVerificacionSegmento(
             device_id=device_id,
             desde=desde,
@@ -823,8 +969,10 @@ class VerificarIntegridadPorDispositivoYPeriodoUseCase:
             total_no_verificables=no_verificables,
             versiones_hash=tuple(sorted(versiones)),
             hash_ancla=ancla,
-            alcance=alcance_para_versiones(versiones),
+            alcance=_alcance(versiones, proteccion, corte),
             primer_lectura_sin_eslabon=primera_sin_eslabon,
+            proteccion_degradacion=proteccion,
+            trazabilidad_v3_desde=corte,
         )
 
     async def _bases_de_arranque(
