@@ -46,12 +46,18 @@ class MensajeCorreo:
     # Versión HTML opcional: el cuerpo de texto sigue siendo la alternativa para clientes
     # que no la muestran (multipart/alternative) y es lo que ve un lector de pantalla.
     html: str | None = None
+    # HU-52 esc. 2: pares (nombre, valor) que el proveedor devuelve en sus avisos
+    # de estado (rebote/falla) para vincularlos a la alerta o al incidente.
+    # Solo los usa el transporte HTTP (Resend `tags`).
+    etiquetas: tuple[tuple[str, str], ...] = ()
 
 
 class TransporteEmail(Protocol):
     nombre: str
 
-    async def enviar(self, mensaje: MensajeCorreo) -> None: ...
+    async def enviar(self, mensaje: MensajeCorreo) -> str | None:
+        """Devuelve el id del mensaje en el proveedor si lo informa (HU-52)."""
+        ...
 
 
 class SmtpTransporte:
@@ -93,12 +99,15 @@ class SmtpTransporte:
 class HttpApiTransporte:
     nombre = "http_api"
 
-    def __init__(self, settings: Settings) -> None:
+    def __init__(self, settings: Settings, transport: httpx.AsyncBaseTransport | None = None) -> None:
         self._settings = settings
+        self._transport = transport
 
-    async def enviar(self, mensaje: MensajeCorreo) -> None:
+    async def enviar(self, mensaje: MensajeCorreo) -> str | None:
+        """HU-52 esc. 2: envía las `etiquetas` como `tags` de Resend (vuelven en
+        el aviso de rebote) y devuelve el `id` que asigna el proveedor."""
         try:
-            async with httpx.AsyncClient(timeout=TIMEOUT_SEGUNDOS) as cliente:
+            async with httpx.AsyncClient(timeout=TIMEOUT_SEGUNDOS, transport=self._transport) as cliente:
                 respuesta = await cliente.post(
                     self._settings.email_api_url,
                     headers={"Authorization": f"Bearer {self._settings.email_api_key}"},
@@ -108,6 +117,10 @@ class HttpApiTransporte:
                         "subject": mensaje.asunto,
                         "text": mensaje.cuerpo,
                         **({"html": mensaje.html} if mensaje.html else {}),
+                        **(
+                            {"tags": [{"name": k, "value": v} for k, v in mensaje.etiquetas]}
+                            if mensaje.etiquetas else {}
+                        ),
                     },
                 )
                 respuesta.raise_for_status()
@@ -117,6 +130,12 @@ class HttpApiTransporte:
             raise ErrorEnvioCorreo(f"HTTP {exc.response.status_code}") from exc
         except httpx.HTTPError as exc:
             raise ErrorEnvioCorreo(f"{type(exc).__name__}") from exc
+        try:
+            datos = respuesta.json()
+        except ValueError:
+            return None
+        identificador = datos.get("id") if isinstance(datos, dict) else None
+        return identificador[:100] if isinstance(identificador, str) and identificador else None
 
 
 # Único destino admitido para la redirección de Apps Script: el POST a

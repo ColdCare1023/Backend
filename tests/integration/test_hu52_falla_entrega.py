@@ -167,7 +167,9 @@ async def test_rebote_del_proveedor_queda_auditado(client, monkeypatch, db_sessi
         headers={"X-ColdCare-Webhook-Secreto": SECRETO},
     )
     assert respuesta.status_code == 202
-    assert respuesta.json() == {"registrado": True, "accion": "NOTIFICACION_REBOTADA"}
+    assert respuesta.json()["registrado"] is True
+    assert respuesta.json()["accion"] == "NOTIFICACION_REBOTADA"
+    assert respuesta.json()["vinculado"] is False  # la alerta no existe: se audita sin vincular
     filas = await _bitacora(db_session_factory, "NOTIFICACION_REBOTADA")
     assert len(filas) == 1
     assert filas[0]["destinatario"] == "q***@farmacia.pe"
@@ -191,6 +193,7 @@ async def test_formato_resend_falla_y_entregado(client, monkeypatch, db_session_
     )
 
     assert fallido.status_code == 202 and fallido.json()["accion"] == "NOTIFICACION_FALLIDA_PROVEEDOR"
-    assert entregado.status_code == 202 and entregado.json() == {"registrado": False, "accion": None}
+    assert entregado.status_code == 202
+    assert entregado.json()["registrado"] is False and entregado.json()["accion"] is None
     filas = await _bitacora(db_session_factory, "NOTIFICACION_FALLIDA_PROVEEDOR")
     assert len(filas) == 1 and filas[0]["mensaje_id"] == "re-9"

@@ -276,6 +276,10 @@ class Settings(BaseSettings):
     # proveedor (rebote/falla). Vacío o de menos de 32 caracteres = endpoint
     # desactivado (404). Se envía en la cabecera X-ColdCare-Webhook-Secreto.
     email_webhook_secreto: str = ""
+    # HU-52 esc. 2: secreto de firma del webhook de Resend («whsec_…», firma
+    # Svix en svix-id/svix-timestamp/svix-signature). Con él, Resend llama
+    # directamente al endpoint, sin relé. Vacío = no se acepta esa firma.
+    email_webhook_svix_secreto: str = ""
 
     telegram_enabled: bool = False
     telegram_bot_token: str = ""

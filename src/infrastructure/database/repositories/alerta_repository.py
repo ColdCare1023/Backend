@@ -177,6 +177,19 @@ class SQLAlchemyAlertaRepository(IAlertaRepository):
         await self._session.flush()
         return resultado.rowcount == 1
 
+    async def registrar_rebote(self, alerta_id: UUID) -> int | None:
+        """HU-52 esc. 2: el proveedor no entregó el correo que había aceptado.
+        El aviso vuelve a pendiente (`notificada_en` = NULL) y el envío rebotado
+        cuenta como intento (el éxito no lo contaba). None si no existe."""
+        model = await self._session.get(ThermalAlertModel, alerta_id)
+        if model is None:
+            return None
+        if model.notificada_en is not None:
+            model.notificada_en = None
+            model.notificacion_intentos = (model.notificacion_intentos or 0) + 1
+        await self._session.flush()
+        return model.notificacion_intentos
+
     async def registrar_intento_fallido(self, alerta_id: UUID) -> int:
         model = await self._session.get(ThermalAlertModel, alerta_id)
         if model is None:

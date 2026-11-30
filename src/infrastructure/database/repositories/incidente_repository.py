@@ -137,6 +137,15 @@ class SQLAlchemyIncidenteRepository(IIncidenteRepository):
         model.notificacion_intentos = (model.notificacion_intentos or 0) + 1
         await self._session.flush()
 
+    async def registrar_rebote(self, incidente_id: UUID) -> int | None:
+        """HU-52 esc. 2: como en las alertas; aquí el envío ya contó su intento."""
+        model = await self._session.get(IncidenteOperativoModel, incidente_id)
+        if model is None:
+            return None
+        model.notificado_en = None
+        await self._session.flush()
+        return model.notificacion_intentos or 0
+
     async def registrar_intento_fallido(self, incidente_id: UUID) -> int:
         model = await self._modelo(incidente_id)
         model.notificacion_intentos = (model.notificacion_intentos or 0) + 1

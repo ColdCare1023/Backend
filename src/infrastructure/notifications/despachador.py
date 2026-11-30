@@ -39,8 +39,9 @@ Una sola instancia por proceso (D1): se crea en el lifespan de FastAPI.
 import asyncio
 import logging
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
+from uuid import UUID
 
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -183,21 +184,9 @@ class DespachadorNotificaciones:
                     )
                     if a.id not in vistas
                 ]
-            lecturas = SQLAlchemyLecturaRepository(session)
-            avisos: list[AvisoExcursion | AvisoSinDatos] = []
-            for alerta in alertas:
-                lectura = await lecturas.obtener_por_id(alerta.lectura_inicial_id or alerta.reading_id)
-                avisos.append(
-                    AvisoExcursion(
-                        alerta_id=alerta.id,
-                        device_id=alerta.device_id,
-                        temperatura=lectura.temperatura_interna if lectura else None,
-                        captured_at=lectura.timestamp if lectura else alerta.created_at,
-                        received_at=lectura.received_at if lectura else None,
-                        time_quality=lectura.time_quality if lectura else None,
-                        nivel=alerta.nivel_riesgo,
-                    )
-                )
+            avisos: list[AvisoExcursion | AvisoSinDatos] = [
+                await _aviso_de_alerta(session, alerta) for alerta in alertas
+            ]
             repositorio_incidentes = SQLAlchemyIncidenteRepository(session)
             incidentes = await repositorio_incidentes.listar_pendientes_de_notificar(desde, self._max_intentos)
             if desde_reintentos is not None:
@@ -209,15 +198,7 @@ class DespachadorNotificaciones:
                     )
                     if i.id not in vistos
                 ]
-            for incidente in incidentes:
-                avisos.append(
-                    AvisoSinDatos(
-                        incidente_id=incidente.id, device_id=incidente.device_id, abierto_en=incidente.abierto_en,
-                        ultimo_reporte_en=incidente.ultimo_reporte_en, umbral_segundos=incidente.umbral_segundos,
-                        tipo=incidente.tipo, detalle=incidente.detalle,
-                        detectado_real_en=incidente.detectado_real_en,
-                    )
-                )
+            avisos += [_aviso_de_incidente(incidente) for incidente in incidentes]
         self.encolar_todos(avisos)
         if avisos:
             # D11: el barrido recoge también SIN_DATOS y los incidentes de HU-44.
@@ -281,8 +262,10 @@ class DespachadorNotificaciones:
                 frontend_url=self._settings.frontend_url,
                 dispositivo=dispositivo,
             )
+            # HU-52 esc. 2: el aviso de rebote del proveedor trae estas etiquetas.
+            mensaje = replace(mensaje, etiquetas=(("alerta_id", str(aviso.alerta_id)), ("device_id", aviso.device_id)))
             try:
-                await self._transporte.enviar(mensaje)
+                mensaje_id = await self._transporte.enviar(mensaje)
             except Exception as exc:
                 # Orden de bloqueos de la ingesta (HU-25): cadena del equipo y
                 # después la fila de la alerta. Se toma tras el envío, para no
@@ -323,6 +306,7 @@ class DespachadorNotificaciones:
                     "latencia_s": latencia,
                     "diferida": aviso.diferida,
                     "intento": alerta.notificacion_intentos + 1,
+                    "mensaje_id": mensaje_id if isinstance(mensaje_id, str) else None,
                 },
             )
             await session.commit()
@@ -365,8 +349,11 @@ class DespachadorNotificaciones:
                 frontend_url=self._settings.frontend_url,
                 dispositivo=dispositivo,
             )
+            mensaje = replace(
+                mensaje, etiquetas=(("incidente_id", str(aviso.incidente_id)), ("device_id", aviso.device_id))
+            )
             try:
-                await self._transporte.enviar(mensaje)
+                mensaje_id = await self._transporte.enviar(mensaje)
             except Exception as exc:
                 await trazabilidad.bloquear_cadena(aviso.device_id)  # mismo orden que la ingesta
                 intentos = await incidentes.registrar_intento_fallido(aviso.incidente_id)
@@ -392,7 +379,11 @@ class DespachadorNotificaciones:
                 auditoria,
                 "NOTIFICACION_ENVIADA",
                 aviso,
-                {"destinatario": enmascarar_emails(destinatario), "intento": incidente.notificacion_intentos + 1},
+                {
+                    "destinatario": enmascarar_emails(destinatario),
+                    "intento": incidente.notificacion_intentos + 1,
+                    "mensaje_id": mensaje_id if isinstance(mensaje_id, str) else None,
+                },
             )
             await session.commit()
             logger.info("Aviso SIN_DATOS enviado para %s (incidente %s)", aviso.device_id, aviso.incidente_id)
@@ -480,6 +471,29 @@ class DespachadorNotificaciones:
         except Exception:  # pragma: no cover - el canal ya traga sus fallos
             logger.exception("Fallo en canales opcionales para %s", aviso.device_id)
 
+    async def reprogramar_tras_rebote(
+        self, *, alerta_id: UUID | None, incidente_id: UUID | None, intentos: int
+    ) -> bool:
+        """HU-52 esc. 2: el proveedor avisó que no entregó un correo ya aceptado
+        (rebote/falla). El endpoint de estado ya devolvió el aviso a pendiente
+        (`notificada_en`/`notificado_en` = NULL, intento contado); aquí se le
+        aplica la misma política de reintentos (espera según `intentos`). Si ya
+        se agotaron, no se reprograma. Devuelve True si quedó programado."""
+        if intentos >= self._max_intentos:
+            return False
+        async with self._session_factory() as session:
+            aviso: AvisoExcursion | AvisoSinDatos | None = None
+            if alerta_id is not None:
+                alerta = await SQLAlchemyAlertaRepository(session).obtener_por_id(alerta_id)
+                aviso = await _aviso_de_alerta(session, alerta) if alerta is not None else None
+            elif incidente_id is not None:
+                incidente = await SQLAlchemyIncidenteRepository(session).obtener(incidente_id)
+                aviso = _aviso_de_incidente(incidente) if incidente is not None else None
+        if aviso is None:
+            return False
+        self._programar_reintento(aviso, intentos)
+        return True
+
     def _programar_reintento(self, aviso: AvisoExcursion | AvisoSinDatos, intentos: int) -> None:
         espera = self._esperas[min(intentos - 1, len(self._esperas) - 1)] if self._esperas else 0
 
@@ -490,3 +504,25 @@ class DespachadorNotificaciones:
         tarea = asyncio.create_task(reencolar())
         self._reintentos.add(tarea)
         tarea.add_done_callback(self._reintentos.discard)
+
+
+async def _aviso_de_alerta(session: AsyncSession, alerta) -> AvisoExcursion:
+    lectura = await SQLAlchemyLecturaRepository(session).obtener_por_id(alerta.lectura_inicial_id or alerta.reading_id)
+    return AvisoExcursion(
+        alerta_id=alerta.id,
+        device_id=alerta.device_id,
+        temperatura=lectura.temperatura_interna if lectura else None,
+        captured_at=lectura.timestamp if lectura else alerta.created_at,
+        received_at=lectura.received_at if lectura else None,
+        time_quality=lectura.time_quality if lectura else None,
+        nivel=alerta.nivel_riesgo,
+    )
+
+
+def _aviso_de_incidente(incidente) -> AvisoSinDatos:
+    return AvisoSinDatos(
+        incidente_id=incidente.id, device_id=incidente.device_id, abierto_en=incidente.abierto_en,
+        ultimo_reporte_en=incidente.ultimo_reporte_en, umbral_segundos=incidente.umbral_segundos,
+        tipo=incidente.tipo, detalle=incidente.detalle,
+        detectado_real_en=incidente.detectado_real_en,
+    )
