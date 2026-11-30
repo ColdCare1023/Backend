@@ -527,7 +527,10 @@ async def test_hu38_esc3_la_trazabilidad_recortada_declara_el_total_y_la_verific
             )
         ).scalar_one()
     truncamiento = datos["truncamiento"]
+    # HU-38: la sección 7 es una muestra con el total contado sobre el periodo
+    # completo; eso no hace al documento incompleto.
     assert truncamiento["trazabilidad_truncada"] is True
+    assert truncamiento["truncado"] is False
     assert truncamiento["trazabilidad_total"] == total > 3
 
     texto = _textos(GeneradorReporteBPAPDF()._seccion_trazabilidad(
@@ -537,7 +540,11 @@ async def test_hu38_esc3_la_trazabilidad_recortada_declara_el_total_y_la_verific
     assert f"de un total de {total}" in texto
     assert "/api/trazabilidad/verificar-dispositivo" in texto
     assert truncamiento["periodo_desde"] in texto  # el periodo exacto, para reproducirla
-    aviso = _textos(GeneradorReporteBPAPDF()._aviso_truncamiento(truncamiento))
+    assert GeneradorReporteBPAPDF()._aviso_truncamiento(truncamiento) == []
+    # Si además se recortan las alertas, el aviso cita el total de eslabones.
+    aviso = _textos(GeneradorReporteBPAPDF()._aviso_truncamiento(
+        {**truncamiento, "truncado": True, "alertas_truncadas": True}
+    ))
     assert f"<b>{total}</b> eslabones" in aviso and "sección 7" in aviso
 
 

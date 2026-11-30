@@ -5,19 +5,17 @@ from uuid import UUID
 
 import anyio
 
-from src.application.use_cases.consultar_serie_termica import detectar_brechas
-from src.application.use_cases.exportar_reporte_bpa import (
-    LIMITE_REGISTROS_REPORTE,
-    listar_detectando_truncamiento,
+from src.application.use_cases import exportar_reporte_bpa
+from src.application.use_cases.exportar_reporte_bpa import listar_detectando_truncamiento
+from src.application.use_cases.resumen_periodo import (
+    UN_DIA,
+    brechas_de_equipos,
+    dispositivos_del_reporte,
+    ultima_verificacion,
 )
 from src.application.use_cases.ubicacion_periodo import equipos_del_periodo
-from src.application.use_cases.verificar_integridad_registro import (
-    ALCANCE_CORTE_V3,
-    ALCANCE_DEGRADACION_LIMITADA,
-    ProteccionDegradacion,
-    VerificarIntegridadRegistroUseCase,
-)
-from src.application.use_cases.vigilar_sin_datos import N_INTERVALOS_SIN_DATOS, umbral_sin_datos
+from src.application.use_cases.verificar_integridad_registro import VerificarIntegridadRegistroUseCase
+from src.application.use_cases.vigilar_sin_datos import N_INTERVALOS_SIN_DATOS
 from src.domain.entities.lectura_termica import LecturaTermica
 from src.domain.repositories.i_accion_correctiva_repository import IAccionCorrectivaRepository
 from src.domain.repositories.i_alerta_repository import IAlertaRepository
@@ -28,13 +26,16 @@ from src.domain.repositories.i_incidente_repository import IIncidenteRepository
 from src.domain.repositories.i_lectura_repository import ILecturaRepository
 from src.domain.repositories.i_reporte_repository import IReporteRepository
 from src.domain.repositories.i_trazabilidad_repository import ITrazabilidadRepository
-from src.infrastructure.pdf.generador_pdf import GeneradorReporteBPAPDF
+from src.infrastructure.pdf.generador_pdf import (
+    MAX_FILAS_LECTURAS,
+    MAX_FILAS_TRAZABILIDAD,
+    GeneradorReporteBPAPDF,
+)
 
 # Rango objetivo de conservación de medicamentos termolábiles refrigerados
 # (Manual de BPA, RM N.º 132-2015/MINSA).
 TEMP_MIN_RANGO = 2.0
 TEMP_MAX_RANGO = 8.0
-VERIFICACIONES_POR_PAGINA = 200
 
 
 def _como_utc(valor: datetime) -> datetime:
@@ -64,6 +65,8 @@ def _calcular_estadisticas(lecturas: list[LecturaTermica]) -> dict:
         if lectura.temperatura_interna is not None
     ]
     en_rango = sum(1 for t in temperaturas if TEMP_MIN_RANGO <= t <= TEMP_MAX_RANGO)
+    bajo = sum(1 for t in temperaturas if t < TEMP_MIN_RANGO)
+    sobre = sum(1 for t in temperaturas if t > TEMP_MAX_RANGO)
 
     por_nivel: dict[str, int] = {}
     for lectura in lecturas:
@@ -82,6 +85,9 @@ def _calcular_estadisticas(lecturas: list[LecturaTermica]) -> dict:
         "temp_minima": min(temperaturas) if temperaturas else None,
         "temp_maxima": max(temperaturas) if temperaturas else None,
         "temp_promedio": (sum(temperaturas) / len(temperaturas)) if temperaturas else None,
+        "lecturas_fuera_rango": bajo + sobre,
+        "lecturas_bajo_rango": bajo,
+        "lecturas_sobre_rango": sobre,
         # Calculadas sobre las lecturas cargadas (pueden estar recortadas).
         "fuente": "muestra",
     }
@@ -101,30 +107,14 @@ def _estadisticas_de_agregados(agregados: dict) -> dict:
         "temp_minima": agregados["temp_minima"],
         "temp_maxima": agregados["temp_maxima"],
         "temp_promedio": agregados["temp_promedio"],
+        # Lecturas fuera de 2-8 °C del periodo completo (por debajo / por encima).
+        "lecturas_fuera_rango": agregados.get("lecturas_bajo_rango", 0) + agregados.get("lecturas_sobre_rango", 0),
+        "lecturas_bajo_rango": agregados.get("lecturas_bajo_rango", 0),
+        "lecturas_sobre_rango": agregados.get("lecturas_sobre_rango", 0),
         # Lecturas `unsynced` sin reanclar: sin hora de captura, fuera de las cifras.
         "lecturas_sin_hora": agregados.get("lecturas_sin_hora", 0),
         "fuente": "periodo_completo",
     }
-
-
-def _solapa(payload: dict, desde: datetime, hasta: datetime) -> bool:
-    try:
-        inicio = _como_utc(datetime.fromisoformat(str(payload.get("desde"))))
-        fin = _como_utc(datetime.fromisoformat(str(payload.get("hasta"))))
-    except ValueError:
-        return False
-    return inicio <= hasta and fin >= desde
-
-
-def _alcance_degradacion_constancia(payload: dict) -> str | None:
-    """D3: el límite frente a la degradación de versión que declaró la
-    verificación citada. None si no lo hubo o si la constancia es anterior."""
-    proteccion = payload.get("proteccion_degradacion")
-    if proteccion == ProteccionDegradacion.LIMITADA:
-        return ALCANCE_DEGRADACION_LIMITADA
-    if proteccion == ProteccionDegradacion.CORTE_EXTERNO and payload.get("trazabilidad_v3_desde"):
-        return ALCANCE_CORTE_V3.format(corte=payload["trazabilidad_v3_desde"])
-    return None
 
 
 class ExportarReporteBPAPDFUseCase:
@@ -247,10 +237,7 @@ class ExportarReporteBPAPDFUseCase:
         Una lista None significa que la fuente no está disponible."""
         desde, hasta = _como_utc(desde), _como_utc(hasta)
         ahora = datetime.now(tz=timezone.utc)
-        if device_id:
-            dispositivos = [next((e for e in equipos if e.get("id") == device_id), {"id": device_id})]
-        else:
-            dispositivos = equipos
+        dispositivos = dispositivos_del_reporte(device_id, equipos)
         # Sin dispositivo ni catálogo no se sabe de qué nodos calcular brechas y buffer.
         por_equipo = bool(device_id) or self._device_repository is not None
 
@@ -281,7 +268,6 @@ class ExportarReporteBPAPDFUseCase:
             r["primera"], r["ultima"] = min(r["primera"], t.desde), max(r["ultima"], t.hasta)
 
         buffer = None
-        brechas: list[dict] | None = [] if por_equipo else None
         episodios_por_equipo: dict[str, list] = {}
         if self._estado_nodo_repository is not None and por_equipo:
             buffer = []
@@ -302,37 +288,15 @@ class ExportarReporteBPAPDFUseCase:
                     for e in episodios
                 )
             buffer.sort(key=lambda e: e["desde"] or e["hasta"] or desde)
-        for d in dispositivos:
-            # HU-43: tras la baja el nodo calla a propósito; ese silencio no es
-            # una brecha. El tramo útil del equipo termina en su baja.
-            baja = _como_utc(d["dado_de_baja_en"]) if d.get("dado_de_baja_en") else None
-            hasta_equipo = min(hasta, baja) if baja else hasta
-            if hasta_equipo <= desde:
-                continue
-            umbral = umbral_sin_datos(d.get("intervalo_reporte_segundos"), self._n_intervalos_sin_datos)
-            del_equipo, _ = await detectar_brechas(
-                self._lectura_repository, d["id"], desde, hasta_equipo,
-                umbral_segundos=umbral,
-                resumen=await self._lectura_repository.resumir_periodo(d["id"], desde, hasta_equipo),
-                ahora=ahora,
-                registrado_en=_como_utc(d["created_at"]) if d.get("created_at") else None,
-                episodios=episodios_por_equipo.get(d["id"], []),
-                max_brechas=None,
-                # Un equipo sin ninguna lectura en el periodo es la brecha más larga.
-                sin_telemetria_es_brecha=True,
+        brechas = (
+            await brechas_de_equipos(
+                self._lectura_repository, dispositivos, desde, hasta,
+                n_intervalos_sin_datos=self._n_intervalos_sin_datos, ahora=ahora,
+                episodios_por_equipo=episodios_por_equipo,
             )
-            brechas.extend(  # sin catálogo, `dispositivos` está vacío
-                {
-                    "device_id": d["id"],
-                    "desde": b.desde,
-                    "hasta": b.hasta,
-                    "causa": b.causa,
-                    "perdidas": b.perdidas,
-                    "abierta": b.abierta,
-                    "umbral_segundos": umbral,
-                }
-                for b in del_equipo
-            )
+            if por_equipo
+            else None
+        )
 
         return {
             "incidentes": incidentes,
@@ -355,39 +319,32 @@ class ExportarReporteBPAPDFUseCase:
                 for f in await self._lectura_repository.fallas_sensor_sin_hora(device_id, desde, hasta)
             ],
             "buffer_saturado": buffer,
-            "brechas": sorted(brechas, key=lambda b: (b["desde"], b["device_id"])) if brechas is not None else None,
+            "brechas": brechas,
         }
 
     async def _ultima_verificacion(self, device_id: str | None, desde: datetime, hasta: datetime) -> dict | None:
         """HU-38 esc. 2: la verificación HU-37 más reciente cuyo periodo
         verificado se solapa con el del reporte (del dispositivo, si lo hay)."""
-        desde, hasta = _como_utc(desde), _como_utc(hasta)
-        offset = 0
-        while True:
-            eventos = await self._trazabilidad_repository.listar(
-                tipo_evento="VERIFICACION_INTEGRIDAD", device_id=device_id,
-                limite=VERIFICACIONES_POR_PAGINA, offset=offset,
-            )
-            for evento in eventos:  # más reciente primero
-                if not _solapa(evento.payload, desde, hasta):
-                    continue
-                payload = evento.payload
-                return {
-                    "realizada_en": _como_utc(evento.timestamp).strftime("%Y-%m-%d %H:%M UTC"),
-                    "device_id": payload.get("device_id"),
-                    "desde": payload.get("desde"),
-                    "hasta": payload.get("hasta"),
-                    "resultado": payload.get("resultado") or ("integra" if payload.get("integra") else "corrupta"),
-                    "total_bloques_verificados": payload.get("total_bloques_verificados"),
-                    "hash_eslabon": evento.hash_actual,
-                    # D3: ausentes en las constancias anteriores (None).
-                    "proteccion_degradacion": payload.get("proteccion_degradacion"),
-                    "trazabilidad_v3_desde": payload.get("trazabilidad_v3_desde"),
-                    "alcance_degradacion": _alcance_degradacion_constancia(payload),
-                }
-            if len(eventos) < VERIFICACIONES_POR_PAGINA:
-                return None
-            offset += len(eventos)
+        return await ultima_verificacion(self._trazabilidad_repository, device_id, desde, hasta)
+
+    async def _resumen_diario(self, device_id: str | None, desde: datetime, hasta: datetime) -> list[dict] | None:
+        """HU-38: un renglón por día (UTC) y equipo con lecturas, mín/máx/media
+        y lecturas fuera de rango, agregados en SQL sobre TODO el periodo."""
+        puntos = await self._lectura_repository.serie_reporte(device_id, desde, hasta, UN_DIA)
+        if puntos is None:
+            return None
+        return [
+            {
+                "dia": p["inicio"].date().isoformat(),
+                "device_id": p["device_id"],
+                "lecturas": p["lecturas"],
+                "minimo": p["minimo"],
+                "maximo": p["maximo"],
+                "media": p["media"],
+                "fuera_de_rango": p["fuera_de_rango"],
+            }
+            for p in sorted(puntos, key=lambda p: (p["inicio"], p["device_id"]))
+        ]
 
     async def execute(
         self,
@@ -397,12 +354,15 @@ class ExportarReporteBPAPDFUseCase:
         fecha_hasta: datetime,
         device_id: str | None = None,
     ) -> bytes:
-        # RF-13: las tres colecciones se ciñen al mismo periodo. Antes solo las
-        # lecturas se acotaban, así que el reporte de un mes se acompañaba de
-        # las alertas y la trazabilidad de todo el histórico.
-        lecturas, lecturas_truncadas = await listar_detectando_truncamiento(
-            self._lectura_repository.listar,
-            device_id=device_id, desde=fecha_desde, hasta=fecha_hasta,
+        # HU-38: el PDF lista una MUESTRA de lecturas y de eslabones (las
+        # tablas solo muestran las más recientes) y declara el total del
+        # periodo; no carga 10.000 filas para dibujar 250. Las cifras salen de
+        # agregados SQL sobre el periodo completo, así que esa muestra no hace
+        # al documento incompleto. Las alertas sí se listan todas (con tope de
+        # memoria): solo su recorte hace al documento parcial.
+        tope = exportar_reporte_bpa.LIMITE_REGISTROS_REPORTE
+        lecturas = await self._lectura_repository.listar(
+            device_id=device_id, desde=fecha_desde, hasta=fecha_hasta, limite=min(tope, MAX_FILAS_LECTURAS)
         )
         # HU-38 esc. 3: el listado se ancla en la hora de captura, igual que
         # el conteo por nivel y las acciones correctivas.
@@ -410,23 +370,31 @@ class ExportarReporteBPAPDFUseCase:
             self._alerta_repository.listar_del_periodo,
             device_id=device_id, desde=fecha_desde, hasta=fecha_hasta,
         )
-        trazabilidad, trazabilidad_truncada = await listar_detectando_truncamiento(
-            self._trazabilidad_repository.listar,
-            device_id=device_id, desde=fecha_desde, hasta=fecha_hasta,
+        trazabilidad = await self._trazabilidad_repository.listar(
+            device_id=device_id, desde=fecha_desde, hasta=fecha_hasta, limite=min(tope, MAX_FILAS_TRAZABILIDAD)
+        )
+        trazabilidad_total = await self._trazabilidad_repository.contar(
+            device_id=device_id, desde=fecha_desde, hasta=fecha_hasta
+        )
+        estadisticas_previas = await self._lectura_repository.estadisticas_periodo(
+            device_id, fecha_desde, fecha_hasta, TEMP_MIN_RANGO, TEMP_MAX_RANGO
+        )
+        total_lecturas = (
+            estadisticas_previas["total_lecturas"] + estadisticas_previas.get("lecturas_sin_hora", 0)
+            if estadisticas_previas is not None
+            else len(lecturas)
         )
         truncamiento = {
-            "truncado": lecturas_truncadas or alertas_truncadas or trazabilidad_truncada,
-            "lecturas_truncadas": lecturas_truncadas,
+            # Parcial solo si falta algo que el documento promete listar entero.
+            "truncado": alertas_truncadas,
+            # Informativas: la tabla es una muestra del total declarado.
+            "lecturas_truncadas": total_lecturas > len(lecturas),
             "alertas_truncadas": alertas_truncadas,
-            "trazabilidad_truncada": trazabilidad_truncada,
-            "limite_por_coleccion": LIMITE_REGISTROS_REPORTE,
-            # HU-38 esc. 3: si la trazabilidad se recorta, el PDF declara el total
-            # del periodo y cómo verificarlo completo (con el periodo exacto).
-            "trazabilidad_total": (
-                await self._trazabilidad_repository.contar(device_id=device_id, desde=fecha_desde, hasta=fecha_hasta)
-                if trazabilidad_truncada
-                else len(trazabilidad)
-            ),
+            "trazabilidad_truncada": trazabilidad_total > len(trazabilidad),
+            "limite_por_coleccion": tope,
+            # HU-38 esc. 3: el PDF declara el total de eslabones del periodo y
+            # cómo verificarlo completo (con el periodo exacto).
+            "trazabilidad_total": trazabilidad_total,
             "periodo_desde": _como_utc(fecha_desde).astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
             "periodo_hasta": _como_utc(fecha_hasta).astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         }
@@ -545,6 +513,7 @@ class ExportarReporteBPAPDFUseCase:
                 acciones=acciones,
                 equipos=equipos,
                 eventos_operativos=eventos_operativos,
+                resumen_diario=await self._resumen_diario(device_id, fecha_desde, fecha_hasta),
             )
         )
 
