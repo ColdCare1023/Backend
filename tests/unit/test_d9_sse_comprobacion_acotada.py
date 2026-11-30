@@ -117,7 +117,9 @@ async def test_una_comprobacion_rapida_sigue_dando_la_sesion_por_valida(tope_cor
         assert await generador.__anext__() == ": connected\n\n"
         await request.app.state.sse_broadcaster.publicar({"n": 1})
         with anyio.fail_after(2):
-            assert await generador.__anext__() == 'event: lectura\ndata: {"n": 1}\n\n'
+            fragmento = await generador.__anext__()
+        # HU-19 esc. 1: el bloque termina con su `id` (Last-Event-ID).
+        assert fragmento.startswith('event: lectura\ndata: {"n": 1}\nid: ') and fragmento.endswith("\n\n")
     finally:
         await generador.aclose()
     assert vueltas == 1
