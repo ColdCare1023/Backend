@@ -18,12 +18,17 @@ ENTREGABLES = [
     RAIZ / "infra-local" / "backend" / "Dockerfile",
     RAIZ / "scripts" / "arrancar_api.py",
     RAIZ / "tests" / "unit" / "test_hu55_arranque.py",
+    RAIZ / "docs" / "operacion" / "RESPALDO_RAILWAY.md",
 ]
 AFIRMACIONES_OBSOLETAS = [
     r"producción\s+(se\s+)?construye\s+con\s+Railpack",
     r"tampoco\s+(se\s+)?aplic\w*\s+`?railway\.json",
     # Con el panel en Railpack, Railway aplicaba igual `railway.json` (log de build).
     r"dependía\s+de\s+lo\s+que\s+se\s+escribiera\s+a\s+mano\s+en\s+el\s+panel",
+    # El 15/11 se cargó el panel del Backend y la observación del 29–30/11 lo muestra.
+    r"Servicio\s+Backend\W+\s*hoy\s+también\s+toma\s+su\s+configuración\s+del\s+`?railway\.json",
+    # Evidencia HU-29 del 15/11: builder, programa y reinicio del cron ya están en su panel.
+    r"respaldo-postgres`?\)?\s+también\s+depende\s+de\s+config-as-code",
 ]
 
 
@@ -70,6 +75,7 @@ def test_la_guia_recomienda_las_variables_de_produccion_pendientes():
     assert "`RAILWAY_DEPLOYMENT_DRAINING_SECONDS`" in pendientes and "`30`" in pendientes
     assert "`TRAZABILIDAD_V3_DESDE`" in pendientes
     assert "sin aplicar" in pendientes
+
 
 def test_cada_fila_de_las_variables_recomendadas_tiene_sus_cuatro_celdas():
     """Variable, valor recomendado, situación observada y por qué, sin remitir

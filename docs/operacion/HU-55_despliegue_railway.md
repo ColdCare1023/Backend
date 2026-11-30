@@ -60,10 +60,14 @@ config-as-code («Config as Code is deprecated»); esta guía toma como fecha el
 
 `/health/detalle` → `arranque` muestra con qué comando arrancó el proceso:
 `{"lanzador": "scripts.arrancar_api", "workers": 1}`, o `null` si fue otro.
-El cron de respaldo (`respaldo-postgres`) también depende de config-as-code
-(`railway.respaldo.json` en su rama de despliegue): su configuración tiene que
-estar en su propio panel (`Dockerfile.respaldo`, `0 7 * * *`, restart Never;
-ver `RESPALDO_RAILWAY.md`).
+El cron de respaldo (`respaldo-postgres`) se despliega desde su rama
+`deploy/respaldo-postgres`, cuyo `railway.json` repite su configuración. Su
+panel ya tiene Builder Dockerfile con `Dockerfile.respaldo`, `0 7 * * *` y
+restart Never (evidencia HU-29 del 15/11:
+`docs/evidencias/HU-29/2026-11-15_cron_simulacro_y_fallo.md`), así que el fin de
+config-as-code no le cambia esos valores. La observación del 29–30/11 (P4) lo
+marca como riesgo: antes del 2026-12-01 conviene comprobar esos valores en el
+panel del cron, como indica `RESPALDO_RAILWAY.md` («Corte del 2026-12-01»).
 
 ## Variables de producción recomendadas (pendientes, sin aplicar)
 
