@@ -1691,6 +1691,9 @@ def create_app() -> FastAPI:
                 "tarea_activa": tarea_mqtt is not None and not tarea_mqtt.done(),
                 "conectado": ESTADO_CONEXION.conectado,
                 "desde": ESTADO_CONEXION.desde.isoformat() if ESTADO_CONEXION.desde else None,
+                # HU-12 esc. 2: mensajes descartados desde el arranque porque la
+                # cola de su equipo estaba llena (el nodo los reenvía sin ACK).
+                "descartados_cola_llena": ESTADO_CONEXION.descartados_cola_llena,
             },
             "notificaciones": {
                 "worker_activo": despachador is not None and despachador.activo,
