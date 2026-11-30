@@ -310,6 +310,67 @@ async def test_misma_identidad_con_otra_duracion_de_puerta_es_conflicto(entorno)
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("temperatura_perdedora", "estado", "status", "conflicto"),
+    [(9.0, "conflicto_payload", "rejected", True), (5.0, "duplicado", "duplicate", False)],
+    ids=["contenido_distinto", "mismo_contenido"],
+)
+async def test_hu22_esc4_carrera_perdida_en_la_insercion_se_trata_como_la_ruta_secuencial(
+    entorno, monkeypatch, temperatura_perdedora, estado, status, conflicto
+):
+    """HU-22 esc. 4 (carrera): dos entregas con la misma identidad pasan la
+    consulta previa y la perdedora recibe la fila ganadora de
+    `agregar_si_no_existe` (creada=False). No basta con no duplicar: si el
+    contenido difiere, el conflicto se audita, abre `colision_clave` y se acusa
+    `conflicto_payload` (rejected), igual que en la ruta secuencial; si es igual,
+    `duplicado`. Nunca `commit_confirmado`, que haría al nodo borrar su copia.
+
+    Se simula la carrera: la consulta previa no ve la fila (aún no confirmada
+    por la otra transacción) y la inserción devuelve la ganadora, como hace el
+    SAVEPOINT de PostgreSQL al chocar con el índice único."""
+    from sqlalchemy import select
+
+    from src.infrastructure.database.models import AuditLogModel, IncidenteOperativoModel, ThermalReadingModel
+    from src.infrastructure.database.repositories.lectura_repository import SQLAlchemyLecturaRepository
+
+    cliente = _ClienteEspia()
+    ts = (_AHORA - timedelta(hours=2, minutes=-5)).isoformat()
+    ganadora = _payload(reading_id="carrera", timestamp=ts, boot_id=12, seq_no=9, temperatura_interna=5.0)
+    perdedora = _payload(reading_id="carrera", timestamp=ts, boot_id=12, seq_no=9,
+                         temperatura_interna=temperatura_perdedora)
+    await main._procesar_lectura_mqtt(_MensajeFalso(TOPIC, ganadora), _BroadcasterMudo(), cliente)
+
+    consulta_real = SQLAlchemyLecturaRepository.obtener_por_device_boot_seq
+    antes_de_insertar = {"valor": True}
+
+    async def consulta_previa(self, device_id, boot_id, seq_no):
+        if antes_de_insertar["valor"]:
+            return None
+        return await consulta_real(self, device_id, boot_id, seq_no)
+
+    async def insercion_perdida(self, lectura):
+        antes_de_insertar["valor"] = False
+        return await consulta_real(self, lectura.device_id, lectura.boot_id, lectura.seq_no), False
+
+    monkeypatch.setattr(SQLAlchemyLecturaRepository, "obtener_por_device_boot_seq", consulta_previa)
+    monkeypatch.setattr(SQLAlchemyLecturaRepository, "agregar_si_no_existe", insercion_perdida)
+    await main._procesar_lectura_mqtt(_MensajeFalso(TOPIC, perdedora), _BroadcasterMudo(), cliente)
+
+    acuse = cliente.publicados[1][1]
+    assert (acuse["estado"], acuse["status"]) == (estado, status)
+    assert acuse["reading_id"] == "carrera"
+    async with entorno() as session:
+        filas = (await session.execute(select(ThermalReadingModel).where(
+            ThermalReadingModel.device_id == DEVICE_ID, ThermalReadingModel.boot_id == 12,
+        ))).scalars().all()
+        acciones = (await session.execute(select(AuditLogModel.accion))).scalars().all()
+        incidentes = (await session.execute(select(IncidenteOperativoModel.tipo))).scalars().all()
+    assert [f.temperatura_interna for f in filas] == [5.0]
+    assert ("LECTURA_CONFLICTO" in acciones) is conflicto
+    assert ("colision_clave" in incidentes) is conflicto
+
+
+@pytest.mark.asyncio
 async def test_payload_anterior_al_contrato_mayor_a_768_bytes_se_acusa_rejected(entorno):
     """HU-15 esc. 3: el límite de 768 B también rige fuera del contrato v1.0."""
     cliente = _ClienteEspia()

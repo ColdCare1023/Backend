@@ -896,6 +896,77 @@ async def _rechazar_payload_invalido(
         )
 
 
+async def _atender_lectura_existente(
+    existente: LecturaTermica,
+    lectura: LecturaTermica,
+    session: AsyncSession,
+    payload: LecturaPayload,
+    message: aiomqtt.Message,
+    client: aiomqtt.Client | None,
+    broadcaster: SSEBroadcaster,
+    notificaciones: DespachadorNotificaciones | None,
+) -> None:
+    """HU-11 / HU-22 esc. 4: la identidad de la lectura ya está persistida.
+    Lo usan la consulta previa y la inserción que pierde una carrera
+    (`agregar_si_no_existe` con creada=False), para que ambas rutas comparen el
+    contenido y acusen igual: un duplicado no se trata como un COMMIT nuevo."""
+    logger.info("Lectura MQTT duplicada omitida: %s/%s", payload.device_id, payload.timestamp)
+    # HU-11: un reenvío idéntico es un duplicado inocuo; el mismo identificador
+    # con valores distintos es un CONFLICTO y no se puede descartar sin dejar
+    # rastro: la lectura original se conserva y la recibida queda auditada.
+    if _payload_en_conflicto(existente, lectura):
+        auditoria = AuditarAccionCriticaUseCase(
+            SQLAlchemyAuditLogRepository(session), SQLAlchemyTrazabilidadRepository(session)
+        )
+        await auditoria.execute(
+            usuario_id=None,
+            accion="LECTURA_CONFLICTO",
+            recurso="mqtt/lecturas",
+            detalle={
+                "device_id": payload.device_id,
+                "timestamp": payload.timestamp.isoformat(),
+                "reading_id_recibido": payload.reading_id,
+                "boot_id_recibido": payload.boot_id,
+                "seq_no_recibido": payload.seq_no,
+                "reading_id_existente": existente.reading_id,
+                "temperatura_interna_recibida": payload.temperatura_interna,
+                "temperatura_ambiental_recibida": payload.temperatura_ambiental,
+                "humedad_ambiental_recibida": payload.humedad_ambiental,
+            },
+            ip_origen=None,
+        )
+        colision = await abrir_incidente(
+            SQLAlchemyIncidenteRepository(session), auditoria, payload.device_id, TIPO_COLISION_CLAVE,
+            datetime.now(timezone.utc),
+            {"boot_id": payload.boot_id, "seq_no": payload.seq_no,
+             "reading_id": payload.reading_id, "timestamp": payload.timestamp.isoformat()},
+        )
+        await session.commit()
+        if colision is not None:
+            if notificaciones is not None:
+                notificaciones.encolar(colision[1])
+            await broadcaster.publicar(colision[0].como_evento_sse(), tipo_sse(colision[0]))
+        logger.warning(
+            "Conflicto de lectura MQTT %s/%s: mismo identificador, contenido distinto.",
+            payload.device_id, payload.timestamp,
+        )
+        await _publicar_ack_lectura(
+            client, payload.device_id, payload.reading_id, payload.timestamp,
+            estado="conflicto_payload", boot_id=payload.boot_id, seq_no=payload.seq_no,
+            contenido=message.payload,
+        )
+        return
+    # HU-07 Escenario 2: el nodo puede reenviar un bloque cuyo COMMIT
+    # ya ocurrió (el acuse anterior se perdió, o reanudó desde un
+    # archivo previo al último confirmado). Confirmar de nuevo permite
+    # que LittleFS lo borre en vez de reintentar indefinidamente.
+    await _publicar_ack_lectura(
+        client, payload.device_id, payload.reading_id or existente.reading_id, payload.timestamp,
+        estado="duplicado", boot_id=payload.boot_id, seq_no=payload.seq_no,
+        contenido=message.payload,
+    )
+
+
 async def _rechazar_lectura_no_autorizada(
     exc: DispositivoNoAutorizadoError,
     session: AsyncSession,
@@ -1147,60 +1218,8 @@ async def _procesar_lectura_mqtt(
                 payload.device_id, payload.timestamp
             )
         if existente is not None:
-            logger.info("Lectura MQTT duplicada omitida: %s/%s", payload.device_id, payload.timestamp)
-            # HU-11: un reenvío idéntico es un duplicado inocuo; el mismo identificador
-            # con valores distintos es un CONFLICTO y no se puede descartar sin dejar
-            # rastro: la lectura original se conserva y la recibida queda auditada.
-            if _payload_en_conflicto(existente, lectura):
-                auditoria = AuditarAccionCriticaUseCase(
-                    SQLAlchemyAuditLogRepository(session), SQLAlchemyTrazabilidadRepository(session)
-                )
-                await auditoria.execute(
-                    usuario_id=None,
-                    accion="LECTURA_CONFLICTO",
-                    recurso="mqtt/lecturas",
-                    detalle={
-                        "device_id": payload.device_id,
-                        "timestamp": payload.timestamp.isoformat(),
-                        "reading_id_recibido": payload.reading_id,
-                        "boot_id_recibido": payload.boot_id,
-                        "seq_no_recibido": payload.seq_no,
-                        "reading_id_existente": existente.reading_id,
-                        "temperatura_interna_recibida": payload.temperatura_interna,
-                        "temperatura_ambiental_recibida": payload.temperatura_ambiental,
-                        "humedad_ambiental_recibida": payload.humedad_ambiental,
-                    },
-                    ip_origen=None,
-                )
-                colision = await abrir_incidente(
-                    SQLAlchemyIncidenteRepository(session), auditoria, payload.device_id, TIPO_COLISION_CLAVE,
-                    datetime.now(timezone.utc),
-                    {"boot_id": payload.boot_id, "seq_no": payload.seq_no,
-                     "reading_id": payload.reading_id, "timestamp": payload.timestamp.isoformat()},
-                )
-                await session.commit()
-                if colision is not None:
-                    if notificaciones is not None:
-                        notificaciones.encolar(colision[1])
-                    await broadcaster.publicar(colision[0].como_evento_sse(), tipo_sse(colision[0]))
-                logger.warning(
-                    "Conflicto de lectura MQTT %s/%s: mismo identificador, contenido distinto.",
-                    payload.device_id, payload.timestamp,
-                )
-                await _publicar_ack_lectura(
-                    client, payload.device_id, payload.reading_id, payload.timestamp,
-                    estado="conflicto_payload", boot_id=payload.boot_id, seq_no=payload.seq_no,
-                    contenido=message.payload,
-                )
-                return
-            # HU-07 Escenario 2: el nodo puede reenviar un bloque cuyo COMMIT
-            # ya ocurrió (el acuse anterior se perdió, o reanudó desde un
-            # archivo previo al último confirmado). Confirmar de nuevo permite
-            # que LittleFS lo borre en vez de reintentar indefinidamente.
-            await _publicar_ack_lectura(
-                client, payload.device_id, payload.reading_id or existente.reading_id, payload.timestamp,
-                estado="duplicado", boot_id=payload.boot_id, seq_no=payload.seq_no,
-                contenido=message.payload,
+            await _atender_lectura_existente(
+                existente, lectura, session, payload, message, client, broadcaster, notificaciones
             )
             return
 
@@ -1228,6 +1247,16 @@ async def _procesar_lectura_mqtt(
                 client, payload.device_id, payload.reading_id, payload.timestamp,
                 estado="lectura_invalida", boot_id=payload.boot_id, seq_no=payload.seq_no,
                 contenido=message.payload,
+            )
+            return
+        if use_case.lectura_existente is not None:
+            # HU-22 esc. 4 (carrera): otra entrega con la misma identidad pasó
+            # también la consulta previa y la persistió antes. Sin esto se acusaba
+            # `commit_confirmado` con la fila ganadora: el conflicto no quedaba
+            # auditado y el nodo borraba su copia.
+            await _atender_lectura_existente(
+                use_case.lectura_existente, lectura, session, payload, message, client, broadcaster,
+                notificaciones,
             )
             return
         # IOT-007: reloj del nodo adelantado o con saltos dentro del arranque
