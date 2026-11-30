@@ -886,6 +886,27 @@ class VersionModeloResponse(BaseModel):
     motivos_bloqueo: list[str] = Field(default_factory=list)
 
 
+class PrediccionPreventivaEvidenciaResponse(BaseModel):
+    """HU-18 esc. 4: predicción del modelo preventivo registrada para la lectura
+    (en modo sombra no tiene efecto operativo). `conjunto_features` es la
+    versión del esquema de características con que corrió."""
+
+    modo: str
+    estado: str
+    clase: Literal["normal", "riesgo_preventivo"] | None = None
+    # Probabilidad de riesgo_preventivo (predict_proba); None sin clase.
+    puntuacion: float | None = None
+    puntuacion_calibrada: bool = False
+    umbral: float | None = None
+    horizonte_min: int | None = None
+    modelo_version: str | None = None
+    modelo_sha256: str | None = None
+    conjunto_features: str | None = None
+    inferido_en: datetime | None = None
+    probabilidades: dict[str, float] | None = None
+    motivo: str | None = None
+
+
 class InferenciaLecturaResponse(BaseModel):
     """HU-47: vista de solo lectura — no existe endpoint de escritura para
     este recurso, así que no hay forma de modificarlo vía la API."""
@@ -918,6 +939,9 @@ class InferenciaLecturaResponse(BaseModel):
     politica_operativa: str | None = None
     # HU-20: la clase la produjo el modelo legado (datos sintéticos).
     ia_experimental: bool = False
+    # HU-18 esc. 4: predicción del modelo preventivo para esta lectura, si
+    # existe. Evidencia: no altera `riesgo_efectivo` ni `clasificacion_final`.
+    prediccion_preventiva: PrediccionPreventivaEvidenciaResponse | None = None
 
 
 # IOT-004: tamaño de la partición de aplicación del nodo (1280 KB, IoT ADR-18).

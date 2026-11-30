@@ -285,3 +285,64 @@ async def test_sombra_rotula_la_clase_sin_cambiar_el_riesgo_y_guarda_la_evidenci
     preds = await _predicciones(db_session_factory, "ESP32-PREV-ROTULO")
     assert preds[-1].inferido_en is not None
     assert preds[-1].conjunto_features == "termico_minimo"
+
+
+async def test_hu18_esc4_la_evidencia_por_lectura_muestra_la_prediccion_en_sombra(
+    client, token_farmaceutico, db_session_factory, tmp_path
+):
+    """HU-18 esc. 4: GET /api/ia/inferencia/{id} identifica también la predicción
+    del modelo preventivo asociada a esa lectura (versión, horizonte H, esquema
+    de características, clase, probabilidad y modo), no solo
+    /api/ia/preventivo/predicciones. Es evidencia: el riesgo efectivo y la
+    clasificación de la lectura no cambian."""
+    _registrar_modelo(tmp_path, aprobado=False)
+    servicio = ServicioPrediccionPreventiva(MODO_SOMBRA, VERSION, raiz=tmp_path)
+    temps = [5.0] * 20 + [5.0 + 0.12 * i for i in range(1, 6)]
+    lecturas = await _ingestar_serie(db_session_factory, "ESP32-PREV-EVID", servicio, temps)
+    legado = await _ingestar_serie(db_session_factory, "ESP32-PREV-EVID-LEG", None, temps)
+    [pred] = [p for p in await _predicciones(db_session_factory, "ESP32-PREV-EVID") if p.lectura_id == lecturas[-1].id]
+
+    respuesta = client.get(f"/api/ia/inferencia/{lecturas[-1].id}", headers=auth_header(token_farmaceutico))
+
+    assert respuesta.status_code == 200, respuesta.text
+    cuerpo = respuesta.json()
+    sombra = cuerpo["prediccion_preventiva"]
+    assert sombra["modelo_version"] == VERSION
+    assert sombra["modelo_sha256"] == pred.modelo_sha256
+    assert sombra["horizonte_min"] == CONFIG.horizonte_min
+    assert sombra["conjunto_features"] == "termico_minimo"
+    assert sombra["modo"] == MODO_SOMBRA
+    assert sombra["estado"] == "ok"
+    assert sombra["clase"] == NivelRiesgo.RIESGO_PREVENTIVO.value
+    assert sombra["puntuacion"] == pytest.approx(pred.puntuacion)
+    assert sombra["probabilidades"] == {
+        "normal": pytest.approx(1 - pred.puntuacion), "riesgo_preventivo": pytest.approx(pred.puntuacion),
+    }
+    assert sombra["umbral"] == pytest.approx(pred.umbral)
+    assert sombra["inferido_en"] is not None
+    # Sin efecto operativo: lo mismo que el flujo sin modelo preventivo.
+    sin_preventivo = client.get(
+        f"/api/ia/inferencia/{legado[-1].id}", headers=auth_header(token_farmaceutico)
+    ).json()
+    assert sin_preventivo["prediccion_preventiva"] is None
+    for campo in ("riesgo_efectivo", "clasificacion_final", "origen_clasificacion", "estado_riesgo"):
+        assert cuerpo[campo] == sin_preventivo[campo], campo
+    assert cuerpo["riesgo_efectivo"] == NivelRiesgo.NORMAL.value
+
+
+async def test_hu18_esc4_prediccion_sin_clase_tambien_consta_en_la_evidencia(
+    client, token_farmaceutico, db_session_factory, tmp_path
+):
+    """Sin historial suficiente el preventivo no da clase: la evidencia dice
+    por qué (estado), sin inventar una clase ni una probabilidad."""
+    _registrar_modelo(tmp_path, aprobado=False)
+    servicio = ServicioPrediccionPreventiva(MODO_SOMBRA, VERSION, raiz=tmp_path)
+    [primera] = await _ingestar_serie(db_session_factory, "ESP32-PREV-EVID-0", servicio, [5.0])
+
+    sombra = client.get(
+        f"/api/ia/inferencia/{primera.id}", headers=auth_header(token_farmaceutico)
+    ).json()["prediccion_preventiva"]
+
+    assert sombra["estado"] == "HISTORIAL_INSUFICIENTE"
+    assert sombra["clase"] is None and sombra["puntuacion"] is None and sombra["probabilidades"] is None
+    assert sombra["modo"] == MODO_SOMBRA

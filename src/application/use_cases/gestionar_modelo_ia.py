@@ -3,10 +3,12 @@ from datetime import datetime, timezone
 from uuid import UUID
 
 from src.application.use_cases.registrar_hash_encadenado import RegistrarHashEncadenadoUseCase
+from src.domain.entities.prediccion_preventiva import PrediccionPreventiva
 from src.domain.entities.version_modelo_ia import VersionModeloIA
 from src.domain.exceptions import DomainError, RecursoNoEncontradoError
 from src.domain.repositories.i_lectura_repository import ILecturaRepository
 from src.domain.repositories.i_modelo_ia_repository import IModeloIARepository
+from src.domain.repositories.i_prediccion_preventiva_repository import IPrediccionPreventivaRepository
 from src.domain.value_objects.motivo_bloqueo import MotivoBloqueo, codigo_de
 from src.infrastructure.ai.random_forest_service import ESTADO_COMPLETADA
 
@@ -320,15 +322,46 @@ def _probabilidades_calibradas(lectura) -> bool | None:
     return valor if isinstance(valor, bool) else None
 
 
+def evidencia_prediccion_preventiva(p: PrediccionPreventiva) -> dict:
+    """HU-18 esc. 1 y 4: evidencia de una predicción del modelo preventivo
+    (modo sombra o activo): versión, SHA-256, horizonte H, esquema de features,
+    hora de inferencia, modo, clase y probabilidad de ambas clases (el modelo es
+    binario: normal = 1 - p). Sin clase (estado distinto de «ok») no se inventa
+    ninguna probabilidad."""
+    return {
+        "modo": p.modo,
+        "estado": p.estado,
+        "clase": p.clase.value if p.clase is not None else None,
+        "puntuacion": p.puntuacion,
+        "puntuacion_calibrada": p.puntuacion_calibrada,
+        "umbral": p.umbral,
+        "horizonte_min": p.horizonte_min,
+        "modelo_version": p.modelo_version,
+        "modelo_sha256": p.modelo_sha256,
+        "conjunto_features": p.conjunto_features,
+        "inferido_en": p.inferido_en or p.creado_en,
+        "probabilidades": (
+            {"normal": round(1 - p.puntuacion, 6), "riesgo_preventivo": p.puntuacion}
+            if p.puntuacion is not None
+            else None
+        ),
+        "motivo": p.motivo,
+    }
+
+
 class ConsultarInferenciaLecturaUseCase:
     """HU-47: consulta de solo lectura de la evidencia completa de la
     inferencia asociada a una lectura térmica concreta."""
 
     def __init__(
-        self, lectura_repository: ILecturaRepository, modelo_repository: IModeloIARepository
+        self,
+        lectura_repository: ILecturaRepository,
+        modelo_repository: IModeloIARepository,
+        prediccion_repository: IPrediccionPreventivaRepository | None = None,
     ) -> None:
         self._lectura_repository = lectura_repository
         self._modelo_repository = modelo_repository
+        self._prediccion_repository = prediccion_repository
 
     async def execute(self, lectura_id: UUID) -> dict:
         lectura = await self._lectura_repository.obtener_por_id(lectura_id)
@@ -363,6 +396,15 @@ class ConsultarInferenciaLecturaUseCase:
         else:
             politica = "aprobada" if coincide_con_version_activa_historica else "sin_aprobacion_registrada"
 
+        # HU-18 esc. 4: la predicción del modelo preventivo (sombra o activo) de
+        # esta lectura, con su versión, H y esquema de features. Solo se lee:
+        # no cambia la clasificación ni el riesgo efectivo de la lectura.
+        prediccion = (
+            await self._prediccion_repository.obtener_por_lectura(lectura.id)
+            if self._prediccion_repository is not None and lectura.id is not None
+            else None
+        )
+
         return {
             "lectura_id": lectura.id,
             "device_id": lectura.device_id,
@@ -394,4 +436,5 @@ class ConsultarInferenciaLecturaUseCase:
                 version_vigente_en_ese_momento.feature_schema_version if version_vigente_en_ese_momento else None
             ),
             "politica_operativa": politica,
+            "prediccion_preventiva": evidencia_prediccion_preventiva(prediccion) if prediccion else None,
         }
