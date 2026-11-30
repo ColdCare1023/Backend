@@ -833,10 +833,12 @@ class GeneradorReporteBPAPDF:
 
         resumen = eventos.get("resumen_fallas_sensor") or []
         tramos = eventos.get("fallas_sensor") or []
-        subtitulo(f"6.2 Lecturas con un sensor en falla ({sum(r.get('lecturas', 0) for r in resumen)})")
-        if not resumen:
+        sin_hora = eventos.get("fallas_sensor_sin_hora") or []
+        total_fallas = sum(r.get("lecturas", 0) for r in resumen) + sum(f.get("lecturas", 0) for f in sin_hora)
+        subtitulo(f"6.2 Lecturas con un sensor en falla ({total_fallas})")
+        if not resumen and not sin_hora:
             bloques.append(Paragraph("Ninguna lectura del nodo llegó con un sensor en falla en el período.", e["cuerpo"]))
-        else:
+        if resumen:
             for r in resumen:
                 bloques.append(Paragraph(
                     f"<b>{_texto(_ETIQUETA_SENSOR.get(r.get('sensor'), r.get('sensor')))}</b> en "
@@ -863,8 +865,18 @@ class GeneradorReporteBPAPDF:
             )
             bloques.append(Paragraph(
                 "Un tramo agrupa lecturas consecutivas del nodo con la misma magnitud sin valor (SENSOR_FAULT "
-                "del contrato del firmware); la suma de sus lecturas es el total declarado arriba.",
+                "del contrato del firmware); la suma de sus lecturas es el total de cada sensor declarado arriba.",
                 e["nota"],
+            ))
+        # HU-07: lecturas `unsynced` sin reanclar. Sin hora de captura no se
+        # ubican en tramos, pero cuentan en el total de la sección.
+        for f in sin_hora:
+            bloques.append(Paragraph(
+                f"<b>{_texto(_ETIQUETA_SENSOR.get(f.get('sensor'), f.get('sensor')))}</b> en "
+                f"{_texto(f.get('device_id'))}: {f.get('lecturas', 0)} lecturas en falla sin hora de captura "
+                f"(nodo sin hora NTP, no reancladas), recibidas entre {_fmt_dt(f.get('primera'))} y "
+                f"{_fmt_dt(f.get('ultima'))} (hora de llegada al servidor); no se ubican en los tramos.",
+                e["cuerpo"],
             ))
 
         buffer = eventos.get("buffer_saturado")

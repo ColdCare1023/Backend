@@ -128,6 +128,14 @@ class ILecturaRepository(ABC):
         cronológico y sin tope."""
         raise NotImplementedError
 
+    async def fallas_sensor_sin_hora(
+        self, device_id: str | None, desde: datetime, hasta: datetime
+    ) -> list[TramoFallaSensor]:
+        """HU-38 esc. 3: lecturas `unsynced` sin reanclar con un sensor en
+        falla, que `tramos_falla_sensor` no puede ubicar en la serie. Una fila
+        por dispositivo y sensor; `desde`/`hasta` son horas de LLEGADA."""
+        raise NotImplementedError
+
     async def ultima_hora_de_captura(self, device_id: str) -> datetime | None:
         """Hora de captura más reciente persistida del nodo (HU-48: los
         pendientes en LittleFS son posteriores a ella)."""

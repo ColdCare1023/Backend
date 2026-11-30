@@ -372,6 +372,13 @@ class ExportarReporteBPAPDFUseCase:
                 for t in tramos
             ],
             "resumen_fallas_sensor": list(resumen.values()),
+            # Lecturas `unsynced` sin reanclar: sin hora de captura no forman
+            # tramos, pero tampoco se omiten (se declaran por hora de llegada).
+            "fallas_sensor_sin_hora": [
+                {"device_id": f.device_id, "sensor": f.sensor, "lecturas": f.lecturas,
+                 "primera": f.desde, "ultima": f.hasta}
+                for f in await self._lectura_repository.fallas_sensor_sin_hora(device_id, desde, hasta)
+            ],
             "buffer_saturado": buffer,
             "brechas": sorted(brechas, key=lambda b: (b["desde"], b["device_id"])) if brechas is not None else None,
         }

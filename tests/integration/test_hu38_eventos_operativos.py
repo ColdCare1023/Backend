@@ -334,6 +334,38 @@ async def test_hu38_esc3_el_silencio_tras_la_baja_del_equipo_no_es_una_brecha(
     assert mudo["abierta"] is True  # el equipo activo sigue contando
 
 
+async def test_hu38_esc3_las_fallas_de_sensor_sin_hora_de_captura_se_declaran_aparte(
+    client, token_admin, token_farmaceutico, db_session_factory
+):
+    """HU-38 esc. 3 / HU-07: un nodo sin hora NTP envía lecturas `unsynced`
+    que no se pueden ubicar en la serie; si llegan con un sensor en falla, la
+    sección 6.2 las cuenta aparte (por hora de llegada) en vez de afirmar que
+    ninguna lectura llegó en falla."""
+    _alta(client, token_admin)
+    llegada = AHORA - timedelta(hours=2)
+    async with db_session_factory() as session:
+        session.add_all(
+            ThermalReadingModel(
+                device_id=DEVICE, timestamp=llegada + timedelta(seconds=10 * i), time_quality="unsynced",
+                temperatura_interna=None, temperatura_ambiental=21.0, humedad_ambiental=50.0,
+                apertura_refrigerador=False, estado_conectividad="online", boot_id=1, seq_no=i + 1,
+            )
+            for i in range(3)
+        )
+        await session.commit()
+
+    eventos = (await _reporte(db_session_factory, AHORA - timedelta(days=1), HASTA_FUTURO))["eventos_operativos"]
+
+    assert eventos["fallas_sensor"] == []  # no se pueden ubicar en tramos de la serie…
+    [sin_hora] = eventos["fallas_sensor_sin_hora"]  # …pero no se omiten
+    assert (sin_hora["device_id"], sin_hora["sensor"], sin_hora["lecturas"]) == (DEVICE, "ds18b20", 3)
+    assert sin_hora["primera"] == llegada and sin_hora["ultima"] == llegada + timedelta(seconds=20)
+    texto = _textos(GeneradorReporteBPAPDF()._seccion_eventos_operativos(eventos))
+    assert "6.2 Lecturas con un sensor en falla (3)" in texto
+    assert "Ninguna lectura del nodo llegó con un sensor en falla" not in texto
+    assert "sin hora de captura" in texto
+
+
 # ── Maquetación: todas las filas, en tablas paginadas ─────────────────────
 
 

@@ -28,6 +28,12 @@ _HORA_CAPTURA = func.coalesce(_T.timestamp_estimado, _T.timestamp)
 # backend, no la de captura. No se puede ubicar en la curva.
 _SIN_HORA = and_(_T.time_quality == "unsynced", _T.timestamp_estimado.is_(None))
 _CON_HORA = or_(_T.time_quality.is_(None), _T.time_quality != "unsynced", _T.timestamp_estimado.is_not(None))
+# HU-38 esc. 3: magnitud del nodo cuyo valor nulo es la falla de cada sensor.
+_MAGNITUDES_SENSOR = (
+    (SENSOR_DS18B20, _T.temperatura_interna),
+    (SENSOR_SHT31_TEMPERATURA, _T.temperatura_ambiental),
+    (SENSOR_SHT31_HUMEDAD, _T.humedad_ambiental),
+)
 _FUERA_DE_RANGO = or_(
     _T.temperatura_interna < RANGO_TERMICO_BPA.minimo_celsius,
     _T.temperatura_interna > RANGO_TERMICO_BPA.maximo_celsius,
@@ -616,11 +622,7 @@ class SQLAlchemyLecturaRepository(ILecturaRepository):
         en la base de datos y sin tope."""
         orden = (_HORA_CAPTURA, _T.seq_no, _T.id)
         tramos: list[TramoFallaSensor] = []
-        for sensor, columna in (
-            (SENSOR_DS18B20, _T.temperatura_interna),
-            (SENSOR_SHT31_TEMPERATURA, _T.temperatura_ambiental),
-            (SENSOR_SHT31_HUMEDAD, _T.humedad_ambiental),
-        ):
+        for sensor, columna in _MAGNITUDES_SENSOR:
             en_falla = case((columna.is_(None), 1), else_=0)
             serie = (
                 select(
@@ -648,6 +650,31 @@ class SQLAlchemyLecturaRepository(ILecturaRepository):
                 for dispositivo, inicio, fin, n in (await self._session.execute(stmt)).all()
             )
         return sorted(tramos, key=lambda t: (t.desde, t.device_id, t.sensor))
+
+    async def fallas_sensor_sin_hora(
+        self, device_id: str | None, desde: datetime, hasta: datetime
+    ) -> list[TramoFallaSensor]:
+        """Sin hora de captura no hay orden ni tramos: se cuentan por sensor
+        con su primera y última llegada (`timestamp`), el mismo criterio de
+        periodo que `lecturas_sin_hora` en `resumir_periodo`."""
+        fallas: list[TramoFallaSensor] = []
+        for sensor, columna in _MAGNITUDES_SENSOR:
+            stmt = (
+                select(_T.device_id, func.min(_T.timestamp), func.max(_T.timestamp), func.count())
+                .where(
+                    *self._filtro_captura(device_id, desde, hasta), _T.origen == ORIGEN_DISPOSITIVO, _SIN_HORA,
+                    columna.is_(None),
+                )
+                .group_by(_T.device_id)
+            )
+            fallas.extend(
+                TramoFallaSensor(
+                    device_id=dispositivo, sensor=sensor, desde=_como_utc(inicio), hasta=_como_utc(fin),
+                    lecturas=int(n),
+                )
+                for dispositivo, inicio, fin, n in (await self._session.execute(stmt)).all()
+            )
+        return sorted(fallas, key=lambda t: (t.device_id, t.sensor))
 
     async def ultima_hora_de_captura(self, device_id: str) -> datetime | None:
         stmt = select(func.max(_HORA_CAPTURA)).where(
