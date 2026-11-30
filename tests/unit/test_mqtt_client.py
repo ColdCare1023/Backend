@@ -310,3 +310,101 @@ async def test_interpreta_los_reasoncode_que_devuelve_aiomqtt():
     rechazado = [ReasonCode(PacketTypes.SUBACK, identifier=0x80)]
     with pytest.raises(aiomqtt.MqttError):
         await mqtt_client.suscribir_o_fallar(_ClienteSuscripcion(rechazado), mqtt_client.TOPIC_LECTURAS)
+
+
+def test_hu54_d2_segundos_escuchando_suma_solo_los_tramos_conectados():
+    """HU-54 (D2): el vigilante SIN_DATOS solo culpa al nodo del silencio
+    ocurrido con la ingesta conectada."""
+    from datetime import datetime, timedelta, timezone
+
+    t0 = datetime(2026, 11, 30, 3, 0, tzinfo=timezone.utc)
+    estado = mqtt_client.EstadoConexionMQTT()
+    assert estado.segundos_escuchando(t0, t0 + timedelta(minutes=5)) == 0
+
+    estado.marcar(True, cuando=t0)
+    estado.marcar(False, cuando=t0 + timedelta(seconds=10))
+    # Corte breve (3 s): sin gracia de reconexión del nodo (ver las pruebas siguientes).
+    estado.marcar(True, cuando=t0 + timedelta(seconds=13))
+
+    hasta = t0 + timedelta(seconds=28)
+    assert estado.segundos_escuchando(t0 - timedelta(minutes=1), hasta) == 25
+    # Solo la parte del tramo posterior a `desde`.
+    assert estado.segundos_escuchando(t0 + timedelta(seconds=4), hasta) == 21
+    assert estado.segundos_escuchando(t0 + timedelta(seconds=10), t0 + timedelta(seconds=13)) == 0
+    assert estado.conectado is True and estado.desde == t0 + timedelta(seconds=13)
+
+
+def test_hu54_d2_con_la_historia_recortada_lo_anterior_cuenta_como_escuchado(monkeypatch):
+    """Con cientos de reconexiones se conservan solo los últimos tramos. Lo que
+    queda fuera se cuenta como escuchado: ante la duda se detecta el SIN_DATOS
+    en vez de callarlo."""
+    from datetime import datetime, timedelta, timezone
+
+    monkeypatch.setattr(mqtt_client, "MAX_TRAMOS_CONEXION", 3)
+    t0 = datetime(2026, 11, 30, 3, 0, tzinfo=timezone.utc)
+    estado = mqtt_client.EstadoConexionMQTT()
+    for i in range(5):  # 1 s conectado cada 4 s (cortes breves: sin gracia)
+        estado.marcar(True, cuando=t0 + timedelta(seconds=4 * i))
+        estado.marcar(False, cuando=t0 + timedelta(seconds=4 * i + 1))
+
+    # Se conservan los tramos que empiezan en 8, 12 y 16 s; antes de 8 s, «escuchado».
+    assert estado.segundos_escuchando(t0, t0 + timedelta(seconds=20)) == 8 + 3
+
+
+def test_hu54_d2_tras_un_corte_largo_no_cuenta_la_reconexion_del_nodo():
+    """Revisión D2: el nodo también tiene que reconectar al broker, con su
+    backoff de 5 a 60 s (IoT/src/network/MQTTManager.h) más el drenaje del
+    buffer. Tras un corte largo, los primeros GRACIA_RECONEXION_NODO_SEGUNDOS
+    escuchando no se le atribuyen. Lo escuchado antes del corte sí cuenta."""
+    from datetime import datetime, timedelta, timezone
+
+    gracia = mqtt_client.GRACIA_RECONEXION_NODO_SEGUNDOS
+    assert gracia >= 60 + 5  # backoff máximo del firmware + un reintento de drenaje
+    t0 = datetime(2026, 11, 30, 3, 0, tzinfo=timezone.utc)
+    estado = mqtt_client.EstadoConexionMQTT()
+    estado.marcar(True, cuando=t0 - timedelta(minutes=5))
+    estado.marcar(False, cuando=t0 + timedelta(seconds=5))
+    vuelta = t0 + timedelta(seconds=96)
+    estado.marcar(True, cuando=vuelta)
+
+    assert estado.segundos_escuchando(t0, vuelta + timedelta(seconds=gracia)) == 5
+    assert estado.segundos_escuchando(t0, vuelta + timedelta(seconds=gracia + 10)) == 15
+
+
+def test_hu54_d2_la_gracia_sigue_aunque_la_conexion_vuelva_a_caer_un_instante():
+    from datetime import datetime, timedelta, timezone
+
+    gracia = mqtt_client.GRACIA_RECONEXION_NODO_SEGUNDOS
+    t0 = datetime(2026, 11, 30, 3, 0, tzinfo=timezone.utc)
+    estado = mqtt_client.EstadoConexionMQTT()
+    estado.marcar(True, cuando=t0)  # vuelta tras un corte largo
+    estado.marcar(False, cuando=t0 + timedelta(seconds=20))
+    estado.marcar(True, cuando=t0 + timedelta(seconds=21))  # corte breve dentro de la gracia
+
+    estado_previo = mqtt_client.EstadoConexionMQTT()
+    estado_previo.marcar(True, cuando=t0 - timedelta(minutes=10))
+    estado_previo.marcar(False, cuando=t0 - timedelta(minutes=2))
+    estado_previo.marcar(True, cuando=t0)
+    estado_previo.marcar(False, cuando=t0 + timedelta(seconds=20))
+    estado_previo.marcar(True, cuando=t0 + timedelta(seconds=21))
+
+    hasta = t0 + timedelta(seconds=gracia + 10)
+    # Primer tramo desde el arranque: sin gracia (reinicio del backend, nodos conectados).
+    assert estado.segundos_escuchando(t0, hasta) == gracia + 10 - 1
+    # Tras un corte de 2 min la gracia se mide desde la vuelta y cubre el corte breve.
+    assert estado_previo.segundos_escuchando(t0, hasta) == 10
+
+
+def test_hu54_d2_los_cortes_breves_no_abren_gracia():
+    """Expulsiones de pocos segundos (D10: dos instancias con el mismo
+    client_id) no desconectan a los nodos: se sigue acumulando."""
+    from datetime import datetime, timedelta, timezone
+
+    t0 = datetime(2026, 11, 30, 3, 0, tzinfo=timezone.utc)
+    estado = mqtt_client.EstadoConexionMQTT()
+    estado.marcar(True, cuando=t0)
+    estado.marcar(False, cuando=t0 + timedelta(seconds=10))
+    corte = mqtt_client.CORTE_BREVE_SEGUNDOS
+    estado.marcar(True, cuando=t0 + timedelta(seconds=10 + corte - 1))
+
+    assert estado.segundos_escuchando(t0, t0 + timedelta(seconds=40)) == 40 - (corte - 1)

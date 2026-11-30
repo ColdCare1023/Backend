@@ -25,7 +25,7 @@ from datetime import datetime, timedelta, timezone
 import httpx
 
 from src.application.use_cases.generar_alerta import AvisoExcursion
-from src.application.use_cases.vigilar_sin_datos import AvisoSinDatos
+from src.application.use_cases.vigilar_sin_datos import CAUSA_INGESTA_SIN_ESCUCHAR, AvisoSinDatos
 from src.domain.value_objects.rango_termico import RANGO_TERMICO_BPA
 from src.infrastructure.config import Settings
 from src.infrastructure.notifications.plantillas_correo import (
@@ -332,6 +332,15 @@ def componer_correo_sin_datos(
         "refrigerador: revise la alimentación y la red del nodo y, si hace falta, registre "
         "lecturas manuales con el termómetro de respaldo.",
     ]
+    detalle = aviso.detalle or {}
+    if detalle.get("causa_probable") == CAUSA_INGESTA_SIN_ESCUCHAR:
+        # Revisión de D2: abierto por tope con la ingesta MQTT sin escuchar.
+        lineas += [
+            "",
+            f"Atención: el servidor de ColdCare no recibe datos del broker MQTT desde hace "
+            f"{detalle.get('segundos_sin_escuchar', '?')} s. El fallo puede no estar en el nodo: "
+            "avise también al soporte técnico.",
+        ]
     if frontend_url:
         lineas += ["", _linea_enlace_incidentes(frontend_url)]
     return MensajeCorreo(

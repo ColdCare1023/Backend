@@ -1552,10 +1552,13 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     # HU-53: UNA instancia por proceso (D1) — la cola, el worker y los
     # reintentos de los avisos por correo viven aquí, no en cada lectura.
     app.state.notificaciones = DespachadorNotificaciones(settings, _session_factory)
-    # HU-54: vigilancia periódica de nodos sin datos (una por proceso).
+    # HU-54: vigilancia periódica de nodos sin datos (una por proceso). Arranca
+    # antes que la ingesta, pero solo cuenta el silencio con el consumidor MQTT
+    # conectado (D2): un reinicio o un broker caído no abren SIN_DATOS falsos.
     app.state.vigilante_sin_datos = VigilanteSinDatos(
         _session_factory, app.state.sse_broadcaster, app.state.notificaciones,
         settings.sin_datos_periodo_segundos, settings.sin_datos_n_intervalos,
+        ingesta=ESTADO_CONEXION, tope_sin_ingesta_segundos=settings.sin_datos_tope_sin_ingesta_segundos,
     )
     # HU-29 esc. 3: alerta crítica en este log si el respaldo programado falla.
     app.state.vigilante_respaldos = VigilanteRespaldos(
@@ -1781,6 +1784,9 @@ def create_app() -> FastAPI:
             "vigilancia_sin_datos": {
                 "activa": vigilante is not None and vigilante.activo,
                 "ultima_pasada": vigilante.ultima_pasada.isoformat() if vigilante and vigilante.ultima_pasada else None,
+                # HU-54 (D2): con la ingesta MQTT desconectada el silencio de
+                # los nodos no corre (no se les culpa de un corte del backend).
+                "en_espera_de_ingesta": vigilante is not None and vigilante.en_espera_de_ingesta,
             },
             # HU-29 esc. 3: resultado del respaldo programado visto desde el backend.
             "respaldos": _estado_respaldos(getattr(request.app.state, "vigilante_respaldos", None)),

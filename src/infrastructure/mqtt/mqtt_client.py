@@ -3,9 +3,10 @@ import contextlib
 import logging
 import ssl
 import time
+from collections import deque
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import aiomqtt
 
@@ -51,6 +52,24 @@ CAPACIDAD_EVENTOS_DISPOSITIVO = 256
 # bitácora de retención, por eso no se reutiliza aquí.)
 SEGUNDOS_AVISO_DESCARTE = 60.0
 SEGUNDOS_VACIADO_COLAS = 10.0
+# HU-54 (D2): tramos de conexión que se recuerdan para medir cuánto escuchó la
+# ingesta desde la última lectura de cada nodo. Con más reconexiones que esto,
+# lo anterior al tramo más antiguo se cuenta como escuchado (ver
+# `EstadoConexionMQTT.segundos_escuchando`).
+MAX_TRAMOS_CONEXION = 256
+# HU-54 (D2, revisión): tras un corte del broker el NODO también tiene que
+# reconectar, y lo hace con su propio backoff de 5 a 60 s
+# (IoT/src/network/MQTTManager.h, `_reintento{5000, 60000, 2}`) más el primer
+# reintento del drenaje del buffer (DRENAJE_REINTENTO_BASE_MS, 5 s) y el
+# handshake TLS. El firmware de campo no se puede actualizar, así que esto es
+# un dato, no un ajuste: tras un corte largo, los primeros 70 s escuchando no
+# se atribuyen al nodo.
+GRACIA_RECONEXION_NODO_SEGUNDOS = 60.0 + 5.0 + 5.0
+# Un corte más breve que el primer reintento del nodo (5 s) no lo llega a
+# desconectar de forma apreciable (p. ej. el broker expulsa al backend por un
+# client_id duplicado, D10): se sigue acumulando, sin gracia, para que una
+# conexión inestable no oculte a un nodo mudo.
+CORTE_BREVE_SEGUNDOS = 5.0
 
 # HU-07: el manejador recibe también el cliente activo, no solo el mensaje.
 # El buffer offline del ESP32 (LittleFS) solo debe borrar un bloque cuando el
@@ -80,17 +99,64 @@ class EstadoConexionMQTT:
     # De esos, eventos: no se reenvían, así que son pérdidas reales.
     eventos_perdidos_cola_llena: int = 0
     _conectado_en: float | None = None
+    # HU-54 (D2): [inicio, fin] de cada sesión conectada, en hora de pared (fin
+    # None mientras sigue abierta). Lo lee el vigilante SIN_DATOS.
+    _tramos: deque = field(default_factory=lambda: deque(maxlen=MAX_TRAMOS_CONEXION))
+    _tramos_recortados: bool = False
+    gracia_reconexion_s: float = GRACIA_RECONEXION_NODO_SEGUNDOS
+    corte_breve_s: float = CORTE_BREVE_SEGUNDOS
 
-    def marcar(self, conectado: bool) -> None:
+    def marcar(self, conectado: bool, cuando: datetime | None = None) -> None:
+        cuando = cuando or datetime.now(tz=timezone.utc)
         if conectado and not self.conectado:
             self.sesiones_establecidas += 1
             self._conectado_en = _monotonic()
-        elif not conectado and self.conectado and self._conectado_en is not None:
-            self.ultima_sesion_s = _monotonic() - self._conectado_en
-            self._conectado_en = None
+            if len(self._tramos) == self._tramos.maxlen:
+                self._tramos_recortados = True
+            self._tramos.append([cuando, None])
+        elif not conectado and self.conectado:
+            if self._conectado_en is not None:
+                self.ultima_sesion_s = _monotonic() - self._conectado_en
+                self._conectado_en = None
+            if self._tramos and self._tramos[-1][1] is None:
+                self._tramos[-1][1] = cuando
         if conectado != self.conectado or self.desde is None:
             self.conectado = conectado
-            self.desde = datetime.now(tz=timezone.utc)
+            self.desde = cuando
+
+    def segundos_escuchando(self, desde: datetime, hasta: datetime) -> float:
+        """HU-54 (D2): segundos entre `desde` y `hasta` con la ingesta conectada
+        al broker. Un backend recién arrancado o un broker caído no reciben
+        lecturas, y ese silencio no es del nodo.
+
+        Tras un corte de al menos CORTE_BREVE_SEGUNDOS, los primeros
+        GRACIA_RECONEXION_NODO_SEGUNDOS desde la vuelta tampoco cuentan (aunque
+        la conexión vuelva a caer un instante dentro de ese plazo): es lo que
+        tarda el nodo en reconectar y drenar su buffer. Lo escuchado antes del
+        corte sí cuenta. El primer tramo desde el arranque no tiene gracia: en
+        un reinicio del backend los nodos siguen conectados y la sesión
+        persistente entrega lo encolado en cuanto se suscribe.
+
+        Si la historia se recortó (más de MAX_TRAMOS_CONEXION reconexiones), lo
+        anterior al tramo más antiguo se cuenta como escuchado: ante la duda se
+        detecta el SIN_DATOS en vez de callarlo."""
+        total = 0.0
+        if self._tramos_recortados and self._tramos and desde < self._tramos[0][0]:
+            total += (min(self._tramos[0][0], hasta) - desde).total_seconds()
+        gracia_hasta: datetime | None = None
+        fin_previo: datetime | None = None
+        for inicio, fin in self._tramos:
+            # Del tramo más antiguo conservado tras un recorte no se sabe el
+            # corte previo: sin gracia (ante la duda, se detecta).
+            if fin_previo is not None and (inicio - fin_previo).total_seconds() >= self.corte_breve_s:
+                vuelta_mas_gracia = inicio + timedelta(seconds=self.gracia_reconexion_s)
+                gracia_hasta = max(gracia_hasta or vuelta_mas_gracia, vuelta_mas_gracia)
+            fin_previo = fin
+            comienzo = max(inicio, desde, gracia_hasta or inicio)
+            tramo = (min(fin or hasta, hasta) - comienzo).total_seconds()
+            if tramo > 0:
+                total += tramo
+        return max(total, 0.0)
 
 
 # Un solo proceso por diseño (README, «Topología»): un estado de módulo basta.

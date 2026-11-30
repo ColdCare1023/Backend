@@ -170,7 +170,7 @@ class DespachadorNotificaciones:
                 desde, self._max_intentos
             )
             lecturas = SQLAlchemyLecturaRepository(session)
-            avisos = []
+            avisos: list[AvisoExcursion | AvisoSinDatos] = []
             for alerta in alertas:
                 lectura = await lecturas.obtener_por_id(alerta.lectura_inicial_id or alerta.reading_id)
                 avisos.append(
@@ -192,11 +192,17 @@ class DespachadorNotificaciones:
                         incidente_id=incidente.id, device_id=incidente.device_id, abierto_en=incidente.abierto_en,
                         ultimo_reporte_en=incidente.ultimo_reporte_en, umbral_segundos=incidente.umbral_segundos,
                         tipo=incidente.tipo, detalle=incidente.detalle,
+                        detectado_real_en=incidente.detectado_real_en,
                     )
                 )
         self.encolar_todos(avisos)
         if avisos:
-            logger.info("Recuperados %d avisos de excursión sin enviar.", len(avisos))
+            # D11: el barrido recoge también SIN_DATOS y los incidentes de HU-44.
+            de_incidentes = sum(isinstance(aviso, AvisoSinDatos) for aviso in avisos)
+            logger.info(
+                "Recuperados %d avisos sin enviar: %d de excursión térmica y %d de incidentes operativos.",
+                len(avisos), len(avisos) - de_incidentes, de_incidentes,
+            )
         return len(avisos)
 
     async def _consumir(self) -> None:

@@ -440,6 +440,8 @@ def _incidente_response(incidente: IncidenteOperativo) -> IncidenteOperativoResp
         recuperado_en=_como_utc(incidente.resuelto_en),
         notificado_en=_como_utc(incidente.notificado_en),
         detalle=incidente.detalle,
+        detectado_real_en=_como_utc(incidente.detectado_real_en),
+        ausencia_estimada_desde=_como_utc(incidente.ausencia_estimada_desde),
     )
 
 

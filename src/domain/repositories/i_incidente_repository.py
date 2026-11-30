@@ -31,6 +31,11 @@ class IncidenteOperativo:
     notificado_en: datetime | None = None
     notificacion_intentos: int = 0
     detalle: dict | None = None
+    # HU-54 (D7): hora real de detección (la del registro, `created_at`) e
+    # inicio estimado de la ausencia. `abierto_en` sigue siendo «último reporte
+    # + umbral».
+    detectado_real_en: datetime | None = None
+    ausencia_estimada_desde: datetime | None = None
 
     @property
     def activo(self) -> bool:
@@ -45,6 +50,7 @@ class IIncidenteRepository(ABC):
     async def abrir(
         self, device_id: str, abierto_en: datetime, ultimo_reporte_en: datetime | None, umbral_segundos: int,
         tipo: str = TIPO_SIN_DATOS, detalle: dict | None = None,
+        detectado_real_en: datetime | None = None, ausencia_estimada_desde: datetime | None = None,
     ) -> IncidenteOperativo: ...
 
     @abstractmethod

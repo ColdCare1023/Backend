@@ -260,6 +260,15 @@ class Settings(BaseSettings):
     # revisa a todos los nodos cada SIN_DATOS_PERIODO_SEGUNDOS.
     sin_datos_n_intervalos: int = Field(default=3, ge=2, le=20)
     sin_datos_periodo_segundos: int = Field(default=30, ge=5, le=600)
+    # HU-54 (revisión de D2): el silencio de un nodo solo corre con la ingesta MQTT
+    # escuchando, pero esa excusa tiene un tope. Con el backend en marcha y la
+    # ingesta sin escuchar este tiempo (broker caído, credenciales o SUBACK
+    # rechazados), el SIN_DATOS se abre igual, con la causa probable en el
+    # detalle y en el correo. 0 = sin excusa (todo silencio cuenta). Mismo valor
+    # que `vigilar_sin_datos.TOPE_SIN_INGESTA_SEGUNDOS`. Pendiente de decisión de
+    # producto: por defecto, el valor más corto que no culpa al nodo de un corte
+    # del broker de ~110 s.
+    sin_datos_tope_sin_ingesta_segundos: int = Field(default=180, ge=0, le=3600)
     # HU-29 esc. 3: el backend revisa periódicamente el resultado de la tarea
     # programada de respaldo (servicio cron aparte) y deja una alerta CRÍTICA
     # en SU log si el último respaldo falló. Con RESPALDO_MAX_ANTIGUEDAD_HORAS

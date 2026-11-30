@@ -24,6 +24,9 @@ def _to_entity(model: IncidenteOperativoModel) -> IncidenteOperativo:
         notificado_en=model.notificado_en,
         notificacion_intentos=model.notificacion_intentos or 0,
         detalle=model.detalle,
+        # D7: la hora real de detección es la del registro; no se duplica.
+        detectado_real_en=model.created_at,
+        ausencia_estimada_desde=model.ausencia_estimada_desde,
     )
 
 
@@ -49,11 +52,17 @@ class SQLAlchemyIncidenteRepository(IIncidenteRepository):
     async def abrir(
         self, device_id: str, abierto_en: datetime, ultimo_reporte_en: datetime | None, umbral_segundos: int,
         tipo: str = TIPO_SIN_DATOS, detalle: dict | None = None,
+        detectado_real_en: datetime | None = None, ausencia_estimada_desde: datetime | None = None,
     ) -> IncidenteOperativo:
         model = IncidenteOperativoModel(
             device_id=device_id, tipo=tipo, abierto_en=abierto_en,
             ultimo_reporte_en=ultimo_reporte_en, umbral_segundos=umbral_segundos, detalle=detalle,
+            ausencia_estimada_desde=ausencia_estimada_desde,
         )
+        if detectado_real_en is not None:
+            # El vigilante registra en el mismo instante que detecta; se fija
+            # explícito para que la hora sea la de su pasada y no la del flush.
+            model.created_at = detectado_real_en
         self._session.add(model)
         await self._session.flush()
         return _to_entity(model)
