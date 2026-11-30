@@ -118,6 +118,7 @@ def _to_entity(model: ThermalReadingModel) -> LecturaTermica:
         received_at=model.received_at,
         uptime_ms=model.uptime_ms,
         timestamp_estimado=model.timestamp_estimado,
+        reloj_en_duda=model.reloj_en_duda,
         origen=model.origen or ORIGEN_DISPOSITIVO,
         registrado_por=model.registrado_por,
     )
@@ -179,6 +180,7 @@ class SQLAlchemyLecturaRepository(ILecturaRepository):
             time_quality=lectura.time_quality,
             received_at=lectura.received_at,
             uptime_ms=lectura.uptime_ms,
+            reloj_en_duda=lectura.reloj_en_duda,
             origen=lectura.origen,
             registrado_por=lectura.registrado_por,
         )
@@ -384,7 +386,9 @@ class SQLAlchemyLecturaRepository(ILecturaRepository):
     ) -> list[LecturaTermica]:
         """IOT-007/D8: hasta `limite` lecturas sincronizadas del mismo arranque
         con `seq_no` menor, de la más cercana a la más lejana (para contrastar
-        la base época↔uptime sin depender de una sola lectura)."""
+        la base época↔uptime sin depender de una sola lectura). Excluye las
+        señaladas (`reloj_en_duda`): una hora ya en duda no es referencia, o una
+        manipulación intermitente cuadraría con la lectura movida anterior."""
         stmt = (
             select(ThermalReadingModel)
             .where(
@@ -393,6 +397,7 @@ class SQLAlchemyLecturaRepository(ILecturaRepository):
                 ThermalReadingModel.seq_no < seq_no,
                 ThermalReadingModel.time_quality == "synced",
                 ThermalReadingModel.origen == ORIGEN_DISPOSITIVO,
+                ThermalReadingModel.reloj_en_duda.is_not(True),
             )
             .order_by(ThermalReadingModel.seq_no.desc())
             .limit(limite)

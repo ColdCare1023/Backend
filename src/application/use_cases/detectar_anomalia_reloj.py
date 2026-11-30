@@ -12,16 +12,18 @@ sincronización de cada arranque no tiene referencia local. El backend sí:
 
   D8: la referencia no es una sola lectura (la de `seq_no` inmediatamente
   anterior), sino las `VENTANA_REFERENCIA` sincronizadas anteriores del
-  arranque. Si una de ellas trae una hora fuera de la base (la lectura
-  «tardía» del banco, escenario e), las siguientes lecturas correctas siguen
-  cuadrando con las demás y no se auditan como salto. Hay salto solo si la
-  base no coincide con NINGUNA de la ventana: una hora movida y que se queda
-  movida se audita una vez (en la transición), igual que antes. El drenaje del
-  buffer LittleFS conserva `captured_at` y `uptime_s` de la captura, así que
-  la base no cambia y tampoco se audita.
+  arranque NO señaladas (`reloj_en_duda`, migración 0045). Una lectura con la
+  hora fuera de la base (la «tardía» del banco, escenario e) queda señalada y
+  no contamina la referencia de las siguientes. Hay salto si la base no
+  coincide con NINGUNA de la ventana. Excluir las señaladas es lo que impide
+  que una manipulación intermitente (bases A, B, A, B…) pase inadvertida: la B
+  siguiente ya no puede «cuadrar» con la B anterior. Por lo mismo, una hora
+  movida que se queda movida se señala en cada lectura hasta el reinicio, no
+  solo en la transición. El drenaje del buffer LittleFS conserva `captured_at`
+  y `uptime_s` de la captura, así que la base no cambia y no se audita.
 
 Las anomalías se auditan; la lectura se conserva (la temperatura no está en
-duda, su hora sí) y queda señalada para revisión.
+duda, su hora sí) y queda señalada para revisión (`reloj_en_duda`).
 """
 
 from collections.abc import Sequence
@@ -32,9 +34,10 @@ from src.domain.entities.lectura_termica import LecturaTermica
 
 TOLERANCIA_RELOJ = timedelta(seconds=120)
 CALIDAD_SINCRONIZADA = "synced"
-# Lecturas sincronizadas previas del arranque contra las que se contrasta la
-# base. Con 3, hasta dos lecturas seguidas fuera de la base no contaminan la
-# referencia de las siguientes.
+# Lecturas sincronizadas previas, no señaladas, del arranque contra las que se
+# contrasta la base. Basta con que coincida con una: si una de ellas llegó sin
+# señalar con la hora mala (p. ej. fue la primera en llegar, sin referencia),
+# las demás evitan que todas las siguientes se señalen.
 VENTANA_REFERENCIA = 3
 
 
@@ -62,8 +65,9 @@ def _sincronizada(lectura: LecturaTermica | None) -> bool:
 
 
 def anomalias_de_reloj(lectura: LecturaTermica, previas: Sequence[LecturaTermica]) -> list[AnomaliaReloj]:
-    """`previas`: sincronizadas anteriores del arranque, de la más cercana
-    (mayor `seq_no` menor que el de `lectura`) a la más lejana."""
+    """`previas`: sincronizadas anteriores del arranque NO señaladas
+    (`reloj_en_duda`), de la más cercana (mayor `seq_no` menor que el de
+    `lectura`) a la más lejana."""
     if not _sincronizada(lectura):
         return []
     identidad = {"device_id": lectura.device_id, "boot_id": lectura.boot_id, "seq_no": lectura.seq_no}
@@ -80,7 +84,7 @@ def anomalias_de_reloj(lectura: LecturaTermica, previas: Sequence[LecturaTermica
     # instante 0 y su uptime no es comparable.
     referencia = [
         p for p in previas
-        if _sincronizada(p) and p.boot_id == lectura.boot_id and p.seq_no is not None
+        if _sincronizada(p) and not p.reloj_en_duda and p.boot_id == lectura.boot_id and p.seq_no is not None
         and lectura.seq_no is not None and p.seq_no < lectura.seq_no
     ][:VENTANA_REFERENCIA]
     if referencia:

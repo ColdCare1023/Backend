@@ -1225,6 +1225,19 @@ async def _procesar_lectura_mqtt(
             )
             return
 
+        # IOT-007: reloj del nodo adelantado o con saltos dentro del arranque
+        # (SNTP no autenticado). Se evalúa ANTES de persistir para dejar la
+        # marca `reloj_en_duda` en la propia fila (evidencia de solo anexado:
+        # no se puede fijar después); se audita solo si la lectura se guarda.
+        anomalias: list = []
+        if lectura.boot_id is not None and lectura.seq_no is not None:
+            # El mismo instante que estamparía el caso de uso (HU-05).
+            lectura.received_at = datetime.now(tz=timezone.utc)
+            previas = await lectura_repository.listar_sincronizadas_anteriores(
+                lectura.device_id, lectura.boot_id, lectura.seq_no, VENTANA_REFERENCIA_RELOJ,
+            )
+            anomalias = anomalias_de_reloj(lectura, previas)
+            lectura.reloj_en_duda = bool(anomalias)
         episodio_previo = await alerta_repository.obtener_episodio_abierto(payload.device_id)
         try:
             lectura_guardada = await use_case.execute(lectura)
@@ -1261,27 +1274,20 @@ async def _procesar_lectura_mqtt(
                 notificaciones,
             )
             return
-        # IOT-007: reloj del nodo adelantado o con saltos dentro del arranque
-        # (SNTP no autenticado). Se audita; la lectura se conserva.
-        if lectura_guardada.boot_id is not None and lectura_guardada.seq_no is not None:
-            previas = await lectura_repository.listar_sincronizadas_anteriores(
-                lectura_guardada.device_id, lectura_guardada.boot_id, lectura_guardada.seq_no,
-                VENTANA_REFERENCIA_RELOJ,
+        # IOT-007: se audita; la lectura se conserva (con su marca).
+        if anomalias:
+            auditoria_reloj = AuditarAccionCriticaUseCase(
+                SQLAlchemyAuditLogRepository(session), SQLAlchemyTrazabilidadRepository(session)
             )
-            anomalias = anomalias_de_reloj(lectura_guardada, previas)
-            if anomalias:
-                auditoria_reloj = AuditarAccionCriticaUseCase(
-                    SQLAlchemyAuditLogRepository(session), SQLAlchemyTrazabilidadRepository(session)
+            for anomalia in anomalias:
+                await auditoria_reloj.execute(
+                    usuario_id=None,
+                    accion=anomalia.accion,
+                    recurso=f"dispositivos/{lectura_guardada.device_id}",
+                    detalle=anomalia.detalle,
+                    ip_origen=None,
                 )
-                for anomalia in anomalias:
-                    await auditoria_reloj.execute(
-                        usuario_id=None,
-                        accion=anomalia.accion,
-                        recurso=f"dispositivos/{lectura_guardada.device_id}",
-                        detalle=anomalia.detalle,
-                        ip_origen=None,
-                    )
-                    logger.warning("Anomalía de reloj %s: %s", anomalia.accion, anomalia.detalle)
+                logger.warning("Anomalía de reloj %s: %s", anomalia.accion, anomalia.detalle)
         episodio_actual = await alerta_repository.obtener_episodio_abierto(payload.device_id)
         # HU-06: si este arranque ya tiene una lectura sincronizada, reconstruye la
         # hora de las capturadas sin NTP (incluida esta, si llegó sin sincronizar).

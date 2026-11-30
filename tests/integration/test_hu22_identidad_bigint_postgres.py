@@ -141,7 +141,12 @@ def test_cada_sentido_reescribe_la_tabla_una_sola_vez_con_lock_timeout():
         for destino, tipo in (("0041_hu20_normalizacion_preventiva", "INTEGER"), ("head", "BIGINT")):
             cambio = command.downgrade if destino != "head" else command.upgrade
             sentencias = _sentencias_de(partial(cambio, _alembic(), destino))
-            alteraciones = [s for s in sentencias if s.upper().startswith("ALTER TABLE THERMAL_READINGS")]
+            # Solo los cambios de tipo (los que reescriben la tabla); 0045 añade
+            # además una columna nula, que en PostgreSQL no reescribe nada.
+            alteraciones = [
+                s for s in sentencias
+                if s.upper().startswith("ALTER TABLE THERMAL_READINGS") and " TYPE " in s.upper()
+            ]
             assert alteraciones == [
                 f"ALTER TABLE thermal_readings ALTER COLUMN boot_id TYPE {tipo}, ALTER COLUMN seq_no TYPE {tipo}"
             ]

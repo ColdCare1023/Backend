@@ -223,3 +223,24 @@ def test_tablas_de_evidencia_son_de_solo_anexado(base_temporal):
         with pytest.raises(sqlite3.IntegrityError):
             conexion.execute(sentencia, (fila,))
     conexion.close()
+
+
+def test_reloj_en_duda_se_fija_al_insertar_y_no_se_reescribe(base_temporal):
+    """IOT-007/D8 (0045): la marca de hora en duda es parte de la evidencia de
+    la lectura; el reanclaje (`timestamp_estimado`) sigue permitido."""
+    import sqlite3
+    import uuid
+
+    command.upgrade(_configuracion_alembic(base_temporal), "head")
+    conexion = sqlite3.connect(base_temporal.removeprefix("sqlite:///"))
+    fila = uuid.uuid4().hex
+    conexion.execute("INSERT INTO devices (id) VALUES ('D-0045')")
+    conexion.execute(
+        "INSERT INTO thermal_readings (id, device_id, timestamp, excursion_confirmada, origen, reloj_en_duda, "
+        "created_at) VALUES (?, 'D-0045', '2026-01-01', 0, 'dispositivo', 1, '2026-01-01')",
+        (fila,),
+    )
+    conexion.execute("UPDATE thermal_readings SET timestamp_estimado = '2026-01-01' WHERE id = ?", (fila,))
+    with pytest.raises(sqlite3.IntegrityError):
+        conexion.execute("UPDATE thermal_readings SET reloj_en_duda = 0 WHERE id = ?", (fila,))
+    conexion.close()

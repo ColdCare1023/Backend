@@ -458,32 +458,72 @@ async def test_lectura_tardia_no_contamina_la_referencia_del_arranque(entorno):
     assert saltos[15]["seq_no_previa"] == 14
 
 
+async def _enviar_bases(espia, boot_id: int, desfases_h, inicio: datetime) -> None:
+    """Una lectura por `seq_no` (1, 2, ...) cada 60 s de uptime; `desfases_h`
+    mueve la hora de captura de cada una esas horas respecto de la base."""
+    iso = lambda t: t.strftime("%Y-%m-%dT%H:%M:%SZ")  # noqa: E731
+    for seq, horas in enumerate(desfases_h, start=1):
+        await _enviar(_ejemplo("telemetria_normal", boot_id=boot_id, seq_no=seq, uptime_s=seq * 60,
+                               captured_at=iso(inicio + timedelta(seconds=seq * 60, hours=horas))), espia)
+
+
 @pytest.mark.asyncio
-async def test_drenaje_del_buffer_del_mismo_arranque_no_es_salto(entorno):
+async def test_drenaje_del_buffer_con_una_lectura_tardia_no_contamina_la_referencia(entorno):
     """D8: el nodo reenvía desde LittleFS lecturas viejas (captured_at y uptime
     de su captura) cuando ya hay otras más nuevas persistidas: la base
-    época↔uptime es la misma y no hay salto que auditar."""
+    época↔uptime es la misma y no hay salto. En medio del drenaje llega una
+    lectura con la hora fuera de la base (41): solo esa se señala; la 42, cuya
+    anterior inmediata es la 41, se contrasta con la referencia no señalada."""
     espia = _Espia()
-    inicio = datetime.now(timezone.utc).replace(microsecond=0) - timedelta(hours=2)
+    inicio = datetime.now(timezone.utc).replace(microsecond=0) - timedelta(hours=4)
     iso = lambda t: t.strftime("%Y-%m-%dT%H:%M:%SZ")  # noqa: E731
     # En vivo llegan 100 y 101; después drena 40..43 (capturadas 1 h antes).
     for seq in (100, 101, 40, 41, 42, 43, 102):
+        desfase = timedelta(hours=-2) if seq == 41 else timedelta(0)
         await _enviar(_ejemplo("telemetria_normal", boot_id=63, seq_no=seq, uptime_s=600 + seq * 60,
-                               captured_at=iso(inicio + timedelta(seconds=600 + seq * 60))), espia)
+                               captured_at=iso(inicio + timedelta(seconds=600 + seq * 60) + desfase)), espia)
 
-    assert await _saltos_auditados(entorno) == {}
+    assert set(await _saltos_auditados(entorno)) == {41}
 
 
 @pytest.mark.asyncio
-async def test_salto_persistente_se_audita_una_sola_vez(entorno):
-    """IOT-007: si la hora se mueve y se queda movida, se audita la transición
-    (la primera lectura con la base nueva), no cada lectura posterior."""
-    espia = _Espia()
-    inicio = datetime.now(timezone.utc).replace(microsecond=0) - timedelta(hours=5)
-    iso = lambda t: t.strftime("%Y-%m-%dT%H:%M:%SZ")  # noqa: E731
-    for seq in range(1, 9):
-        movida = timedelta(hours=1) if seq >= 5 else timedelta(0)
-        await _enviar(_ejemplo("telemetria_normal", boot_id=64, seq_no=seq, uptime_s=seq * 60,
-                               captured_at=iso(inicio + timedelta(seconds=seq * 60) + movida)), espia)
+async def test_manipulacion_intermitente_alterna_se_audita_en_cada_lectura(entorno):
+    """IOT-007 (HU-22, SNTP manipulado): con bases alternas A, B, A, B... cada
+    lectura con la hora movida (las pares) queda señalada. Una lectura ya
+    señalada no sirve de referencia: si no, la B siguiente «cuadraba» con ella."""
+    inicio = datetime.now(timezone.utc).replace(microsecond=0) - timedelta(hours=6)
+    await _enviar_bases(_Espia(), 65, [0, 1] * 6, inicio)
 
-    assert set(await _saltos_auditados(entorno)) == {5}
+    assert set(await _saltos_auditados(entorno)) == {2, 4, 6, 8, 10, 12}
+
+
+@pytest.mark.asyncio
+async def test_una_lectura_manipulada_de_cada_tres_se_audita_siempre(entorno):
+    inicio = datetime.now(timezone.utc).replace(microsecond=0) - timedelta(hours=6)
+    await _enviar_bases(_Espia(), 66, [0, 0, 1] * 5, inicio)
+
+    assert set(await _saltos_auditados(entorno)) == {3, 6, 9, 12, 15}
+
+
+@pytest.mark.asyncio
+async def test_la_lectura_señalada_queda_marcada_con_la_hora_en_duda(entorno):
+    """IOT-007: la marca vive en la propia lectura (columna `reloj_en_duda`,
+    fijada al insertarla), no solo en la auditoría."""
+    inicio = datetime.now(timezone.utc).replace(microsecond=0) - timedelta(hours=6)
+    await _enviar_bases(_Espia(), 67, [0, 1, 0], inicio)
+
+    async with entorno() as session:
+        repo = SQLAlchemyLecturaRepository(session)
+        marcas = [(await repo.obtener_por_device_boot_seq(DEV, 67, seq)).reloj_en_duda for seq in (1, 2, 3)]
+    assert marcas == [False, True, False]
+
+
+@pytest.mark.asyncio
+async def test_salto_persistente_señala_cada_lectura_con_la_hora_movida(entorno):
+    """IOT-007: si la hora se mueve a mitad de arranque y se queda movida, todas
+    las lecturas desde la transición tienen la hora en duda y se señalan (la
+    referencia son las lecturas no señaladas del arranque)."""
+    inicio = datetime.now(timezone.utc).replace(microsecond=0) - timedelta(hours=5)
+    await _enviar_bases(_Espia(), 64, [0] * 4 + [1] * 4, inicio)
+
+    assert set(await _saltos_auditados(entorno)) == {5, 6, 7, 8}
