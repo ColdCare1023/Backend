@@ -8,10 +8,16 @@ ejercitar el broadcaster y el generador directamente.
 
 import asyncio
 import json
+import logging
 
 import pytest
 
-from src.interface.api.sse_broadcaster import SSEBroadcaster
+from src.interface.api.sse_broadcaster import (
+    CERRADO_POR_COLA_LLENA,
+    SEGUNDOS_ENTRE_AVISOS_DESCARTE,
+    TAM_COLA_SUSCRIPTOR,
+    SSEBroadcaster,
+)
 from src.interface.api.sse_router import _event_stream
 
 
@@ -42,8 +48,8 @@ async def test_el_tipo_de_evento_viaja_en_el_campo_event():
 
 @pytest.mark.asyncio
 async def test_un_cliente_lento_no_bloquea_al_resto():
-    """Si una cola está llena, se descarta el evento PARA ESE cliente. Sin
-    esto, `queue.put` esperaría y un navegador que dejó de leer congelaría la
+    """Si una cola está llena, el evento no espera a ESE cliente. Sin esto,
+    `queue.put` esperaría y un navegador que dejó de leer congelaría la
     difusión para todos los demás y para el propio pipeline de ingesta."""
     broadcaster = SSEBroadcaster()
     lento = broadcaster.subscribe()
@@ -54,8 +60,103 @@ async def test_un_cliente_lento_no_bloquea_al_resto():
 
     await asyncio.wait_for(broadcaster.publicar({"n": 1}, "lectura"), timeout=1.0)
 
-    assert lento.full()
     assert rapido.qsize() == 1
+
+
+def test_el_tope_de_la_cola_por_suscriptor_es_el_documentado():
+    broadcaster = SSEBroadcaster()
+    assert broadcaster.subscribe().maxsize == TAM_COLA_SUSCRIPTOR == 100
+    assert broadcaster.estado()["tam_cola"] == 100
+
+
+@pytest.mark.asyncio
+async def test_cola_llena_cierra_al_suscriptor_lento_y_cuenta_los_descartes():
+    """HU-32 esc. 3: un suscriptor con la cola llena ya perdió eventos. En vez
+    de seguir descartando en silencio (la pestaña mostraría «En vivo» con datos
+    viejos), se le cierra el flujo para que el navegador reconecte; lo que no
+    llegó a enviarse se cuenta como descartado."""
+    broadcaster = SSEBroadcaster()
+    lento = broadcaster.subscribe()
+    rapido = broadcaster.subscribe()
+    for _ in range(lento.maxsize):
+        lento.put_nowait("relleno")
+
+    await broadcaster.publicar({"n": 1}, "lectura")
+    await broadcaster.publicar({"n": 2}, "lectura")
+
+    # Al lento solo le queda el aviso de cierre: lo pendiente ya no vale.
+    assert lento.qsize() == 1 and lento.get_nowait() is CERRADO_POR_COLA_LLENA
+    assert rapido.qsize() == 2
+    estado = broadcaster.estado()
+    assert estado["suscriptores"] == 1
+    assert estado["suscriptores_cerrados_por_cola_llena"] == 1
+    # 100 pendientes + el evento que no cupo; el segundo ya no se le ofrece.
+    assert estado["eventos_descartados"] == 101
+    assert estado["max_eventos_descartados_por_flujo"] == 101
+    assert estado["ultimo_descarte_en"] is not None
+
+
+def test_sin_descartes_el_estado_lo_dice():
+    estado = SSEBroadcaster().estado()
+    assert estado == {
+        "suscriptores": 0,
+        "tam_cola": 100,
+        "eventos_descartados": 0,
+        "suscriptores_cerrados_por_cola_llena": 0,
+        "max_eventos_descartados_por_flujo": 0,
+        "ultimo_descarte_en": None,
+    }
+
+
+@pytest.mark.asyncio
+async def test_el_descarte_se_registra_con_limite_de_frecuencia(caplog):
+    """Un WARNING por intervalo como mucho; el siguiente resume lo acumulado."""
+    instante = [1000.0]
+    broadcaster = SSEBroadcaster(reloj=lambda: instante[0])
+
+    async def desbordar():
+        cola = broadcaster.subscribe()
+        for _ in range(cola.maxsize):
+            cola.put_nowait("relleno")
+        await broadcaster.publicar({"n": 1}, "lectura")
+
+    with caplog.at_level(logging.DEBUG, logger="interface.api.sse_broadcaster"):
+        await desbordar()
+        instante[0] += 10
+        await desbordar()
+        await desbordar()
+        avisos = [r for r in caplog.records if r.levelno == logging.WARNING]
+        assert len(avisos) == 1
+        instante[0] += SEGUNDOS_ENTRE_AVISOS_DESCARTE
+        await desbordar()
+
+    avisos = [r for r in caplog.records if r.levelno == logging.WARNING]
+    assert len(avisos) == 2
+    # El segundo aviso suma los dos cierres que se callaron y sus eventos
+    # (100 pendientes + el que no cupo, en cada uno).
+    assert "2 cierres más (202 eventos) desde el aviso anterior" in avisos[1].getMessage()
+    # Cada cierre suprimido deja su propia cifra en DEBUG.
+    callados = [r.getMessage() for r in caplog.records if r.levelno == logging.DEBUG]
+    assert len(callados) == 2 and all("101 eventos descartados" in m for m in callados)
+    assert broadcaster.estado()["suscriptores_cerrados_por_cola_llena"] == 4
+    assert broadcaster.estado()["eventos_descartados"] == 404
+
+
+@pytest.mark.asyncio
+async def test_el_stream_del_suscriptor_lento_termina_para_que_reconecte():
+    broadcaster = SSEBroadcaster()
+    request = _RequestFalsa(broadcaster, desconectar_tras=50)
+    generador = _event_stream(request)
+    assert await generador.__anext__() == ": connected\n\n"
+    (cola,) = broadcaster._subscribers
+    for _ in range(cola.maxsize):
+        cola.put_nowait("relleno")
+
+    await broadcaster.publicar({"n": 1}, "lectura")
+
+    with pytest.raises(StopAsyncIteration):
+        await generador.__anext__()
+    assert broadcaster._subscribers == set()
 
 
 @pytest.mark.asyncio

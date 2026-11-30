@@ -313,3 +313,21 @@ def test_d10_health_no_degrada_mientras_el_candado_esta_pendiente(client, token_
     assert estados == {"pendiente": base, "ocupado": "degradado", "sin_conexion": "degradado"}
     assert base == "ok"
 
+
+def test_hu32_esc3_health_detalle_informa_los_descartes_sse(client, token_admin, app):
+    """HU-32 esc. 3: los eventos SSE descartados por cola llena dejan de ser
+    silenciosos; el operador los ve con el tope de la cola."""
+    broadcaster = app.state.sse_broadcaster
+    cola = broadcaster.subscribe()
+    try:
+        for _ in range(cola.maxsize):
+            cola.put_nowait("relleno")
+        client.portal.call(broadcaster.publicar, {"n": 1}, "lectura")
+        sse = client.get("/health/detalle", headers=auth_header(token_admin)).json()["sse"]
+    finally:
+        broadcaster.unsubscribe(cola)
+
+    assert sse["tam_cola"] == 100
+    assert sse["eventos_descartados"] == 101
+    assert sse["suscriptores_cerrados_por_cola_llena"] == 1
+    assert sse["max_eventos_descartados_por_flujo"] == 101

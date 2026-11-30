@@ -8,6 +8,7 @@ backend. El banco con el nodo físico y EMQX está en
 
 import json
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 import pytest
 from sqlalchemy import select
@@ -211,6 +212,73 @@ async def test_c_excursion_en_lectura_retenida_alerta_con_origen_no_verificado(
     assert [a.tipo for a in notificaciones.avisos] == ["excursion_no_verificada"]
     assert ("excursion_no_verificada" in [t for t, _ in broadcaster.eventos])
     assert (await _acciones(db_session_factory)).count("EXCURSION_NO_VERIFICADA_DETECTADA") == 1
+
+
+def _telemetria_simulada(temperatura: float = 12.5) -> dict:
+    cuerpo = json.loads(
+        (Path(__file__).resolve().parent.parent / "fixtures" / "contrato_v1"
+         / "telemetria_demo_excursion_simulada.json").read_text(encoding="utf-8")
+    )
+    cuerpo.update(
+        device_id=DEVICE_ID, temp_ds18b20=temperatura,
+        captured_at=datetime.now(tz=timezone.utc).isoformat().replace("+00:00", "Z"),
+    )
+    return cuerpo
+
+
+async def test_lectura_simulada_retenida_de_un_equipo_no_demo_no_abre_excursion(
+    client, token_admin, espia, db_session_factory
+):
+    """BE-015 dentro de la retención (HU-44): la autorización va antes que la
+    marca `simulated`, pero una lectura que el propio equipo declara simulada
+    no es evidencia; en un equipo no demo no abre `excursion_no_verificada`,
+    ni avisa por correo ni por SSE. La retención y el desafío siguen."""
+    _alta(client, token_admin)
+    _rotar_por_compromiso(client, token_admin)
+    _confirmar(client, token_admin)
+    notificaciones, broadcaster = _Notificaciones(), _Broadcaster()
+
+    await main._procesar_lectura_mqtt(
+        _Mensaje("lecturas", _telemetria_simulada(12.5)), broadcaster, espia, notificaciones
+    )
+
+    assert "excursion_no_verificada" not in await _incidentes_abiertos(db_session_factory)
+    assert notificaciones.avisos == []
+    assert "excursion_no_verificada" not in [t for t, _ in broadcaster.eventos]
+    acciones = await _acciones(db_session_factory)
+    assert "EXCURSION_NO_VERIFICADA_DETECTADA" not in acciones
+    assert "LECTURA_RETENIDA_ROTACION_COMPROMISO" in acciones
+    retenida = [
+        a for a in await _filas(db_session_factory, AuditLogModel)
+        if a.accion == "LECTURA_RETENIDA_ROTACION_COMPROMISO"
+    ][-1]
+    assert retenida.detalle.get("simulated") is True
+    assert await _filas(db_session_factory, ThermalReadingModel) == []
+    assert espia.acuses == []  # rechazo transitorio de la retención: sin acuse
+    dispositivo = (await _filas(db_session_factory, DeviceModel, DeviceModel.id == DEVICE_ID))[0]
+    assert dispositivo.rotacion_por_compromiso is True  # la retención sigue
+    assert dispositivo.pop_nonce is not None and espia.desafios  # y el desafío de posesión también
+
+
+async def test_lectura_simulada_retenida_de_un_equipo_demo_si_vigila_la_temperatura(
+    client, token_admin, espia, db_session_factory
+):
+    """En un equipo demo las lecturas simuladas son su operación normal: la
+    regla 2-8 °C de la retención se aplica igual que a las demás."""
+    _alta(client, token_admin)
+    async with db_session_factory() as session:
+        dispositivo = await session.get(DeviceModel, DEVICE_ID)
+        dispositivo.es_demo = True
+        await session.commit()
+    _rotar_por_compromiso(client, token_admin)
+    notificaciones = _Notificaciones()
+
+    await main._procesar_lectura_mqtt(
+        _Mensaje("lecturas", _telemetria_simulada(12.5)), _Broadcaster(), espia, notificaciones
+    )
+
+    assert "excursion_no_verificada" in await _incidentes_abiertos(db_session_factory)
+    assert [a.tipo for a in notificaciones.avisos] == ["excursion_no_verificada"]
 
 
 async def test_c_la_muestra_vigente_detecta_la_excursion_aunque_la_cola_este_detenida(

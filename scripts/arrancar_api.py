@@ -4,11 +4,12 @@ Uso (Dockerfile, Procfile, railpack.json y railway.json apuntan aquí):
 
     python -m scripts.arrancar_api
 
-Railway puede construir con Dockerfile o con Railpack, y Railpack no lee el
-`CMD` del Dockerfile ni el `railway.json` del repositorio. Antes, con Railpack,
-el comando de arranque dependía de lo que se escribiera a mano en el panel, y
-nada garantizaba un solo worker ni la confianza en el proxy. Este módulo es el
-único lugar que fija esos parámetros, sea cual sea el builder:
+Producción construye con el Dockerfile `infra-local/backend/Dockerfile` (panel
+observado el 29 y 30/11/2026). El archivo de config-as-code (`railway.json`) lo
+lee la plataforma Railway, no el builder; Railpack tampoco usa el `CMD` del
+Dockerfile. Para que el arranque no dependa del builder ni de cada copia del
+comando (panel, `railway.json`, `railpack.json`, `Procfile`, `CMD`), este
+módulo es el único lugar que fija estos parámetros:
 
 - `workers=1` explícito: SSE, la cola de correo y el consumidor MQTT con
   `client_id` fijo viven en el proceso (README, «Topología»). Uvicorn tomaría

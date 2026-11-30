@@ -1,9 +1,9 @@
 """HU-55 esc. 1 y 3 / HU-12 esc. 4: un solo comando de arranque, sea cual sea el
 builder de Railway (Dockerfile o Railpack), con 1 worker y confianza en el proxy.
 
-Producción construye con Railpack, que no usa el CMD del Dockerfile: el
-comando dependía del panel y nadie comprobaba `--workers 1` ni
-`--forwarded-allow-ips`. Ahora el Procfile, railpack.json, railway.json y el
+Hasta el 15/11/2026 el panel de producción decía Railpack, que no usa el CMD
+del Dockerfile: el comando dependía del panel y nadie comprobaba `--workers 1`
+ni `--forwarded-allow-ips`. Ahora el Procfile, railpack.json, railway.json y el
 Dockerfile apuntan a `scripts.arrancar_api`, y estas pruebas lo fijan."""
 
 import os

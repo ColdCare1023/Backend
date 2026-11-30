@@ -4,6 +4,7 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 
 from src.application.use_cases.auditar_accion_critica import AuditarAccionCriticaUseCase
+from src.application.use_cases.consultar_serie_termica import RangoSerieInvalidoError, rango_en_utc
 from src.application.use_cases.gestionar_corrupcion_cadena import AislarCorrupcionUseCase
 from src.application.use_cases.registrar_hash_encadenado import (
     CHAIN_ID_SISTEMA,
@@ -166,11 +167,12 @@ async def verificar_integridad_por_dispositivo(
 ) -> VerificacionSegmentoResponse:
     """HU-37: verificación de integridad acotada a un dispositivo y periodo
     (a diferencia de /verificar, que recorre la cadena global completa)."""
-    if desde > hasta:
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail="desde no puede ser posterior a hasta",
-        )
+    # HU-36 esc. 3: en UTC; con una fecha sin zona y otra con zona, comparar
+    # lanzaba TypeError (500) aquí y en el recorrido de la cadena.
+    try:
+        desde, hasta = rango_en_utc(desde, hasta)
+    except RangoSerieInvalidoError as exc:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)) from exc
     repositorio = SQLAlchemyTrazabilidadRepository(session)
     # HU-37 esc. 2: también contrasta las filas de thermal_readings del periodo.
     use_case = VerificarIntegridadPorDispositivoYPeriodoUseCase(repositorio, SQLAlchemyLecturaRepository(session))

@@ -8,6 +8,7 @@ telemetría, audita cada intento y expulsa la sesión."""
 
 import json
 from datetime import datetime, timezone
+from pathlib import Path
 
 import pytest
 from sqlalchemy import select
@@ -161,6 +162,34 @@ async def test_reenvio_de_identidad_ya_guardada_con_credencial_revocada_se_recha
         assert (await session.execute(select(IncidenteOperativoModel))).all() == []
     lecturas = await _lecturas(db_session_factory)
     assert len(lecturas) == 1 and lecturas[0][0].temperatura_interna == 4.0
+    assert espia.expulsados[-1] == DEVICE_ID
+
+
+async def test_lectura_simulada_con_credencial_revocada_se_rechaza_como_no_autorizada(
+    client, token_admin, espia, db_session_factory
+):
+    """HU-44 esc. 1 frente a BE-015: la credencial se comprueba ANTES que la
+    marca `simulated`. Un equipo revocado que publique simulated=true recibe
+    `dispositivo_no_autorizado`/`revoked`, se audita como credencial revocada
+    y se expulsa su sesión; no `payload_rechazado` sin expulsión."""
+    _alta_y_rotacion(client, token_admin)
+    _revocar(client, token_admin)
+    simulada = json.loads(
+        (Path(__file__).resolve().parent.parent / "fixtures" / "contrato_v1"
+         / "telemetria_demo_excursion_simulada.json").read_text(encoding="utf-8")
+    )
+    simulada.update(
+        device_id=DEVICE_ID, captured_at=datetime.now(tz=timezone.utc).isoformat().replace("+00:00", "Z")
+    )
+
+    await main._procesar_lectura_mqtt(_Mensaje("lecturas", simulada), _Broadcaster(), espia)
+
+    assert espia.acuses[-1]["estado"] == "dispositivo_no_autorizado"
+    assert espia.acuses[-1]["status"] == "revoked"
+    acciones = await _acciones(db_session_factory)
+    assert "LECTURA_RECHAZADA_CREDENCIAL_REVOCADA" in acciones
+    assert "LECTURA_SIMULADA_RECHAZADA" not in acciones
+    assert await _lecturas(db_session_factory) == []
     assert espia.expulsados[-1] == DEVICE_ID
 
 

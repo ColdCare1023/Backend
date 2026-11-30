@@ -26,12 +26,14 @@ COPY . .
 USER app
 EXPOSE 8000
 # BE-022: las migraciones son un paso aparte (servicio `migraciones` en
-# docker-compose; `preDeployCommand` en railway.json), no parte del arranque
-# de cada réplica.
-# HU-55/HU-12: el arranque vive en scripts/arrancar_api.py, el mismo que usan el
-# Procfile y railpack.json cuando Railway construye con Railpack (que no usa este
-# CMD; en producción tampoco se aplicó railway.json). Fija un solo worker (SSE, cola de notificaciones y
-# consumidor MQTT con client_id fijo viven en el proceso, README «Topología»),
+# docker-compose; en Railway, el Pre-deploy Command `alembic upgrade head` del
+# panel, copiado en railway.json), no parte del arranque de cada réplica.
+# HU-55/HU-12: producción construye con este Dockerfile (panel de Railway,
+# 29–30/11/2026). El arranque vive en scripts/arrancar_api.py, el mismo que
+# usan el Custom Start Command del panel, railway.json y, si el builder fuera
+# Railpack (que no usa este CMD), railpack.json y el Procfile. Fija un solo
+# worker (SSE, cola de notificaciones y consumidor MQTT con client_id fijo
+# viven en el proceso, README «Topología»),
 # el puerto de $PORT (8000 en local) y la confianza en el proxy:
 # --proxy-headers con FORWARDED_ALLOW_IPS (por defecto solo 127.0.0.1; definirla
 # con la red del proxy inverso, nunca "*" si el proxy no reemplaza la cabecera

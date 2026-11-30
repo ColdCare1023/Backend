@@ -149,10 +149,12 @@ cuenta lo que esté en el panel de cada servicio.
   `Dockerfile.respaldo` y Cron Schedule = `0 7 * * *` (paso 3). Comprueba también Restart policy =
   Never. Después del corte el cron puede volver a seguir `main` y la rama se puede borrar, una vez
   que una ejecución desde `main` construya `Dockerfile.respaldo` y deje `Respaldo completado`.
-- **Servicio Backend**: hoy también toma su configuración del `railway.json` de la raíz. **Antes del
-  2026-12-01** hay que pasar esos valores a su panel (**Settings**), o dejarán de aplicarse:
+- **Servicio Backend**: el 15/11/2026 se cargaron en su panel (**Settings**) los valores del
+  `railway.json` de la raíz, y la observación de solo lectura del 29–30/11 los muestra (Dockerfile
+  `infra-local/backend/Dockerfile`, pre-deploy `alembic upgrade head`). Desde el corte solo cuenta
+  el panel; `railway.json` queda como su copia versionada:
 
-  | Ajuste del panel | Valor actual en `railway.json` |
+  | Ajuste del panel | Valor en el panel y en `railway.json` |
   |---|---|
   | Builder y Dockerfile path | Dockerfile, `infra-local/backend/Dockerfile` |
   | Custom Start Command | `python -m scripts.arrancar_api` (vacío también sirve: es el `CMD` de ese Dockerfile) |

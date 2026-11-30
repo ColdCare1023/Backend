@@ -5,6 +5,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from fastapi.responses import StreamingResponse
 
 from src.application.use_cases.auditar_accion_critica import AuditarAccionCriticaUseCase
+from src.application.use_cases.consultar_serie_termica import RangoSerieInvalidoError, rango_en_utc
 from src.application.use_cases.exportar_reporte_bpa import ExportarReporteBPAUseCase
 from src.application.use_cases.exportar_reporte_bpa_pdf import ExportarReporteBPAPDFUseCase
 from src.application.use_cases.verificar_integridad_registro import (
@@ -53,11 +54,15 @@ _DEVICE_ID_REPORTE = Query(default=None, pattern=PATRON_DEVICE_ID)
 
 
 def _validar_rango(fecha_desde: datetime, fecha_hasta: datetime) -> None:
-    if fecha_desde > fecha_hasta:
+    # HU-36 esc. 3: se compara en UTC (con zonas mixtas, TypeError → 500). Al
+    # caso de uso le llegan las fechas tal como se pidieron: el PDF las muestra.
+    try:
+        fecha_desde, fecha_hasta = rango_en_utc(fecha_desde, fecha_hasta)
+    except RangoSerieInvalidoError:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             detail="fecha_desde no puede ser posterior a fecha_hasta",
-        )
+        ) from None
     if (fecha_hasta - fecha_desde).days > MAX_DIAS_RANGO_REPORTE:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,

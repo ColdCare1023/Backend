@@ -975,6 +975,12 @@ async def _atender_lectura_existente(
     )
 
 
+async def _es_demo(session: AsyncSession, device_id: str) -> bool:
+    """BE-015: solo un dispositivo dado de alta como demo admite lecturas simuladas."""
+    dispositivo = await SQLAlchemyDeviceRepository(session).obtener(device_id)
+    return dispositivo is not None and bool(dispositivo.get("es_demo"))
+
+
 async def _rechazar_lectura_no_autorizada(
     exc: DispositivoNoAutorizadoError,
     session: AsyncSession,
@@ -983,12 +989,21 @@ async def _rechazar_lectura_no_autorizada(
     client: aiomqtt.Client | None,
     broadcaster: SSEBroadcaster,
     notificaciones: DespachadorNotificaciones | None,
+    *,
+    simulada: bool = False,
 ) -> None:
     """HU-44: rechazo de la telemetría de un dispositivo que ya no aporta
     evidencia (dado de baja, credencial revocada o rotación por compromiso en
     curso). Lo usan la comprobación previa a la búsqueda de duplicados y la de
-    `use_case.execute`, para que ambas auditen y acusen igual."""
+    `use_case.execute`, para que ambas auditen y acusen igual.
+
+    `simulada`: la lectura trae simulated=true (BE-015)."""
     if isinstance(exc, CredencialEnCuarentenaError):
+        # BE-015 dentro de la retención: una lectura que el propio equipo
+        # declara simulada no es evidencia salvo en un equipo demo; no se le
+        # aplica la regla 2-8 °C (ni incidente, ni correo, ni SSE). La
+        # retención y el desafío de posesión siguen igual.
+        evaluar = not simulada or await _es_demo(session, payload.device_id)
         suprimidos = LIMITE_AUDITORIA.permitir("lectura_retenida", payload.device_id)
         if suprimidos is not None:
             await AuditarAccionCriticaUseCase(
@@ -997,7 +1012,8 @@ async def _rechazar_lectura_no_autorizada(
                 usuario_id=None,
                 accion="LECTURA_RETENIDA_ROTACION_COMPROMISO",
                 recurso="mqtt/lecturas",
-                detalle={"device_id": payload.device_id, "suprimidos_desde_anterior": suprimidos},
+                detalle={"device_id": payload.device_id, "suprimidos_desde_anterior": suprimidos}
+                | ({"simulated": True} if simulada else {}),
                 ip_origen=None,
             )
             await session.commit()
@@ -1008,7 +1024,7 @@ async def _rechazar_lectura_no_autorizada(
         await _atender_retencion(
             payload.device_id, client, broadcaster, notificaciones,
             temperatura=payload.temperatura_interna, capturada_en=payload.timestamp,
-            origen="lectura_retenida", boot_id=payload.boot_id, seq_no=payload.seq_no,
+            origen="lectura_retenida" if evaluar else None, boot_id=payload.boot_id, seq_no=payload.seq_no,
         )
         return
     revocada = isinstance(exc, CredencialRevocadaError)
@@ -1121,30 +1137,6 @@ async def _procesar_lectura_mqtt(
         return
 
     async with _session_factory() as session:
-        # BE-015: una lectura simulada (firmware de demostración) solo se acepta
-        # de un dispositivo dado de alta como demo. En un equipo del local
-        # contaminaría alertas, notificaciones y reportes BPA con datos falsos.
-        if telemetria_v1 is not None and telemetria_v1.simulated:
-            dispositivo = await SQLAlchemyDeviceRepository(session).obtener(payload.device_id)
-            if dispositivo is None or not dispositivo.get("es_demo"):
-                await AuditarAccionCriticaUseCase(
-                    SQLAlchemyAuditLogRepository(session), SQLAlchemyTrazabilidadRepository(session)
-                ).execute(
-                    usuario_id=None,
-                    accion="LECTURA_SIMULADA_RECHAZADA",
-                    recurso="mqtt/lecturas",
-                    detalle={"device_id": payload.device_id, "reading_id": payload.reading_id},
-                    ip_origen=None,
-                )
-                await session.commit()
-                logger.warning("Lectura simulada rechazada de un dispositivo no demo: %s", payload.device_id)
-                await _publicar_ack_lectura(
-                    client, payload.device_id, payload.reading_id, payload.timestamp,
-                    estado="payload_rechazado", boot_id=payload.boot_id, seq_no=payload.seq_no,
-                    contenido=message.payload,
-                )
-                return
-
         lectura_repository = SQLAlchemyLecturaRepository(session)
         alerta_repository = SQLAlchemyAlertaRepository(session)
         trazabilidad_repository = SQLAlchemyTrazabilidadRepository(session)
@@ -1204,13 +1196,39 @@ async def _procesar_lectura_mqtt(
         # Si no, un nodo revocado que reenvía una identidad ya guardada recibía
         # `duplicate` sin auditarse como rechazo, y con otro contenido abría
         # LECTURA_CONFLICTO, el incidente colision_clave y su correo.
+        simulada = telemetria_v1 is not None and bool(telemetria_v1.simulated)
         try:
             await use_case.autorizar(lectura)
         except DispositivoNoAutorizadoError as exc:
             await _rechazar_lectura_no_autorizada(
-                exc, session, payload, message, client, broadcaster, notificaciones
+                exc, session, payload, message, client, broadcaster, notificaciones, simulada=simulada
             )
             return
+        # BE-015: una lectura simulada (firmware de demostración) solo se acepta
+        # de un dispositivo dado de alta como demo. En un equipo del local
+        # contaminaría alertas, notificaciones y reportes BPA con datos falsos.
+        # HU-44 esc. 1: va DESPUÉS de autorizar; si no, un equipo revocado que
+        # publique simulated=true recibía `payload_rechazado` y no se le expulsaba.
+        if simulada:
+            if not await _es_demo(session, payload.device_id):
+                await AuditarAccionCriticaUseCase(
+                    SQLAlchemyAuditLogRepository(session), SQLAlchemyTrazabilidadRepository(session)
+                ).execute(
+                    usuario_id=None,
+                    accion="LECTURA_SIMULADA_RECHAZADA",
+                    recurso="mqtt/lecturas",
+                    detalle={"device_id": payload.device_id, "reading_id": payload.reading_id},
+                    ip_origen=None,
+                )
+                await session.commit()
+                logger.warning("Lectura simulada rechazada de un dispositivo no demo: %s", payload.device_id)
+                await _publicar_ack_lectura(
+                    client, payload.device_id, payload.reading_id, payload.timestamp,
+                    estado="payload_rechazado", boot_id=payload.boot_id, seq_no=payload.seq_no,
+                    contenido=message.payload,
+                )
+                return
+
         # Reenvío QoS1: no publicar un segundo SSE lógico. El caso de uso
         # conserva misma garantía en BD; este guard evita notificación doble.
         # HU-11: con boot_id+seq_no (firmware nuevo) esa es la identidad real
@@ -1251,7 +1269,7 @@ async def _procesar_lectura_mqtt(
             # Incluye la cuarentena (CredencialEnCuarentenaError): la credencial
             # pudo cambiar entre la comprobación previa y esta.
             await _rechazar_lectura_no_autorizada(
-                exc, session, payload, message, client, broadcaster, notificaciones
+                exc, session, payload, message, client, broadcaster, notificaciones, simulada=simulada
             )
             return
         except LecturaInvalidaError as exc:
@@ -1863,6 +1881,9 @@ def create_app() -> FastAPI:
             # si la ingesta no arrancó o la exclusión está desactivada).
             "mqtt": {**_estado_mqtt(request), "exclusion_instancia": exclusion},
             "notificaciones": _estado_notificaciones(request),
+            # HU-32 esc. 3: flujos SSE abiertos, tope de cola por flujo y
+            # eventos descartados (flujos cerrados por cola llena).
+            "sse": request.app.state.sse_broadcaster.estado(),
             # HU-55 / HU-12 esc. 4: con qué comando arrancó el proceso. Lo deja
             # scripts/arrancar_api.py (1 worker, proxy de confianza); None si el
             # panel de la plataforma arrancó uvicorn con otro comando.
