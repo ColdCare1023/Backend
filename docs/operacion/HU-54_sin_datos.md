@@ -31,3 +31,36 @@ Mientras una rotación por compromiso siga pendiente en el broker (HU-44), la
 ingesta no acepta lecturas ni latidos del nodo, así que el incidente se abre
 tras N intervalos. Es lo esperado: en esa ventana no hay telemetría en la que
 confiar. Ver `HU-44_rotacion_y_revocacion.md`.
+
+## Arranque del backend y caídas del broker (D2, banco local 29-nov-2026)
+
+El silencio que abre el incidente se mide **solo con la ingesta MQTT conectada**
+(`EstadoConexionMQTT.segundos_escuchando`, `src/infrastructure/mqtt/mqtt_client.py`):
+se suman los tramos en que el consumidor estuvo conectado al broker desde la
+última lectura del nodo y el incidente se abre cuando esa suma alcanza
+N × intervalo.
+
+- **Reinicio del backend.** Tras arrancar, la ingesta aún no ha consumido lo que
+  la sesión persistente del broker guardó. Antes, la primera pasada del
+  vigilante abría un SIN_DATOS falso y mandaba el correo. Ahora un reinicio
+  más corto que el umbral no abre nada. Un nodo de verdad mudo se detecta en
+  cuanto el backend lleva N × intervalo conectado sin recibir nada de él (más
+  el periodo de la tarea).
+- **Broker caído o ingesta desconectada.** La ausencia no es del nodo: mientras
+  el consumidor no está conectado, el silencio no corre. `/health/detalle`
+  informa `mqtt.conectado: false` y `vigilancia_sin_datos.en_espera_de_ingesta: true`,
+  y el log deja un WARNING por episodio. Al reconectar, la cuenta sigue con lo
+  acumulado antes del corte.
+- **Conexión inestable** (p. ej. dos instancias con el mismo `client_id`). Como
+  se acumula el tiempo escuchando y no se reinicia la cuenta en cada
+  reconexión, un nodo mudo se sigue detectando. Si hay más de 256
+  reconexiones, lo anterior al tramo más antiguo que se conserva se cuenta como
+  escuchado: ante la duda se detecta.
+- La **resolución** no cambia: la cierra una lectura real del nodo. Arrancar el
+  backend no da por resuelto un SIN_DATOS abierto antes del reinicio.
+
+Pendiente (decisión de producto): con el broker caído no se abre ningún
+incidente por nodo, y tampoco hay un aviso por correo de «ingesta caída». Hoy
+ese estado solo se ve en `/health/detalle` y en el log. El tablero (estado
+operativo calculado) sigue mostrando SIN_DATOS a los nodos sin lecturas
+recientes, porque solo informa y no avisa a nadie.

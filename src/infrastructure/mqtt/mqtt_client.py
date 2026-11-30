@@ -3,6 +3,7 @@ import contextlib
 import logging
 import ssl
 import time
+from collections import deque
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -51,6 +52,11 @@ CAPACIDAD_EVENTOS_DISPOSITIVO = 256
 # bitácora de retención, por eso no se reutiliza aquí.)
 SEGUNDOS_AVISO_DESCARTE = 60.0
 SEGUNDOS_VACIADO_COLAS = 10.0
+# HU-54 (D2): tramos de conexión que se recuerdan para medir cuánto escuchó la
+# ingesta desde la última lectura de cada nodo. Con más reconexiones que esto,
+# lo anterior al tramo más antiguo se cuenta como escuchado (ver
+# `EstadoConexionMQTT.segundos_escuchando`).
+MAX_TRAMOS_CONEXION = 256
 
 # HU-07: el manejador recibe también el cliente activo, no solo el mensaje.
 # El buffer offline del ESP32 (LittleFS) solo debe borrar un bloque cuando el
@@ -80,17 +86,45 @@ class EstadoConexionMQTT:
     # De esos, eventos: no se reenvían, así que son pérdidas reales.
     eventos_perdidos_cola_llena: int = 0
     _conectado_en: float | None = None
+    # HU-54 (D2): [inicio, fin] de cada sesión conectada, en hora de pared (fin
+    # None mientras sigue abierta). Lo lee el vigilante SIN_DATOS.
+    _tramos: deque = field(default_factory=lambda: deque(maxlen=MAX_TRAMOS_CONEXION))
+    _tramos_recortados: bool = False
 
-    def marcar(self, conectado: bool) -> None:
+    def marcar(self, conectado: bool, cuando: datetime | None = None) -> None:
+        cuando = cuando or datetime.now(tz=timezone.utc)
         if conectado and not self.conectado:
             self.sesiones_establecidas += 1
             self._conectado_en = _monotonic()
-        elif not conectado and self.conectado and self._conectado_en is not None:
-            self.ultima_sesion_s = _monotonic() - self._conectado_en
-            self._conectado_en = None
+            if len(self._tramos) == self._tramos.maxlen:
+                self._tramos_recortados = True
+            self._tramos.append([cuando, None])
+        elif not conectado and self.conectado:
+            if self._conectado_en is not None:
+                self.ultima_sesion_s = _monotonic() - self._conectado_en
+                self._conectado_en = None
+            if self._tramos and self._tramos[-1][1] is None:
+                self._tramos[-1][1] = cuando
         if conectado != self.conectado or self.desde is None:
             self.conectado = conectado
-            self.desde = datetime.now(tz=timezone.utc)
+            self.desde = cuando
+
+    def segundos_escuchando(self, desde: datetime, hasta: datetime) -> float:
+        """HU-54 (D2): segundos entre `desde` y `hasta` con la ingesta conectada
+        al broker. Un backend recién arrancado o un broker caído no reciben
+        lecturas, y ese silencio no es del nodo.
+
+        Si la historia se recortó (más de MAX_TRAMOS_CONEXION reconexiones), lo
+        anterior al tramo más antiguo se cuenta como escuchado: ante la duda se
+        detecta el SIN_DATOS en vez de callarlo."""
+        total = 0.0
+        if self._tramos_recortados and self._tramos and desde < self._tramos[0][0]:
+            total += (min(self._tramos[0][0], hasta) - desde).total_seconds()
+        for inicio, fin in self._tramos:
+            tramo = (min(fin or hasta, hasta) - max(inicio, desde)).total_seconds()
+            if tramo > 0:
+                total += tramo
+        return max(total, 0.0)
 
 
 # Un solo proceso por diseño (README, «Topología»): un estado de módulo basta.

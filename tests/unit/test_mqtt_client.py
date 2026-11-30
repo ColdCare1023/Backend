@@ -310,3 +310,41 @@ async def test_interpreta_los_reasoncode_que_devuelve_aiomqtt():
     rechazado = [ReasonCode(PacketTypes.SUBACK, identifier=0x80)]
     with pytest.raises(aiomqtt.MqttError):
         await mqtt_client.suscribir_o_fallar(_ClienteSuscripcion(rechazado), mqtt_client.TOPIC_LECTURAS)
+
+
+def test_hu54_d2_segundos_escuchando_suma_solo_los_tramos_conectados():
+    """HU-54 (D2): el vigilante SIN_DATOS solo culpa al nodo del silencio
+    ocurrido con la ingesta conectada."""
+    from datetime import datetime, timedelta, timezone
+
+    t0 = datetime(2026, 11, 30, 3, 0, tzinfo=timezone.utc)
+    estado = mqtt_client.EstadoConexionMQTT()
+    assert estado.segundos_escuchando(t0, t0 + timedelta(minutes=5)) == 0
+
+    estado.marcar(True, cuando=t0)
+    estado.marcar(False, cuando=t0 + timedelta(seconds=10))
+    estado.marcar(True, cuando=t0 + timedelta(seconds=55))
+
+    hasta = t0 + timedelta(seconds=70)
+    assert estado.segundos_escuchando(t0 - timedelta(minutes=1), hasta) == 25
+    # Solo la parte del tramo posterior a `desde`.
+    assert estado.segundos_escuchando(t0 + timedelta(seconds=4), hasta) == 21
+    assert estado.segundos_escuchando(t0 + timedelta(seconds=20), t0 + timedelta(seconds=50)) == 0
+    assert estado.conectado is True and estado.desde == t0 + timedelta(seconds=55)
+
+
+def test_hu54_d2_con_la_historia_recortada_lo_anterior_cuenta_como_escuchado(monkeypatch):
+    """Con cientos de reconexiones se conservan solo los últimos tramos. Lo que
+    queda fuera se cuenta como escuchado: ante la duda se detecta el SIN_DATOS
+    en vez de callarlo."""
+    from datetime import datetime, timedelta, timezone
+
+    monkeypatch.setattr(mqtt_client, "MAX_TRAMOS_CONEXION", 3)
+    t0 = datetime(2026, 11, 30, 3, 0, tzinfo=timezone.utc)
+    estado = mqtt_client.EstadoConexionMQTT()
+    for i in range(5):  # 1 s conectado cada 10 s
+        estado.marcar(True, cuando=t0 + timedelta(seconds=10 * i))
+        estado.marcar(False, cuando=t0 + timedelta(seconds=10 * i + 1))
+
+    # Se conservan los tramos que empiezan en 20, 30 y 40 s; antes de 20 s, «escuchado».
+    assert estado.segundos_escuchando(t0, t0 + timedelta(seconds=50)) == 20 + 3

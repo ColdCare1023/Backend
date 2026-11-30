@@ -14,8 +14,14 @@ pocos segundos:
 El incidente es operativo, no térmico: no pasa por `thermal_alerts` ni por la
 IA. Un nodo que nunca reportó (recién dado de alta) no abre incidente: el
 tablero lo muestra SIN_DATOS, pero no hay nada que avisar todavía.
+
+D2 (banco local, 29-nov-2026): el silencio que abre el incidente es el
+ocurrido con la ingesta escuchando (`escuchado`). Tras un reinicio del backend
+o una caída del broker el nodo no tiene la culpa de que no llegaran lecturas, y
+la sesión persistente las entrega en cuanto el consumidor vuelve a conectar.
 """
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from uuid import UUID
@@ -119,6 +125,10 @@ async def resolver_sin_datos_por_lectura(
     return await resolver_incidente(incidentes, auditoria, abierto, _como_utc(recibida_en))
 
 
+# Segundos entre dos instantes con la ingesta del backend escuchando.
+SegundosEscuchando = Callable[[datetime, datetime], float]
+
+
 class VigilarSinDatosUseCase:
     def __init__(
         self,
@@ -127,12 +137,16 @@ class VigilarSinDatosUseCase:
         incidente_repository: IIncidenteRepository,
         auditoria: AuditarAccionCriticaUseCase,
         n_intervalos: int = N_INTERVALOS_SIN_DATOS,
+        escuchado: SegundosEscuchando | None = None,
     ) -> None:
         self._dispositivos = device_repository
         self._lecturas = lectura_repository
         self._incidentes = incidente_repository
         self._auditoria = auditoria
         self._n = n_intervalos
+        # None: todo el silencio cuenta (sin una ingesta que vigilar, p. ej. en
+        # las pruebas del caso de uso).
+        self._escuchado = escuchado
         self.avisos_pendientes: list[AvisoSinDatos] = []
 
     async def execute(self, ahora: datetime | None = None) -> list[CambioIncidente]:
@@ -155,7 +169,11 @@ class VigilarSinDatosUseCase:
             ultimo_reporte = _como_utc(ultima.received_at or ultima.timestamp)
             umbral = umbral_sin_datos(dispositivo.get("intervalo_reporte_segundos"), self._n)
             silencio = (ahora - ultimo_reporte).total_seconds()
-            if silencio >= umbral and abierto is None:
+            # Solo el silencio con la ingesta escuchando abre el incidente; el
+            # cierre sigue mirando la última lectura real, para que arrancar no
+            # dé por resuelto un SIN_DATOS legítimo anterior al reinicio.
+            atribuible = silencio if self._escuchado is None else min(silencio, self._escuchado(ultimo_reporte, ahora))
+            if atribuible >= umbral and abierto is None:
                 cambios.append(await self._abrir(dispositivo, ultimo_reporte, umbral))
             elif silencio < umbral and abierto is not None:
                 cambios.append(await resolver_incidente(self._incidentes, self._auditoria, abierto, ultimo_reporte))
