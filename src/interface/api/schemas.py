@@ -569,6 +569,10 @@ class UbicacionPeriodoResponse(BaseModel):
     # ese instante el periodo no tiene registro del equipo y no se le atribuye
     # ubicación (si el alta es posterior al fin, ninguna). None: ya existía.
     sin_registro_hasta: datetime | None = None
+    # Aditivo (HU-43): baja del equipo cuando cae antes del fin del periodo.
+    # Desde ese instante no se le atribuye ubicación (si la baja es anterior
+    # al inicio, ninguna). None: seguía en servicio al cierre.
+    sin_registro_desde: datetime | None = None
 
 
 class DispositivoReporteBPAResponse(BaseModel):

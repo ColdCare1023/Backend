@@ -23,6 +23,7 @@ CLAVES_PDF = {
     "cambios_historial_total",
     "cambios_posteriores_al_periodo",
     "sin_registro_hasta",
+    "sin_registro_desde",
 }
 
 
@@ -126,6 +127,54 @@ async def test_un_periodo_que_empieza_antes_del_alta_ubica_solo_desde_el_alta(
     assert ubicacion["ubicacion_inicio_periodo"] == "Estante 1"  # la vigente desde el alta
     assert ubicacion["ubicacion_periodo"] == "Estante 2"
     assert datetime.fromisoformat(ubicacion["sin_registro_hasta"]).replace(tzinfo=timezone.utc) == alta
+
+
+async def _fechar_baja(fabrica, baja: datetime) -> None:
+    async with fabrica() as session:
+        await session.execute(
+            update(DeviceModel).where(DeviceModel.id == DEVICE).values(activo=False, dado_de_baja_en=baja)
+        )
+        await session.commit()
+
+
+async def test_un_periodo_posterior_a_la_baja_no_recibe_ubicacion(
+    client, token_admin, token_auditor, db_session_factory
+):
+    """HU-51 esc. 4 + HU-43: tras la baja el equipo ya no está en servicio;
+    no se le atribuye la ubicación de su ficha y se declara sin registro
+    desde la baja."""
+    _alta_y_traslado(client, token_admin)
+    await _fechar_alta(db_session_factory, AHORA - timedelta(days=10))
+    baja = AHORA - timedelta(days=5)
+    await _fechar_baja(db_session_factory, baja)
+
+    body = _reporte(client, token_auditor, AHORA - timedelta(days=3), AHORA - timedelta(days=1))
+
+    ubicacion = body["dispositivos"][0]["ubicacion"]
+    assert ubicacion["ubicacion_periodo"] is None
+    assert ubicacion["ubicacion_inicio_periodo"] is None
+    assert ubicacion["fecha_instalacion_periodo"] is None
+    assert ubicacion["observaciones_instalacion_periodo"] is None
+    assert ubicacion["instalado_por_periodo"] is None and ubicacion["instalado_por_nombre"] is None
+    assert ubicacion["sin_registro_hasta"] is None
+    assert datetime.fromisoformat(ubicacion["sin_registro_desde"]).replace(tzinfo=timezone.utc) == baja
+
+
+async def test_una_baja_dentro_del_periodo_se_declara_sin_registro_desde_la_baja(
+    client, token_admin, token_auditor, db_session_factory
+):
+    _alta_y_traslado(client, token_admin)
+    await _fechar_alta(db_session_factory, AHORA - timedelta(days=10))
+    baja = AHORA - timedelta(hours=1)
+    await _fechar_baja(db_session_factory, baja)
+
+    body = _reporte(client, token_auditor, AHORA - timedelta(days=1), AHORA + timedelta(hours=1))
+
+    ubicacion = body["dispositivos"][0]["ubicacion"]
+    # El traslado a "Estante 2" quedó registrado después de la baja: no se
+    # atribuye; vale la vigente en la baja, no la del fin del periodo.
+    assert ubicacion["ubicacion_periodo"] == "Estante 1"
+    assert datetime.fromisoformat(ubicacion["sin_registro_desde"]).replace(tzinfo=timezone.utc) == baja
 
 
 def test_sin_device_id_el_reporte_json_lista_cada_equipo(client, token_admin, token_farmaceutico):

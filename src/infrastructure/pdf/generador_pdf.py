@@ -732,11 +732,19 @@ class GeneradorReporteBPAPDF:
                 f"{_texto(inicio)} → {_texto(ubicacion)}" if inicio != ubicacion else _texto(ubicacion)
             )
             sin_registro = d.get("sin_registro_hasta")
+            tras_baja = d.get("sin_registro_desde")
             if d.get("sin_registro_todo_el_periodo"):
-                # Alta posterior al período: el equipo no existía en él.
-                celda_ubicacion = f"Sin registro (alta del equipo el {_fmt_dt(sin_registro)})"
-            elif sin_registro:
-                celda_ubicacion = f"Sin registro hasta el alta ({_fmt_dt(sin_registro)}); luego {celda_ubicacion}"
+                # Alta posterior o baja anterior al período: no estaba en servicio.
+                celda_ubicacion = (
+                    f"Sin registro (alta del equipo el {_fmt_dt(sin_registro)})"
+                    if sin_registro
+                    else f"Sin registro (baja del equipo el {_fmt_dt(tras_baja)})"
+                )
+            else:
+                if sin_registro:
+                    celda_ubicacion = f"Sin registro hasta el alta ({_fmt_dt(sin_registro)}); luego {celda_ubicacion}"
+                if tras_baja:
+                    celda_ubicacion = f"{celda_ubicacion}. Sin registro desde la baja ({_fmt_dt(tras_baja)})"
             fecha = d.get("fecha_instalacion_periodo", d.get("fecha_instalacion"))
             instalador = d.get("instalado_por_nombre")
             filas.append(

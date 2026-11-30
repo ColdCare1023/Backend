@@ -660,6 +660,38 @@ async def test_antes_del_alta_el_pdf_declara_sin_registro_y_no_atribuye_ubicacio
     assert "Sin registro hasta el alta" in texto_cruza and "Estante 1" in texto_cruza
 
 
+async def test_tras_la_baja_el_pdf_declara_sin_registro_y_no_atribuye_ubicacion(
+    client, token_admin, token_farmaceutico, db_session_factory
+):
+    alta = client.post(
+        "/api/dispositivos",
+        json={"device_id": DEVICE, "ubicacion": "Estante 1", "sensores_habilitados": ["ds18b20"]},
+        headers=auth_header(token_admin),
+    )
+    assert alta.status_code == 201
+    baja = AHORA - timedelta(days=2)
+    async with db_session_factory() as session:
+        await session.execute(
+            update(DeviceModel)
+            .where(DeviceModel.id == DEVICE)
+            .values(created_at=AHORA - timedelta(days=10), activo=False, dado_de_baja_en=baja)
+        )
+        await session.commit()
+
+    [despues] = (await _reporte(db_session_factory, AHORA - timedelta(days=1), AHORA))["equipos"]
+    assert despues["ubicacion_periodo"] is None and despues["ubicacion_inicio_periodo"] is None
+    assert despues["instalado_por_periodo"] is None
+    assert despues["sin_registro_desde"].replace(tzinfo=timezone.utc) == baja
+
+    [cruza] = (await _reporte(db_session_factory, AHORA - timedelta(days=3), AHORA))["equipos"]
+    assert cruza["ubicacion_periodo"] == "Estante 1"
+
+    texto_despues = _textos(GeneradorReporteBPAPDF()._seccion_equipos([despues]))
+    assert "Sin registro (baja del equipo el" in texto_despues and "Estante 1" not in texto_despues
+    texto_cruza = _textos(GeneradorReporteBPAPDF()._seccion_equipos([cruza]))
+    assert "Sin registro desde la baja" in texto_cruza and "Estante 1" in texto_cruza
+
+
 @pytest.mark.parametrize("clave_en_la_descarga", [True, False])
 def test_el_pdf_se_compone_con_las_secciones_nuevas(
     client, token_admin, token_tecnico, token_auditor, monkeypatch, clave_en_la_descarga

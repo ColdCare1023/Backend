@@ -45,8 +45,10 @@ async def equipos_del_periodo(
     al historial completo.
 
     Solo se atribuye ubicación al tramo en que el equipo existe (desde su
-    alta, `created_at`): lo anterior se declara sin registro en
-    `sin_registro_hasta` (el alta, o None si el equipo ya existía al inicio)."""
+    alta, `created_at`, hasta su baja, `dado_de_baja_en`, HU-43): lo anterior
+    se declara sin registro en `sin_registro_hasta` (el alta, o None si el
+    equipo ya existía al inicio) y lo posterior en `sin_registro_desde` (la
+    baja, o None si seguía en servicio al cierre)."""
     if device_id:
         uno = await device_repository.obtener(device_id)
         dispositivos = [uno] if uno else []
@@ -57,7 +59,11 @@ async def equipos_del_periodo(
     for d in dispositivos:
         alta = _como_utc(d["created_at"]) if d.get("created_at") else None
         sin_registro_hasta = alta if alta is not None and alta > desde else None
-        existia = alta is None or alta <= hasta
+        baja = _como_utc(d["dado_de_baja_en"]) if d.get("dado_de_baja_en") else None
+        sin_registro_desde = baja if baja is not None and baja < hasta else None
+        existia = (alta is None or alta <= hasta) and (baja is None or baja > desde)
+        # Fin del tramo en servicio dentro del periodo.
+        fin = sin_registro_desde or hasta
         historial = await device_repository.listar_historial_configuracion(d["id"])
         cambios = [
             h for h in historial
@@ -75,14 +81,14 @@ async def equipos_del_periodo(
             instalador = max(previos, key=lambda h: _como_utc(h["created_at"]))["actor_id"] if previos else None
         else:
             instalador = d.get("instalado_por")
-        if not existia:  # alta posterior al periodo: nada que atribuirle
+        if not existia:  # alta posterior o baja anterior al periodo: nada que atribuirle
             instalador = None
         nombre_instalador = await nombre_de_usuario(instalador) if instalador and nombre_de_usuario else None
         equipos.append(
             {
                 **d,
                 "ubicacion_periodo": (
-                    _valor_en("ubicacion", d.get("ubicacion"), historial, hasta) if existia else None
+                    _valor_en("ubicacion", d.get("ubicacion"), historial, fin) if existia else None
                 ),
                 # Si el alta cae dentro del periodo, la vigente desde el alta.
                 "ubicacion_inicio_periodo": (
@@ -91,12 +97,12 @@ async def equipos_del_periodo(
                     else None
                 ),
                 "fecha_instalacion_periodo": (
-                    _valor_en("fecha_instalacion", _texto(d.get("fecha_instalacion")), historial, hasta)
+                    _valor_en("fecha_instalacion", _texto(d.get("fecha_instalacion")), historial, fin)
                     if existia
                     else None
                 ),
                 "observaciones_instalacion_periodo": (
-                    _valor_en("observaciones_instalacion", d.get("observaciones_instalacion"), historial, hasta)
+                    _valor_en("observaciones_instalacion", d.get("observaciones_instalacion"), historial, fin)
                     if existia
                     else None
                 ),
@@ -106,6 +112,7 @@ async def equipos_del_periodo(
                 "cambios_historial_total": len(historial),
                 "cambios_posteriores_al_periodo": len(posteriores),
                 "sin_registro_hasta": sin_registro_hasta,
+                "sin_registro_desde": sin_registro_desde,
                 # Solo para el PDF (el JSON lo deduce comparando con fecha_hasta).
                 "sin_registro_todo_el_periodo": not existia,
             }
