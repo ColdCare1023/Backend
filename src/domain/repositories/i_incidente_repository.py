@@ -59,6 +59,13 @@ class IIncidenteRepository(ABC):
     @abstractmethod
     async def listar(self, device_id: str | None = None, limite: int = 100) -> list[IncidenteOperativo]: ...
 
+    async def listar_periodo(
+        self, device_id: str | None, desde: datetime, hasta: datetime
+    ) -> list[IncidenteOperativo]:
+        """HU-38 esc. 3: todos los incidentes (de cualquier tipo) activos en
+        algún momento del periodo, en orden de apertura y sin tope."""
+        raise NotImplementedError
+
     @abstractmethod
     async def listar_pendientes_de_notificar(self, desde: datetime, max_intentos: int) -> list[IncidenteOperativo]: ...
 

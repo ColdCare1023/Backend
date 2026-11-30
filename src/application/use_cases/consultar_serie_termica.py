@@ -12,7 +12,7 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 
-from src.domain.entities.serie_termica import BrechaSerie, SerieTermica
+from src.domain.entities.serie_termica import BrechaSerie, ResumenSerie, SerieTermica
 from src.domain.exceptions import DomainError
 from src.domain.repositories.i_estado_nodo_repository import EpisodioBufferSaturado, IEstadoNodoRepository
 from src.domain.repositories.i_lectura_repository import ILecturaRepository
@@ -108,6 +108,50 @@ def clasificar_brechas(
     return brechas
 
 
+async def detectar_brechas(
+    lecturas: ILecturaRepository,
+    device_id: str,
+    desde: datetime,
+    hasta: datetime,
+    *,
+    umbral_segundos: int,
+    resumen: ResumenSerie,
+    ahora: datetime,
+    registrado_en: datetime | None = None,
+    estado_nodo: IEstadoNodoRepository | None = None,
+    episodios: list[EpisodioBufferSaturado] | None = None,
+    max_brechas: int | None = MAX_BRECHAS,
+) -> tuple[list[BrechaSerie], bool]:
+    """HU-31/HU-48: tramos sin telemetría del periodo mayores que el umbral de
+    silencio, clasificados por causa. Lo usan la serie en vivo (con tope
+    `MAX_BRECHAS`) y el reporte PDF de HU-38 (`max_brechas=None`: todas, con
+    los episodios de buffer ya consultados en `episodios`). Devuelve las
+    brechas y si se recortaron."""
+    huecos: list[tuple[datetime, datetime, bool]] = []
+    truncadas = False
+    if resumen.lecturas:
+        limite = None if max_brechas is None else max_brechas + 1
+        internos = await lecturas.detectar_huecos(device_id, desde, hasta, umbral_segundos, limite)
+        truncadas = max_brechas is not None and len(internos) > max_brechas
+        # Bordes del periodo: antes de la primera lectura (sin contar el
+        # tiempo previo al alta del equipo) y después de la última (hasta
+        # ahora, si el periodo llega al presente: brecha en curso).
+        inicio_util = max(desde, _utc(registrado_en)) if registrado_en else desde
+        primera, ultima = resumen.primera_lectura_en, resumen.ultima_lectura_en
+        if primera is not None and (primera - inicio_util).total_seconds() > umbral_segundos:
+            huecos.append((inicio_util, primera, False))
+        huecos.extend((a, b, False) for a, b in internos[:max_brechas])
+        fin_util = min(hasta, ahora)
+        if ultima is not None and (fin_util - ultima).total_seconds() > umbral_segundos:
+            huecos.append((ultima, fin_util, hasta >= ahora))
+
+    if episodios is None:
+        episodios = []
+        if huecos and estado_nodo is not None:
+            episodios = await estado_nodo.listar_episodios(device_id, limite=200, desde=desde, hasta=hasta)
+    return clasificar_brechas(huecos, episodios), truncadas
+
+
 class ConsultarSerieTermicaUseCase:
     def __init__(
         self,
@@ -138,26 +182,11 @@ class ConsultarSerieTermicaUseCase:
         buckets = await self._lecturas.agregar_serie(device_id, desde, hasta, bucket)
         resumen = await self._lecturas.resumir_periodo(device_id, desde, hasta)
 
-        huecos: list[tuple[datetime, datetime, bool]] = []
-        truncadas = False
-        if resumen.lecturas:
-            internos = await self._lecturas.detectar_huecos(device_id, desde, hasta, umbral, MAX_BRECHAS + 1)
-            truncadas = len(internos) > MAX_BRECHAS
-            # Bordes del periodo: antes de la primera lectura (sin contar el
-            # tiempo previo al alta del equipo) y después de la última (hasta
-            # ahora, si el periodo llega al presente: brecha en curso).
-            inicio_util = max(desde, _utc(registrado_en)) if registrado_en else desde
-            primera, ultima = resumen.primera_lectura_en, resumen.ultima_lectura_en
-            if primera is not None and (primera - inicio_util).total_seconds() > umbral:
-                huecos.append((inicio_util, primera, False))
-            huecos.extend((a, b, False) for a, b in internos[:MAX_BRECHAS])
-            fin_util = min(hasta, ahora)
-            if ultima is not None and (fin_util - ultima).total_seconds() > umbral:
-                huecos.append((ultima, fin_util, hasta >= ahora))
-
-        episodios: list[EpisodioBufferSaturado] = []
-        if huecos and self._estado_nodo is not None:
-            episodios = await self._estado_nodo.listar_episodios(device_id, limite=200, desde=desde, hasta=hasta)
+        brechas, truncadas = await detectar_brechas(
+            self._lecturas, device_id, desde, hasta,
+            umbral_segundos=umbral, resumen=resumen, ahora=ahora,
+            registrado_en=registrado_en, estado_nodo=self._estado_nodo,
+        )
 
         return SerieTermica(
             device_id=device_id,
@@ -169,6 +198,6 @@ class ConsultarSerieTermicaUseCase:
             umbral_brecha_segundos=umbral,
             buckets=buckets,
             resumen=resumen,
-            brechas=clasificar_brechas(huecos, episodios),
+            brechas=brechas,
             brechas_truncadas=truncadas,
         )

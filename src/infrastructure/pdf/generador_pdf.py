@@ -64,6 +64,29 @@ _ETIQUETA_RIESGO = {
 MAX_FILAS_LECTURAS = 250
 MAX_FILAS_ALERTAS = 100
 MAX_FILAS_TRAZABILIDAD = 60
+# HU-38 esc. 3: los eventos operativos NO se recortan; sus tablas se parten en
+# bloques con el encabezado repetido (una tabla de miles de filas obliga a
+# ReportLab a re-partirla en cada salto de página).
+FILAS_POR_TABLA_EVENTOS = 40
+
+_ETIQUETA_INCIDENTE = {
+    "sin_datos": "SIN_DATOS (nodo sin reportar)",
+    "sensor_fault": "Falla de sensor (DS18B20)",
+    "monitoreo_suspendido": "Monitoreo suspendido",
+    "excursion_no_verificada": "Excursión de origen no verificado",
+    "colision_clave": "Colisión de clave de lectura",
+}
+
+_ETIQUETA_SENSOR = {
+    "ds18b20": "DS18B20 (temperatura interna)",
+    "sht31_temperatura": "SHT31 (temperatura ambiental)",
+    "sht31_humedad": "SHT31 (humedad)",
+}
+
+_ETIQUETA_CAUSA_BRECHA = {
+    "sin_datos": "Sin datos",
+    "buffer_agotado": "Buffer agotado (LittleFS lleno)",
+}
 
 
 def _estilos() -> dict[str, ParagraphStyle]:
@@ -199,6 +222,17 @@ def _fmt_puerta(valor: Any) -> str:
     if valor is None:
         return "N/D (sin MC-38)"
     return "Abierta" if valor else "Cerrada"
+
+
+def _fmt_duracion(desde: Any, hasta: Any) -> str:
+    if not isinstance(desde, datetime) or not isinstance(hasta, datetime):
+        return "—"
+    segundos = max(0, int((_utc(hasta) - _utc(desde)).total_seconds()))
+    horas, resto = divmod(segundos, 3600)
+    minutos, segundos = divmod(resto, 60)
+    if horas:
+        return f"{horas} h {minutos:02d} min"
+    return f"{minutos} min {segundos:02d} s" if minutos else f"{segundos} s"
 
 
 def _estilo_tabla_base(alineaciones: list[tuple]) -> TableStyle:
@@ -510,7 +544,8 @@ class GeneradorReporteBPAPDF:
             f"{' y más '.join(recortadas)} de los que admite un solo documento "
             f"(tope de <b>{limite:,}</b> registros por categoría). "
             "El resumen de la sección 1 y el conteo de excursiones críticas sí cubren el período completo, "
-            "y todas las excursiones críticas se listan en la sección 5. Para obtener el detalle completo, "
+            "todas las excursiones críticas se listan en la sección 5 y todos los eventos operativos "
+            "(incidentes, fallas de sensor, buffer saturado y brechas) en la sección 6. Para obtener el detalle completo, "
             "divida el período en rangos más cortos y conserve todos los reportes parciales como un único legajo."
         ).replace(",", ".")
 
@@ -724,10 +759,164 @@ class GeneradorReporteBPAPDF:
                 )
         return bloques
 
+    def _tablas_paginadas(self, encabezado: list, filas: list[list], anchos: list, alineaciones: list) -> list:
+        """HU-38 esc. 3: todas las filas, en bloques de `FILAS_POR_TABLA_EVENTOS`
+        con el encabezado repetido (también al partirse entre páginas)."""
+        tablas = []
+        for inicio in range(0, len(filas), FILAS_POR_TABLA_EVENTOS):
+            tabla = Table([encabezado, *filas[inicio:inicio + FILAS_POR_TABLA_EVENTOS]], colWidths=anchos, repeatRows=1)
+            tabla.setStyle(_estilo_tabla_base(alineaciones))
+            tablas.append(tabla)
+        return tablas
+
+    def _seccion_eventos_operativos(self, eventos: dict | None) -> list:
+        """HU-38 esc. 3: eventos que explican los periodos sin registro. Se
+        listan TODOS los del periodo (consultas propias, sin el tope del
+        detalle de lecturas); con volumen alto, las tablas paginan y las
+        fallas de sensor se resumen por sensor y por tramos, sin omitir
+        ninguna lectura del conteo."""
+        e = self._estilos
+        bloques = [
+            Paragraph("6. Eventos operativos del período", e["seccion"]),
+            Paragraph(
+                "Incidentes operativos, lecturas del nodo con un sensor en falla, episodios de buffer saturado "
+                "y brechas de la serie térmica. Esta sección cubre el período completo aunque el detalle de "
+                "lecturas esté recortado: ningún evento se omite.",
+                e["cuerpo"],
+            ),
+        ]
+        if eventos is None:
+            bloques.append(Paragraph("Los eventos operativos no se consultaron para este documento.", e["nota"]))
+            return bloques
+
+        def subtitulo(texto: str) -> None:
+            bloques.extend([Spacer(1, 6), Paragraph(f"<b>{texto}</b>", e["cuerpo"]), Spacer(1, 3)])
+
+        def no_disponible(fuente: str) -> None:
+            bloques.append(Paragraph(f"Fuente no disponible al generar el documento: {fuente}.", e["nota"]))
+
+        incidentes = eventos.get("incidentes")
+        subtitulo(f"6.1 Incidentes operativos ({len(incidentes) if incidentes is not None else '—'})")
+        if incidentes is None:
+            no_disponible("incidentes operativos")
+        elif not incidentes:
+            bloques.append(Paragraph(
+                "No se registraron incidentes operativos (SIN_DATOS, falla de sensor) en el período.", e["cuerpo"]
+            ))
+        else:
+            bloques += self._tablas_paginadas(
+                ["Tipo", "Dispositivo", "Detectado", "Resuelto", "Duración", "Último reporte"],
+                [
+                    [
+                        Paragraph(_texto(_ETIQUETA_INCIDENTE.get(i.get("tipo"), i.get("tipo"))), e["celda"]),
+                        Paragraph(_texto(i.get("device_id")), e["celda"]),
+                        _fmt_dt(i.get("abierto_en")),
+                        _fmt_dt(i.get("resuelto_en")) if i.get("resuelto_en") else "Activo",
+                        _fmt_duracion(i.get("abierto_en"), i.get("resuelto_en")) if i.get("resuelto_en") else "En curso",
+                        _fmt_dt(i.get("ultimo_reporte_en")),
+                    ]
+                    for i in incidentes
+                ],
+                [36 * mm, 28 * mm, 28 * mm, 28 * mm, 20 * mm, 32 * mm],
+                [("ALIGN", (4, 1), (4, -1), "CENTER")],
+            )
+
+        resumen = eventos.get("resumen_fallas_sensor") or []
+        tramos = eventos.get("fallas_sensor") or []
+        subtitulo(f"6.2 Lecturas con un sensor en falla ({sum(r.get('lecturas', 0) for r in resumen)})")
+        if not resumen:
+            bloques.append(Paragraph("Ninguna lectura del nodo llegó con un sensor en falla en el período.", e["cuerpo"]))
+        else:
+            for r in resumen:
+                bloques.append(Paragraph(
+                    f"<b>{_texto(_ETIQUETA_SENSOR.get(r.get('sensor'), r.get('sensor')))}</b> en "
+                    f"{_texto(r.get('device_id'))}: {r.get('lecturas', 0)} lecturas en falla en "
+                    f"{r.get('tramos', 0)} tramo(s); primera {_fmt_dt(r.get('primera'))}, "
+                    f"última {_fmt_dt(r.get('ultima'))}.",
+                    e["cuerpo"],
+                ))
+            bloques.append(Spacer(1, 3))
+            bloques += self._tablas_paginadas(
+                ["Sensor", "Dispositivo", "Desde", "Hasta", "Lecturas"],
+                [
+                    [
+                        Paragraph(_texto(_ETIQUETA_SENSOR.get(t.get("sensor"), t.get("sensor"))), e["celda"]),
+                        Paragraph(_texto(t.get("device_id")), e["celda"]),
+                        _fmt_dt(t.get("desde")),
+                        _fmt_dt(t.get("hasta")),
+                        str(t.get("lecturas", 0)),
+                    ]
+                    for t in tramos
+                ],
+                [44 * mm, 32 * mm, 34 * mm, 34 * mm, 28 * mm],
+                [("ALIGN", (4, 1), (4, -1), "CENTER")],
+            )
+            bloques.append(Paragraph(
+                "Un tramo agrupa lecturas consecutivas del nodo con la misma magnitud sin valor (SENSOR_FAULT "
+                "del contrato del firmware); la suma de sus lecturas es el total declarado arriba.",
+                e["nota"],
+            ))
+
+        buffer = eventos.get("buffer_saturado")
+        subtitulo(f"6.3 Episodios de buffer saturado ({len(buffer) if buffer is not None else '—'})")
+        if buffer is None:
+            no_disponible("estado del nodo (HU-48)")
+        elif not buffer:
+            bloques.append(Paragraph("No se registraron episodios de buffer saturado en el período.", e["cuerpo"]))
+        else:
+            bloques += self._tablas_paginadas(
+                ["Dispositivo", "Desde", "Hasta", "Muestras perdidas", "Estado"],
+                [
+                    [
+                        Paragraph(_texto(b.get("device_id")), e["celda"]),
+                        _fmt_dt(b.get("desde")),
+                        _fmt_dt(b.get("hasta")),
+                        str(b.get("perdidas", 0)),
+                        "Abierto" if b.get("abierto") else "Cerrado",
+                    ]
+                    for b in buffer
+                ],
+                [40 * mm, 36 * mm, 36 * mm, 32 * mm, 28 * mm],
+                [("ALIGN", (3, 1), (-1, -1), "CENTER")],
+            )
+
+        brechas = eventos.get("brechas")
+        subtitulo(f"6.4 Brechas de la serie térmica ({len(brechas) if brechas is not None else '—'})")
+        if brechas is None:
+            no_disponible("catálogo de dispositivos")
+        elif not brechas:
+            bloques.append(Paragraph("La serie no presenta brechas mayores que el umbral de silencio.", e["cuerpo"]))
+        else:
+            bloques += self._tablas_paginadas(
+                ["Dispositivo", "Desde", "Hasta", "Duración", "Causa", "Perdidas"],
+                [
+                    [
+                        Paragraph(_texto(b.get("device_id")), e["celda"]),
+                        _fmt_dt(b.get("desde")),
+                        _fmt_dt(b.get("hasta")) + (" (en curso)" if b.get("abierta") else ""),
+                        _fmt_duracion(b.get("desde"), b.get("hasta")),
+                        Paragraph(_texto(_ETIQUETA_CAUSA_BRECHA.get(b.get("causa"), b.get("causa"))), e["celda"]),
+                        _texto(b.get("perdidas")),
+                    ]
+                    for b in brechas
+                ],
+                [30 * mm, 30 * mm, 38 * mm, 22 * mm, 34 * mm, 18 * mm],
+                [("ALIGN", (3, 1), (3, -1), "CENTER"), ("ALIGN", (5, 1), (5, -1), "CENTER")],
+            )
+            umbrales = sorted({b.get("umbral_segundos") for b in brechas if b.get("umbral_segundos")})
+            bloques.append(Paragraph(
+                "Brecha: tramo sin telemetría del nodo mayor que su umbral de silencio (N intervalos de reporte, "
+                "el mismo que declara SIN_DATOS"
+                + (f"; {', '.join(f'{u} s' for u in umbrales)}" if umbrales else "")
+                + "). Las de causa «buffer agotado» coinciden con un episodio de la sección 6.3.",
+                e["nota"],
+            ))
+        return bloques
+
     def _seccion_trazabilidad(self, registros: list[dict]) -> list:
         e = self._estilos
         bloques = [
-            Paragraph("6. Cadena de trazabilidad (evidencia SHA-256)", e["seccion"]),
+            Paragraph("7. Cadena de trazabilidad (evidencia SHA-256)", e["seccion"]),
             Paragraph(
                 "Cada fila es un eslabón de la cadena. El campo <i>hash anterior</i> de un registro "
                 "reproduce el <i>hash actual</i> del registro previo: alterar cualquier evento pasado "
@@ -837,6 +1026,7 @@ class GeneradorReporteBPAPDF:
         truncamiento: dict | None = None,
         acciones: list[dict] | None = None,
         equipos: list[dict] | None = None,
+        eventos_operativos: dict | None = None,
     ) -> bytes:
         self._generado_en = datetime.now(tz=timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
 
@@ -874,6 +1064,7 @@ class GeneradorReporteBPAPDF:
         historia.append(PageBreak())
         historia += self._seccion_alertas(alertas)
         historia += self._seccion_acciones(acciones or [])
+        historia += self._seccion_eventos_operativos(eventos_operativos)
         historia += self._seccion_trazabilidad(trazabilidad)
         historia += self._cierre()
 

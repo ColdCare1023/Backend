@@ -5,6 +5,7 @@ from uuid import UUID
 
 import anyio
 
+from src.application.use_cases.consultar_serie_termica import detectar_brechas
 from src.application.use_cases.exportar_reporte_bpa import (
     LIMITE_REGISTROS_REPORTE,
     listar_detectando_truncamiento,
@@ -12,11 +13,14 @@ from src.application.use_cases.exportar_reporte_bpa import (
 from src.application.use_cases.verificar_integridad_registro import (
     VerificarIntegridadRegistroUseCase,
 )
+from src.application.use_cases.vigilar_sin_datos import N_INTERVALOS_SIN_DATOS, umbral_sin_datos
 from src.domain.entities.lectura_termica import LecturaTermica
 from src.domain.repositories.i_accion_correctiva_repository import IAccionCorrectivaRepository
 from src.domain.repositories.i_alerta_repository import IAlertaRepository
 from src.domain.repositories.i_checklist_repository import IChecklistRepository
 from src.domain.repositories.i_device_repository import IDeviceRepository
+from src.domain.repositories.i_estado_nodo_repository import IEstadoNodoRepository
+from src.domain.repositories.i_incidente_repository import IIncidenteRepository
 from src.domain.repositories.i_lectura_repository import ILecturaRepository
 from src.domain.repositories.i_reporte_repository import IReporteRepository
 from src.domain.repositories.i_trazabilidad_repository import ITrazabilidadRepository
@@ -144,6 +148,9 @@ class ExportarReporteBPAPDFUseCase:
         accion_repository: IAccionCorrectivaRepository | None = None,
         device_repository: IDeviceRepository | None = None,
         nombre_de_usuario: Callable[[UUID], Awaitable[str | None]] | None = None,
+        incidente_repository: IIncidenteRepository | None = None,
+        estado_nodo_repository: IEstadoNodoRepository | None = None,
+        n_intervalos_sin_datos: int = N_INTERVALOS_SIN_DATOS,
     ) -> None:
         self._lectura_repository = lectura_repository
         self._alerta_repository = alerta_repository
@@ -156,6 +163,11 @@ class ExportarReporteBPAPDFUseCase:
         self._device_repository = device_repository
         # HU-51: nombre visible de quien instaló (lo resuelve la interfaz).
         self._nombre_de_usuario = nombre_de_usuario
+        # HU-38 esc. 3: eventos operativos del periodo (incidentes y buffer).
+        self._incidente_repository = incidente_repository
+        self._estado_nodo_repository = estado_nodo_repository
+        # HU-54: el mismo umbral de silencio que declara SIN_DATOS define las brechas.
+        self._n_intervalos_sin_datos = n_intervalos_sin_datos
 
     async def _acciones_de(self, alertas: list) -> list[dict]:
         if self._accion_repository is None or not alertas:
@@ -253,6 +265,109 @@ class ExportarReporteBPAPDFUseCase:
         estadisticas["episodios_criticos"] = episodios.get("excursion_critica", 0)
         return estadisticas
 
+    async def _eventos_operativos(
+        self, device_id: str | None, desde: datetime, hasta: datetime, equipos: list[dict]
+    ) -> dict:
+        """HU-38 esc. 3: eventos que explican los periodos sin registro, TODOS
+        los del periodo y con consultas propias, independientes del tope de
+        10 000 filas del detalle (igual que `listar_por_nivel` con las
+        críticas): incidentes operativos (SIN_DATOS, falla de sensor…),
+        lecturas con un sensor en falla resumidas por tramos, episodios de
+        buffer saturado y brechas de la serie (mismo cálculo que HU-31/HU-48).
+        Una lista None significa que la fuente no está disponible."""
+        desde, hasta = _como_utc(desde), _como_utc(hasta)
+        ahora = datetime.now(tz=timezone.utc)
+        if device_id:
+            dispositivos = [next((e for e in equipos if e.get("id") == device_id), {"id": device_id})]
+        else:
+            dispositivos = equipos
+        # Sin dispositivo ni catálogo no se sabe de qué nodos calcular brechas y buffer.
+        por_equipo = bool(device_id) or self._device_repository is not None
+
+        incidentes = None
+        if self._incidente_repository is not None:
+            incidentes = [
+                {
+                    "device_id": i.device_id,
+                    "tipo": i.tipo,
+                    "abierto_en": _como_utc(i.abierto_en),
+                    "resuelto_en": _como_utc(i.resuelto_en) if i.resuelto_en else None,
+                    "ultimo_reporte_en": _como_utc(i.ultimo_reporte_en) if i.ultimo_reporte_en else None,
+                    "umbral_segundos": i.umbral_segundos,
+                }
+                for i in await self._incidente_repository.listar_periodo(device_id, desde, hasta)
+            ]
+
+        tramos = await self._lectura_repository.tramos_falla_sensor(device_id, desde, hasta)
+        resumen: dict[tuple[str, str], dict] = {}
+        for t in tramos:
+            r = resumen.setdefault(
+                (t.device_id, t.sensor),
+                {"device_id": t.device_id, "sensor": t.sensor, "lecturas": 0, "tramos": 0,
+                 "primera": t.desde, "ultima": t.hasta},
+            )
+            r["lecturas"] += t.lecturas
+            r["tramos"] += 1
+            r["primera"], r["ultima"] = min(r["primera"], t.desde), max(r["ultima"], t.hasta)
+
+        buffer = None
+        brechas: list[dict] | None = [] if por_equipo else None
+        episodios_por_equipo: dict[str, list] = {}
+        if self._estado_nodo_repository is not None and por_equipo:
+            buffer = []
+            for d in dispositivos:
+                episodios = await self._estado_nodo_repository.listar_episodios(
+                    d["id"], limite=None, desde=desde, hasta=hasta
+                )
+                episodios_por_equipo[d["id"]] = episodios
+                buffer.extend(
+                    {
+                        "device_id": e.device_id,
+                        "desde": _como_utc(e.desde) if e.desde else None,
+                        "hasta": _como_utc(e.hasta) if e.hasta else None,
+                        "perdidas": e.perdidas,
+                        "abierto": e.abierto,
+                        "causa": e.causa,
+                    }
+                    for e in episodios
+                )
+            buffer.sort(key=lambda e: e["desde"] or e["hasta"] or desde)
+        for d in dispositivos:
+            umbral = umbral_sin_datos(d.get("intervalo_reporte_segundos"), self._n_intervalos_sin_datos)
+            del_equipo, _ = await detectar_brechas(
+                self._lectura_repository, d["id"], desde, hasta,
+                umbral_segundos=umbral,
+                resumen=await self._lectura_repository.resumir_periodo(d["id"], desde, hasta),
+                ahora=ahora,
+                registrado_en=_como_utc(d["created_at"]) if d.get("created_at") else None,
+                episodios=episodios_por_equipo.get(d["id"], []),
+                max_brechas=None,
+            )
+            brechas.extend(  # sin catálogo, `dispositivos` está vacío
+                {
+                    "device_id": d["id"],
+                    "desde": b.desde,
+                    "hasta": b.hasta,
+                    "causa": b.causa,
+                    "perdidas": b.perdidas,
+                    "abierta": b.abierta,
+                    "umbral_segundos": umbral,
+                }
+                for b in del_equipo
+            )
+
+        return {
+            "incidentes": incidentes,
+            "fallas_sensor": [
+                {"device_id": t.device_id, "sensor": t.sensor, "desde": t.desde, "hasta": t.hasta,
+                 "lecturas": t.lecturas}
+                for t in tramos
+            ],
+            "resumen_fallas_sensor": list(resumen.values()),
+            "buffer_saturado": buffer,
+            "brechas": sorted(brechas, key=lambda b: (b["desde"], b["device_id"])) if brechas is not None else None,
+        }
+
     async def _ultima_verificacion(self, device_id: str | None, desde: datetime, hasta: datetime) -> dict | None:
         """HU-38 esc. 2: la verificación HU-37 más reciente cuyo periodo
         verificado se solapa con el del reporte (del dispositivo, si lo hay)."""
@@ -331,6 +446,7 @@ class ExportarReporteBPAPDFUseCase:
         # HU-38 esc. 1: acciones de las alertas del periodo y datos del equipo.
         acciones = await self._acciones_de(alertas)
         equipos = await self._equipos_del_reporte(device_id, fecha_desde, fecha_hasta)
+        eventos_operativos = await self._eventos_operativos(device_id, fecha_desde, fecha_hasta, equipos)
 
         # HU-38 criterio 2: cuando el reporte es de un dispositivo concreto,
         # la verificación se acota a SU cadena (HU-25) — un digest específico
@@ -416,6 +532,7 @@ class ExportarReporteBPAPDFUseCase:
                 truncamiento=truncamiento,
                 acciones=acciones,
                 equipos=equipos,
+                eventos_operativos=eventos_operativos,
             )
         )
 

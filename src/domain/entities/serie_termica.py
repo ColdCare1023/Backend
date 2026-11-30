@@ -74,6 +74,28 @@ class BrechaSerie:
         return max(0, int((self.hasta - self.desde).total_seconds()))
 
 
+# HU-38 esc. 3: magnitudes cuyo valor nulo en una lectura del nodo es una
+# falla del sensor (SENSOR_FAULT del contrato v1: el firmware envía null con
+# `ds18b20_status`/`sht31_status` en falla). La clave nombra sensor y magnitud.
+SENSOR_DS18B20 = "ds18b20"
+SENSOR_SHT31_TEMPERATURA = "sht31_temperatura"
+SENSOR_SHT31_HUMEDAD = "sht31_humedad"
+
+
+@dataclass(slots=True, frozen=True)
+class TramoFallaSensor:
+    """Lecturas consecutivas del nodo con la misma magnitud en falla: el
+    detalle de las fallas de sensor se resume por tramos, no fila a fila
+    (un DS18B20 caído una semana a 10 s son 60 480 lecturas), sin perder
+    ninguna: `lecturas` cuenta todas las del tramo."""
+
+    device_id: str
+    sensor: str
+    desde: datetime
+    hasta: datetime
+    lecturas: int
+
+
 @dataclass(slots=True, frozen=True)
 class SerieTermica:
     device_id: str

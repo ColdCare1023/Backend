@@ -84,10 +84,10 @@ class IEstadoNodoRepository(ABC):
     async def listar_episodios(
         self,
         device_id: str,
-        limite: int = 10,
+        limite: int | None = 10,
         desde: datetime | None = None,
         hasta: datetime | None = None,
     ) -> list[EpisodioBufferSaturado]:
         """Más recientes primero. Con `desde`/`hasta`, solo los que se solapan
-        con ese periodo (o no tienen hora)."""
+        con ese periodo (o no tienen hora). `limite=None`: todos (HU-38)."""
         ...

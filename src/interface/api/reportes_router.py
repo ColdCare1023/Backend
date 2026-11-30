@@ -21,6 +21,8 @@ from src.infrastructure.database.repositories.checklist_repository import (
     SQLAlchemyChecklistRepository,
 )
 from src.infrastructure.database.repositories.device_repository import SQLAlchemyDeviceRepository
+from src.infrastructure.database.repositories.estado_nodo_repository import SQLAlchemyEstadoNodoRepository
+from src.infrastructure.database.repositories.incidente_repository import SQLAlchemyIncidenteRepository
 from src.infrastructure.database.repositories.lectura_repository import SQLAlchemyLecturaRepository
 from src.infrastructure.database.repositories.reporte_repository import SQLAlchemyReporteRepository
 from src.infrastructure.database.repositories.trazabilidad_repository import (
@@ -28,7 +30,7 @@ from src.infrastructure.database.repositories.trazabilidad_repository import (
 )
 from src.infrastructure.database.repositories.usuario_repository import SQLAlchemyUsuarioRepository
 from src.interface.api.api_protection import limitar_concurrencia, limitar_por_usuario
-from src.interface.api.deps import DbSessionDep, require_roles
+from src.interface.api.deps import DbSessionDep, SettingsDep, require_roles
 from src.interface.api.mappers import (
     alerta_to_response,
     lectura_to_response,
@@ -134,6 +136,7 @@ async def exportar_reporte_bpa_pdf(
     fecha_hasta: datetime,
     session: DbSessionDep,
     request: Request,
+    settings: SettingsDep,
     usuario=Depends(require_roles(Rol.FARMACEUTICO, Rol.ADMINISTRADOR, Rol.AUDITOR)),
     device_id: str | None = _DEVICE_ID_REPORTE,
 ) -> StreamingResponse:
@@ -162,6 +165,10 @@ async def exportar_reporte_bpa_pdf(
         accion_repository=SQLAlchemyAccionCorrectivaRepository(session),
         device_repository=SQLAlchemyDeviceRepository(session),
         nombre_de_usuario=nombre_de_usuario,
+        # HU-38 esc. 3: eventos operativos del periodo (sección 6 del PDF).
+        incidente_repository=SQLAlchemyIncidenteRepository(session),
+        estado_nodo_repository=SQLAlchemyEstadoNodoRepository(session),
+        n_intervalos_sin_datos=settings.sin_datos_n_intervalos,
     )
     pdf_bytes = await use_case.execute(
         usuario_id=usuario.id,
