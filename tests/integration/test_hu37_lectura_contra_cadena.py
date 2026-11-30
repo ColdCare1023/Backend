@@ -16,6 +16,11 @@ from sqlalchemy import select
 
 from src.application.use_cases.clasificar_riesgo_termico import ClasificarRiesgoTermicoUseCase
 from src.application.use_cases.registrar_lectura_termica import RegistrarLecturaTermicaUseCase
+from src.application.use_cases.verificar_integridad_registro import (
+    EstadoSegmento,
+    TipoDiscrepancia,
+    VerificarIntegridadPorDispositivoYPeriodoUseCase,
+)
 from src.domain.entities.lectura_termica import LecturaTermica
 from src.infrastructure.ai.random_forest_service import get_random_forest_service
 from src.infrastructure.database.models import ThermalReadingModel, TraceabilityRecordModel
@@ -368,3 +373,25 @@ async def test_timestamp_estimado_alterado_es_corrupto(client, token_farmaceutic
         assert corrupta["origen_id"] == "eslabon"
     assert por_lectura[str(filas[2].id)]["estado"] == "integro"
 
+
+async def test_lectura_ingerida_durante_la_verificacion_no_es_lectura_sin_eslabon(db_session_factory):
+    """HU-37 esc. 2: la cadena y las filas se leen en dos consultas. Una
+    ingesta (fila y eslabón en el mismo commit) confirmada entre ambas deja
+    la fila visible sin su eslabón en la cadena ya leída: queda fuera del
+    corte de esta verificación, no se informa como lectura sin eslabón."""
+    await _ingestar_telemetria(db_session_factory, 1, 0)
+    await _ingestar_telemetria(db_session_factory, 2, 10)
+
+    class LecturasConIngestaConcurrente(SQLAlchemyLecturaRepository):
+        async def listar_por_device_y_periodo(self, device_id, desde, hasta):
+            await _ingestar_telemetria(db_session_factory, 3, 20)
+            return await super().listar_por_device_y_periodo(device_id, desde, hasta)
+
+    async with db_session_factory() as session:
+        resultado = await VerificarIntegridadPorDispositivoYPeriodoUseCase(
+            SQLAlchemyTrazabilidadRepository(session), LecturasConIngestaConcurrente(session)
+        ).execute(DEVICE, BASE - timedelta(minutes=1), BASE + timedelta(minutes=21))
+
+    assert resultado.estado == EstadoSegmento.INTEGRA, resultado.registros_del_dispositivo
+    assert resultado.total_bloques_verificados == 2
+    assert all(r.tipo_discrepancia != TipoDiscrepancia.LECTURA_SIN_ESLABON for r in resultado.registros_del_dispositivo)

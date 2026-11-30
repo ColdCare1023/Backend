@@ -757,10 +757,13 @@ class VerificarIntegridadPorDispositivoYPeriodoUseCase:
         fuera_del_periodo = {
             _clave_eslabon(r): r for r in cadena if r.tipo_evento == EVENTO_LECTURA_TERMICA and not en_periodo(r)
         }
+        sin_eslabon = [lectura for lectura in restantes if _clave_lectura(lectura) not in fuera_del_periodo]
+        posteriores_al_corte = await self._claves_posteriores_al_corte(device_id, cadena) if sin_eslabon else set()
         en_resultado = {r.id: i for i, r in enumerate(registros_dispositivo)}
         primera_sin_eslabon: UUID | None = None
         for lectura in restantes:
-            eslabon = fuera_del_periodo.get(_clave_lectura(lectura))
+            clave_fila = _clave_lectura(lectura)
+            eslabon = fuera_del_periodo.get(clave_fila)
             if eslabon is not None:
                 # Su eslabón tiene la hora fuera del periodo: o la fila se
                 # movió hacia dentro (difiere), o entró por su hora reanclada.
@@ -770,6 +773,10 @@ class VerificarIntegridadPorDispositivoYPeriodoUseCase:
                 corruptos, no_verificables = self._marcar_eslabon_discrepante(
                     registros_dispositivo, en_resultado, eslabon, lectura, campos, corruptos, no_verificables
                 )
+            elif clave_fila in posteriores_al_corte:
+                # Fila y eslabón se confirmaron juntos DESPUÉS de leer la
+                # cadena: fuera del corte de esta verificación.
+                continue
             else:
                 corruptos += 1
                 primera_sin_eslabon = primera_sin_eslabon or lectura.id
@@ -835,6 +842,24 @@ class VerificarIntegridadPorDispositivoYPeriodoUseCase:
             if sincronizada.boot_id is not None and sincronizada.uptime_ms is not None:
                 bases[sincronizada.boot_id].add(_base_de_arranque(sincronizada.timestamp, sincronizada.uptime_ms))
         return bases
+
+    async def _claves_posteriores_al_corte(
+        self, device_id: str, cadena: list[RegistroTrazabilidad]
+    ) -> set[tuple]:
+        """Identidades de las lecturas encadenadas después de leer `cadena`.
+
+        La cadena y las filas se leen en dos consultas (READ COMMITTED): una
+        ingesta confirmada entre ambas deja su fila visible sin su eslabón en
+        la cadena ya leída. Como fila y eslabón se confirman en la misma
+        transacción, releer la cadena después de las filas encuentra el
+        eslabón de toda fila confirmada a tiempo; una fila sin eslabón ni en
+        esa relectura es una alteración."""
+        leidos = {r.id for r in cadena}
+        return {
+            _clave_eslabon(r)
+            for r in await self._trazabilidad_repository.listar_todos_ordenados(chain_id=device_id)
+            if r.tipo_evento == EVENTO_LECTURA_TERMICA and r.id not in leidos
+        }
 
     @staticmethod
     def _marcar_eslabon_discrepante(
