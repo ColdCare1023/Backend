@@ -22,6 +22,7 @@ import pytest
 from sqlalchemy import func, select
 
 from src.domain.value_objects.rol import Rol
+from src.infrastructure.config import get_settings
 from src.infrastructure.database.models import ThermalReadingModel, TraceabilityRecordModel
 from src.infrastructure.database.repositories.trazabilidad_repository import SQLAlchemyTrazabilidadRepository
 from tests.api_postgres import api_postgres, usuario_con_token
@@ -79,6 +80,10 @@ def _recorrido_que_se_detiene(monkeypatch, modo: str) -> asyncio.Event:
 @pytest.mark.parametrize("modo", ["cancelacion", "fallo"])
 def test_verificacion_interrumpida_se_reinicia_sin_bloquear_la_ingesta(dsn, monkeypatch, modo):
     device = f"FARM-HU26-INT-{modo.upper()}"
+    # Una sola plaza para operaciones costosas: si la verificación abortada no
+    # devolviera la suya, el reintento recibiría 503. Con las 2 plazas por
+    # defecto una plaza perdida pasaba inadvertida.
+    monkeypatch.setattr(get_settings(), "operaciones_costosas_concurrentes", 1)
 
     async def flujo():
         detenida = _recorrido_que_se_detiene(monkeypatch, modo)
