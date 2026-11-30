@@ -1618,8 +1618,7 @@ async def _aplicar_version_activa() -> None:
     """HU-46 esc. 3: la versión activa de la base decide qué artefacto se
     acepta: el preventivo con IA_PREVENTIVO_MODO=activo, si no el legado."""
     async with _session_factory() as session:
-        activa = await SQLAlchemyModeloIARepository(session).obtener_activa()
-    gobierno.aplicar_version_activa(get_settings(), activa)
+        await gobierno.aplicar_desde_registro(get_settings(), SQLAlchemyModeloIARepository(session))
 
 
 @contextlib.asynccontextmanager
