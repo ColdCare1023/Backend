@@ -114,9 +114,11 @@ async def test_un_periodo_anterior_al_alta_no_recibe_ubicacion(client, token_adm
     assert datetime.fromisoformat(ubicacion["sin_registro_hasta"]) > AHORA - timedelta(days=1)
 
 
-async def test_un_periodo_que_empieza_antes_del_alta_ubica_solo_desde_el_alta(
+async def test_un_periodo_que_empieza_antes_del_alta_declara_sin_registro_hasta_el_alta(
     client, token_admin, token_auditor, db_session_factory
 ):
+    """Lo observable es `sin_registro_hasta`: antes del alta no hay historial,
+    así que la ubicación inicial es la misma leída en `desde` o en el alta."""
     _alta_y_traslado(client, token_admin)
     alta = AHORA - timedelta(days=2)
     await _fechar_alta(db_session_factory, alta)
@@ -124,7 +126,7 @@ async def test_un_periodo_que_empieza_antes_del_alta_ubica_solo_desde_el_alta(
     body = _reporte(client, token_auditor, AHORA - timedelta(days=3), AHORA + timedelta(hours=1))
 
     ubicacion = body["dispositivos"][0]["ubicacion"]
-    assert ubicacion["ubicacion_inicio_periodo"] == "Estante 1"  # la vigente desde el alta
+    assert ubicacion["ubicacion_inicio_periodo"] == "Estante 1"
     assert ubicacion["ubicacion_periodo"] == "Estante 2"
     assert datetime.fromisoformat(ubicacion["sin_registro_hasta"]).replace(tzinfo=timezone.utc) == alta
 
