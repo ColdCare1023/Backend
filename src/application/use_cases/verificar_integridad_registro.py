@@ -1,7 +1,7 @@
 from collections import defaultdict
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field, replace
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from enum import Enum, StrEnum
 from numbers import Number
 from uuid import UUID
@@ -503,7 +503,30 @@ def _normalizar(valor: object) -> tuple[str, object] | None:
     return ("txt", str(valor))
 
 
-def _campos_discrepantes(registro: RegistroTrazabilidad, lectura: LecturaTermica) -> tuple[str, ...]:
+def _base_de_arranque(timestamp: datetime, uptime_ms: int) -> datetime:
+    """Hora real del instante 0 del arranque, la misma cuenta que
+    `reanclar_no_sincronizadas`: timestamp - uptime_ms."""
+    return _a_utc(timestamp) - timedelta(milliseconds=uptime_ms)
+
+
+def _reanclaje_ilegitimo(lectura: LecturaTermica, bases: dict[int, set[datetime]]) -> bool:
+    """HU-37 esc. 2: `timestamp_estimado` no se encadena, el trigger de la 0018
+    lo deja modificar a cualquier rol, y es la hora que muestran dashboard,
+    historial y reportes. Solo es legítimo si reproduce el reanclaje: lectura
+    `unsynced` con uptime_ms cuya base coincide con la de alguna lectura
+    `synced` del mismo arranque (el ancla puede cambiar si el drenaje trae una
+    sincronizada anterior; las filas no se borran, así que la usada sigue)."""
+    if lectura.timestamp_estimado is None:
+        return False
+    if lectura.time_quality != "unsynced" or lectura.uptime_ms is None or lectura.boot_id is None:
+        return True
+    base = _base_de_arranque(lectura.timestamp_estimado, lectura.uptime_ms)
+    return base not in bases.get(lectura.boot_id, set())
+
+
+def _campos_discrepantes(
+    registro: RegistroTrazabilidad, lectura: LecturaTermica, bases: dict[int, set[datetime]]
+) -> tuple[str, ...]:
     """Campos encadenados en que la fila difiere del eslabón. Solo se comparan
     los que el payload contiene: los eslabones antiguos no llevan todos."""
     payload = registro.payload or {}
@@ -514,6 +537,8 @@ def _campos_discrepantes(registro: RegistroTrazabilidad, lectura: LecturaTermica
     ]
     if _a_utc(lectura.timestamp) != _a_utc(registro.timestamp):
         distintos.append("timestamp")
+    if _reanclaje_ilegitimo(lectura, bases):
+        distintos.append("timestamp_estimado")
     return tuple(sorted(distintos))
 
 
@@ -640,6 +665,7 @@ class VerificarIntegridadPorDispositivoYPeriodoUseCase:
         filas_por_clave: dict[tuple, list[LecturaTermica]] = defaultdict(list)
         for lectura in lecturas:
             filas_por_clave[_clave_lectura(lectura)].append(lectura)
+        bases = await self._bases_de_arranque(device_id, lecturas)
 
         # Ancla: el hash del registro INMEDIATAMENTE ANTERIOR al segmento
         # dentro de esta misma cadena (o génesis si el segmento empieza en el
@@ -693,7 +719,7 @@ class VerificarIntegridadPorDispositivoYPeriodoUseCase:
                     discrepancia = TipoDiscrepancia.LECTURA_AUSENTE
                 else:
                     lectura_id = lectura.id
-                    campos = _campos_discrepantes(registro, lectura)
+                    campos = _campos_discrepantes(registro, lectura, bases)
                     discrepancia = TipoDiscrepancia.LECTURA_DIFIERE_DE_CADENA if campos else None
                 # Un enlace roto o un sello alterado ya explican el registro;
                 # si no, la diferencia con la fila basta para darlo por
@@ -736,9 +762,11 @@ class VerificarIntegridadPorDispositivoYPeriodoUseCase:
         for lectura in restantes:
             eslabon = fuera_del_periodo.get(_clave_lectura(lectura))
             if eslabon is not None:
-                # Su eslabón tiene la hora fuera del periodo: la fila se movió
-                # hacia dentro y difiere de él.
-                campos = _campos_discrepantes(eslabon, lectura)
+                # Su eslabón tiene la hora fuera del periodo: o la fila se
+                # movió hacia dentro (difiere), o entró por su hora reanclada.
+                campos = _campos_discrepantes(eslabon, lectura, bases)
+                if not campos:
+                    continue
                 corruptos, no_verificables = self._marcar_eslabon_discrepante(
                     registros_dispositivo, en_resultado, eslabon, lectura, campos, corruptos, no_verificables
                 )
@@ -790,6 +818,23 @@ class VerificarIntegridadPorDispositivoYPeriodoUseCase:
             alcance=alcance_para_versiones(versiones),
             primer_lectura_sin_eslabon=primera_sin_eslabon,
         )
+
+    async def _bases_de_arranque(self, device_id: str, lecturas: list[LecturaTermica]) -> dict[int, set[datetime]]:
+        """Bases (timestamp - uptime_ms) de las lecturas `synced` de cada
+        arranque con alguna fila reanclada en el periodo. El ancla puede tener
+        su hora fuera del periodo, por eso se consulta aparte."""
+        arranques = {
+            lectura.boot_id
+            for lectura in lecturas
+            if lectura.timestamp_estimado is not None and lectura.boot_id is not None
+        }
+        if not arranques or self._lectura_repository is None:
+            return {}
+        bases: dict[int, set[datetime]] = defaultdict(set)
+        for sincronizada in await self._lectura_repository.listar_sincronizadas_con_uptime(device_id, arranques):
+            if sincronizada.boot_id is not None and sincronizada.uptime_ms is not None:
+                bases[sincronizada.boot_id].add(_base_de_arranque(sincronizada.timestamp, sincronizada.uptime_ms))
+        return bases
 
     @staticmethod
     def _marcar_eslabon_discrepante(

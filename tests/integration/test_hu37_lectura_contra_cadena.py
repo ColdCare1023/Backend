@@ -53,6 +53,7 @@ async def _ingestar_telemetria(fabrica, seq_no: int, minuto: int, **campos) -> N
         "humedad_ambiental": 55.3,
         "temperatura_interna": 4.37,
         "apertura_refrigerador": False,
+        "time_quality": "synced",
         **campos,
     }
     async with fabrica() as session:
@@ -64,7 +65,7 @@ async def _ingestar_telemetria(fabrica, seq_no: int, minuto: int, **campos) -> N
         ).execute(
             LecturaTermica(
                 device_id=DEVICE, timestamp=BASE + timedelta(minutes=minuto), estado_conectividad="online",
-                boot_id=7, seq_no=seq_no, time_quality="synced", reading_id=f"r-7-{seq_no}", **valores,
+                boot_id=7, seq_no=seq_no, reading_id=f"r-7-{seq_no}", **valores,
             )
         )
         await session.commit()
@@ -154,14 +155,12 @@ async def test_temperatura_alterada_en_thermal_readings_es_corrupta_con_id_y_tim
 async def test_telemetria_se_contrasta_por_boot_id_y_seq_no(client, token_farmaceutico, db_session_factory):
     """Con boot_id + seq_no la identidad no es la hora: una hora alterada se
     detecta como campo distinto, no como lectura nueva. Campos nulos (sin
-    MC-38, SHT31 caído) y el reanclaje legítimo (timestamp_estimado) no dan
-    falsos positivos."""
+    MC-38, SHT31 caído) no dan falsos positivos."""
     await _ingestar_telemetria(db_session_factory, 1, 0, apertura_refrigerador=None, temperatura_ambiental=None)
     await _ingestar_telemetria(db_session_factory, 2, 10)
     await _ingestar_telemetria(db_session_factory, 3, 20)
     await _ingestar_telemetria(db_session_factory, 4, 30)
     filas = await _filas(db_session_factory)
-    await _alterar_fila(db_session_factory, filas[0].id, timestamp_estimado=BASE + timedelta(seconds=3))
     desde, hasta = BASE - timedelta(minutes=1), BASE + timedelta(minutes=31)
 
     intacto = _segmento(client, token_farmaceutico, desde, hasta)
@@ -320,4 +319,52 @@ async def test_lectura_manual_retroactiva_intercalada_no_es_lectura_ausente(
 
     assert cuerpo["estado"] == "integra", cuerpo["registros_del_dispositivo"]
     assert cuerpo["total_bloques_verificados"] == 3
+
+
+async def _reanclar(fabrica) -> None:
+    """El mismo reanclaje que corre la ingesta MQTT tras cada lectura (HU-06)."""
+    async with fabrica() as session:
+        await SQLAlchemyLecturaRepository(session).reanclar_no_sincronizadas(DEVICE, 7)
+        await session.commit()
+
+
+async def test_timestamp_estimado_alterado_es_corrupto(client, token_farmaceutico, db_session_factory):
+    """HU-37 esc. 2: `timestamp_estimado` es la hora que muestran dashboard,
+    historial y reportes, y el trigger de la 0018 deja modificarla a
+    cualquier rol de la aplicación. Solo es legítima si reproduce el
+    reanclaje: lectura `unsynced` con uptime_ms y la base (timestamp -
+    uptime_ms) de una lectura `synced` del mismo arranque."""
+    await _ingestar_telemetria(db_session_factory, 1, 0, time_quality="unsynced", uptime_ms=5_000)
+    await _ingestar_telemetria(db_session_factory, 2, 10, uptime_ms=900_000)
+    await _ingestar_telemetria(db_session_factory, 3, 20, uptime_ms=1_500_000)
+    await _ingestar_telemetria(db_session_factory, 4, 100, uptime_ms=6_300_000)
+    await _reanclar(db_session_factory)
+    filas = {f.seq_no: f for f in await _filas(db_session_factory)}
+    assert filas[1].timestamp_estimado is not None
+    desde, hasta = BASE - timedelta(minutes=1), BASE + timedelta(minutes=31)
+
+    # El reanclaje legítimo de una lectura `unsynced` no es una alteración.
+    intacto = _segmento(client, token_farmaceutico, desde, hasta)
+    assert intacto["estado"] == "integra", intacto["registros_del_dispositivo"]
+
+    # Reanclaje desplazado en una `unsynced`, y una hora estimada en una `synced`.
+    await _alterar_fila(
+        db_session_factory, filas[1].id, timestamp_estimado=filas[1].timestamp_estimado + timedelta(minutes=3)
+    )
+    await _alterar_fila(db_session_factory, filas[3].id, timestamp_estimado=BASE + timedelta(minutes=25))
+    # Una lectura de otro momento llevada al periodo solo por su hora estimada.
+    await _alterar_fila(db_session_factory, filas[4].id, timestamp_estimado=BASE + timedelta(minutes=15))
+
+    cuerpo = _segmento(client, token_farmaceutico, desde, hasta)
+
+    assert cuerpo["estado"] == "corrupta"
+    assert cuerpo["total_corruptos"] == 3
+    por_lectura = {r["lectura_id"]: r for r in cuerpo["registros_del_dispositivo"] if r["lectura_id"]}
+    for seq_no in (1, 3, 4):
+        corrupta = por_lectura[str(filas[seq_no].id)]
+        assert corrupta["estado"] == "corrupto", seq_no
+        assert corrupta["tipo_discrepancia"] == "lectura_difiere_de_cadena"
+        assert corrupta["campos_discrepantes"] == ["timestamp_estimado"]
+        assert corrupta["origen_id"] == "eslabon"
+    assert por_lectura[str(filas[2].id)]["estado"] == "integro"
 

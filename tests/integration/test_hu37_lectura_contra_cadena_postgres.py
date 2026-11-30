@@ -110,3 +110,73 @@ def test_superusuario_que_desactiva_el_trigger_y_cambia_la_temperatura_es_detect
     assert corrupta.campos_discrepantes == ("temperatura_interna",)
     assert corrupta.lectura_id is not None
     assert alterado.primer_registro_inconsistente == corrupta.id
+
+
+DEVICE_REANCLAJE = "PG-HU37-REANCLAJE"
+
+
+async def _registrar_arranque(fabrica, seq_no: int, time_quality: str, uptime_ms: int) -> None:
+    async with fabrica() as session:
+        lecturas = SQLAlchemyLecturaRepository(session)
+        await RegistrarLecturaTermicaUseCase(
+            lecturas, SQLAlchemyAlertaRepository(session),
+            SQLAlchemyTrazabilidadRepository(session), ClasificarRiesgoTermicoUseCase(get_random_forest_service()),
+            device_repository=SQLAlchemyDeviceRepository(session),
+        ).execute(
+            LecturaTermica(
+                device_id=DEVICE_REANCLAJE, timestamp=BASE + timedelta(minutes=seq_no, microseconds=654321),
+                temperatura_ambiental=21.37, humedad_ambiental=55.1, temperatura_interna=5.0,
+                apertura_refrigerador=None, estado_conectividad="online", boot_id=4, seq_no=seq_no,
+                time_quality=time_quality, uptime_ms=uptime_ms, reading_id=f"r-4-{seq_no}",
+            )
+        )
+        # El mismo reanclaje que corre la ingesta MQTT tras cada lectura (HU-06).
+        await lecturas.reanclar_no_sincronizadas(DEVICE_REANCLAJE, 4)
+        await session.commit()
+
+
+def test_rol_de_la_aplicacion_que_cambia_timestamp_estimado_es_detectado(dsn):
+    """HU-37 esc. 2: el trigger de la 0018 deja actualizar `timestamp_estimado`
+    sin desactivarse; la verificación lo detecta si no reproduce el
+    reanclaje. Sin alteración, la precisión de microsegundos de timestamptz
+    no da falsos positivos."""
+
+    async def flujo():
+        motor = create_async_engine(a_asyncpg(dsn))
+        fabrica = async_sessionmaker(motor, expire_on_commit=False)
+
+        async def verificar():
+            async with fabrica() as session:
+                return await VerificarIntegridadPorDispositivoYPeriodoUseCase(
+                    SQLAlchemyTrazabilidadRepository(session), SQLAlchemyLecturaRepository(session)
+                ).execute(DEVICE_REANCLAJE, BASE, BASE + timedelta(minutes=10))
+
+        try:
+            async with fabrica() as session:
+                await SQLAlchemyDeviceRepository(session).obtener_o_crear(DEVICE_REANCLAJE)
+                await session.commit()
+            await _registrar_arranque(fabrica, 1, "unsynced", 12_345)
+            await _registrar_arranque(fabrica, 2, "synced", 72_001)
+            intacto = await verificar()
+            conexion = await asyncpg.connect(dsn)
+            try:
+                # Trigger activo: la actualización se acepta.
+                await conexion.execute(
+                    "UPDATE thermal_readings SET timestamp_estimado = timestamp_estimado + interval '2 minutes' "
+                    f"WHERE device_id = '{DEVICE_REANCLAJE}' AND seq_no = 1"
+                )
+            finally:
+                await conexion.close()
+            alterado = await verificar()
+            return intacto, alterado
+        finally:
+            await motor.dispose()
+
+    intacto, alterado = asyncio.run(flujo())
+
+    assert intacto.estado == EstadoSegmento.INTEGRA, intacto.registros_del_dispositivo
+    assert alterado.estado == EstadoSegmento.CORRUPTA
+    assert alterado.total_corruptos == 1
+    corrupta = next(r for r in alterado.registros_del_dispositivo if r.estado == EstadoRegistro.CORRUPTO)
+    assert corrupta.tipo_discrepancia == TipoDiscrepancia.LECTURA_DIFIERE_DE_CADENA
+    assert corrupta.campos_discrepantes == ("timestamp_estimado",)

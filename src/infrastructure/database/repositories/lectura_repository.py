@@ -230,16 +230,33 @@ class SQLAlchemyLecturaRepository(ILecturaRepository):
     async def listar_por_device_y_periodo(
         self, device_id: str, desde: datetime, hasta: datetime
     ) -> list[LecturaTermica]:
-        # HU-37 esc. 2: por `timestamp` (no por la hora reanclada), que es la
-        # hora con la que se encadenó el eslabón de cada lectura.
+        # HU-37 esc. 2: por `timestamp`, la hora con la que se encadenó el
+        # eslabón de cada lectura, y también por la hora reanclada: es la que
+        # ubica la lectura en el dashboard y los reportes del periodo.
         stmt = (
             select(ThermalReadingModel)
             .where(
                 ThermalReadingModel.device_id == device_id,
-                ThermalReadingModel.timestamp >= desde,
-                ThermalReadingModel.timestamp <= hasta,
+                or_(
+                    and_(ThermalReadingModel.timestamp >= desde, ThermalReadingModel.timestamp <= hasta),
+                    and_(
+                        ThermalReadingModel.timestamp_estimado >= desde,
+                        ThermalReadingModel.timestamp_estimado <= hasta,
+                    ),
+                ),
             )
             .order_by(ThermalReadingModel.timestamp, ThermalReadingModel.seq_no, ThermalReadingModel.id)
+        )
+        result = await self._session.execute(stmt)
+        return [_to_entity(m) for m in result.scalars().all()]
+
+    async def listar_sincronizadas_con_uptime(self, device_id: str, boot_ids: set[int]) -> list[LecturaTermica]:
+        # Las mismas candidatas a ancla que `reanclar_no_sincronizadas`.
+        stmt = select(ThermalReadingModel).where(
+            ThermalReadingModel.device_id == device_id,
+            ThermalReadingModel.boot_id.in_(boot_ids),
+            ThermalReadingModel.time_quality == "synced",
+            ThermalReadingModel.uptime_ms.is_not(None),
         )
         result = await self._session.execute(stmt)
         return [_to_entity(m) for m in result.scalars().all()]
