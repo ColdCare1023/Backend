@@ -330,3 +330,4 @@ def test_hu32_esc3_health_detalle_informa_los_descartes_sse(client, token_admin,
     assert sse["tam_cola"] == 100
     assert sse["eventos_descartados"] == 101
     assert sse["suscriptores_cerrados_por_cola_llena"] == 1
+    assert sse["max_eventos_descartados_por_flujo"] == 101

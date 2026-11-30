@@ -38,8 +38,12 @@ class SSEBroadcaster:
         self._cerrados_por_cola_llena = 0
         self._ultimo_descarte_en: datetime | None = None
         self._reloj = reloj
+        self._max_descartados_por_flujo = 0
         self._ultimo_aviso: float | None = None
+        # Cierres (y sus eventos) que no tuvieron WARNING propio por el límite
+        # de frecuencia; el siguiente WARNING los resume.
         self._avisos_suprimidos = 0
+        self._eventos_suprimidos = 0
         _ACTIVOS.add(self)
 
     def subscribe(self) -> asyncio.Queue:
@@ -98,18 +102,27 @@ class SSEBroadcaster:
         descartados = pendientes + 1
         self._eventos_descartados += descartados
         self._cerrados_por_cola_llena += 1
+        self._max_descartados_por_flujo = max(self._max_descartados_por_flujo, descartados)
         self._ultimo_descarte_en = datetime.now(tz=timezone.utc)
         ahora = self._reloj()
         if self._ultimo_aviso is not None and ahora - self._ultimo_aviso < SEGUNDOS_ENTRE_AVISOS_DESCARTE:
             self._avisos_suprimidos += 1
+            self._eventos_suprimidos += descartados
+            # La cifra de este cliente no se pierde aunque no tenga WARNING.
+            logger.debug(
+                "Flujo SSE cerrado por cola llena (tope %d): %d eventos descartados para ese cliente "
+                "(WARNING suprimido por el límite de frecuencia).",
+                TAM_COLA_SUSCRIPTOR, descartados,
+            )
             return
-        suprimidos, self._avisos_suprimidos, self._ultimo_aviso = self._avisos_suprimidos, 0, ahora
+        suprimidos, suprimidos_eventos = self._avisos_suprimidos, self._eventos_suprimidos
+        self._avisos_suprimidos, self._eventos_suprimidos, self._ultimo_aviso = 0, 0, ahora
         logger.warning(
             "Flujo SSE cerrado por cola llena (tope %d): %d eventos descartados para ese cliente, que "
-            "debe reconectar; %d más desde el aviso anterior. Desde el arranque: %d flujos cerrados, "
-            "%d eventos descartados.",
-            TAM_COLA_SUSCRIPTOR, descartados, suprimidos, self._cerrados_por_cola_llena,
-            self._eventos_descartados,
+            "debe reconectar; %d cierres más (%d eventos) desde el aviso anterior. Desde el arranque: "
+            "%d flujos cerrados, %d eventos descartados.",
+            TAM_COLA_SUSCRIPTOR, descartados, suprimidos, suprimidos_eventos,
+            self._cerrados_por_cola_llena, self._eventos_descartados,
         )
 
     def estado(self) -> dict:
@@ -119,6 +132,8 @@ class SSEBroadcaster:
             "tam_cola": TAM_COLA_SUSCRIPTOR,
             "eventos_descartados": self._eventos_descartados,
             "suscriptores_cerrados_por_cola_llena": self._cerrados_por_cola_llena,
+            # Por suscriptor: cada flujo se cierra una sola vez, con lo que perdió.
+            "max_eventos_descartados_por_flujo": self._max_descartados_por_flujo,
             "ultimo_descarte_en": self._ultimo_descarte_en.isoformat() if self._ultimo_descarte_en else None,
         }
 

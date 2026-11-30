@@ -92,6 +92,7 @@ async def test_cola_llena_cierra_al_suscriptor_lento_y_cuenta_los_descartes():
     assert estado["suscriptores_cerrados_por_cola_llena"] == 1
     # 100 pendientes + el evento que no cupo; el segundo ya no se le ofrece.
     assert estado["eventos_descartados"] == 101
+    assert estado["max_eventos_descartados_por_flujo"] == 101
     assert estado["ultimo_descarte_en"] is not None
 
 
@@ -102,6 +103,7 @@ def test_sin_descartes_el_estado_lo_dice():
         "tam_cola": 100,
         "eventos_descartados": 0,
         "suscriptores_cerrados_por_cola_llena": 0,
+        "max_eventos_descartados_por_flujo": 0,
         "ultimo_descarte_en": None,
     }
 
@@ -118,7 +120,7 @@ async def test_el_descarte_se_registra_con_limite_de_frecuencia(caplog):
             cola.put_nowait("relleno")
         await broadcaster.publicar({"n": 1}, "lectura")
 
-    with caplog.at_level(logging.WARNING, logger="interface.api.sse_broadcaster"):
+    with caplog.at_level(logging.DEBUG, logger="interface.api.sse_broadcaster"):
         await desbordar()
         instante[0] += 10
         await desbordar()
@@ -130,9 +132,14 @@ async def test_el_descarte_se_registra_con_limite_de_frecuencia(caplog):
 
     avisos = [r for r in caplog.records if r.levelno == logging.WARNING]
     assert len(avisos) == 2
-    # El segundo aviso suma los dos cierres que se callaron.
-    assert "2 más desde el aviso anterior" in avisos[1].getMessage()
+    # El segundo aviso suma los dos cierres que se callaron y sus eventos
+    # (100 pendientes + el que no cupo, en cada uno).
+    assert "2 cierres más (202 eventos) desde el aviso anterior" in avisos[1].getMessage()
+    # Cada cierre suprimido deja su propia cifra en DEBUG.
+    callados = [r.getMessage() for r in caplog.records if r.levelno == logging.DEBUG]
+    assert len(callados) == 2 and all("101 eventos descartados" in m for m in callados)
     assert broadcaster.estado()["suscriptores_cerrados_por_cola_llena"] == 4
+    assert broadcaster.estado()["eventos_descartados"] == 404
 
 
 @pytest.mark.asyncio

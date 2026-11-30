@@ -57,10 +57,12 @@ faltaran datos. Ahora:
 - Los eventos pendientes y el que no cupo se cuentan como descartados.
 - Se registra un `WARNING` en `interface.api.sse_broadcaster`, como mucho uno
   cada 60 s (`SEGUNDOS_ENTRE_AVISOS_DESCARTE`). El siguiente aviso dice cuántos
-  cierres se callaron.
+  cierres se callaron y cuántos eventos sumaban; cada cierre callado deja su
+  cifra en `DEBUG`.
 - `GET /health/detalle` expone el campo aditivo `sse`: `suscriptores` (flujos
   abiertos en esta instancia), `tam_cola`, `eventos_descartados`,
-  `suscriptores_cerrados_por_cola_llena` y `ultimo_descarte_en`. Los contadores
+  `suscriptores_cerrados_por_cola_llena`, `max_eventos_descartados_por_flujo`
+  (el mayor descarte de un solo cliente) y `ultimo_descarte_en`. Los contadores
   son del proceso y se reinician con cada despliegue.
 
 Límite conocido: al reconectar, el frontend vuelve a recibir el tiempo real y
