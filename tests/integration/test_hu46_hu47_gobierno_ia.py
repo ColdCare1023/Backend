@@ -3,7 +3,7 @@ trazabilidad de la inferencia) del backlog de 51 HU finales."""
 
 from datetime import datetime, timedelta, timezone
 
-from src.infrastructure.ai.random_forest_service import RandomForestRiesgoService
+from src.infrastructure.ai.random_forest_service import RandomForestRiesgoService, get_random_forest_service
 from tests.conftest import auth_header
 
 DEVICE_ID = "FARM-HU46-01"
@@ -157,6 +157,11 @@ def test_registro_y_activacion_quedan_encadenados(client, token_admin):
 
 
 def test_consultar_inferencia_de_lectura_devuelve_evidencia(client, token_tecnico, token_farmaceutico):
+    # Como el arranque real (HU-16 esc. 1, lifespan): el modelo se carga antes
+    # de la primera lectura. Sin esto, la primera carga (≈0,3 s en reposo)
+    # podía vencer el tope de inferencia (IA_INFERENCIA_TIMEOUT_S=1 s) con la
+    # suite completa en marcha y la lectura quedaba `fallida`.
+    assert get_random_forest_service().modelo_disponible is True
     # Dos lecturas previas para que la tercera SÍ tenga inferencia completa.
     # Relativas a "ahora": el backend rechaza lecturas de más de 48 h, así que
     # una fecha fija hacía fallar la prueba dos días después de escribirla.
