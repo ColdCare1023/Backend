@@ -369,6 +369,11 @@ class ThermalReadingModel(Base):
     # Migración 0016: millis() del nodo y hora reanclada de lecturas `unsynced`.
     uptime_ms: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     timestamp_estimado: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    # IOT-007/D8 (migración 0045): la hora de esta lectura quedó en duda
+    # (SALTO_RELOJ_NODO o RELOJ_NODO_ADELANTADO). Se fija al insertar; NULL en
+    # filas anteriores o no evaluadas. Una lectura señalada no sirve de
+    # referencia para contrastar el reloj de las siguientes.
+    reloj_en_duda: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
     # HU-18/21/34: conceptos distintos de `nivel_riesgo` (model_class, arriba)
     # — ver docstring de LecturaTermica.calcular_riesgo_efectivo().
     excursion_confirmada: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)

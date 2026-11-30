@@ -25,6 +25,7 @@ from src.application.use_cases.actualizar_conectividad import (
 )
 from src.application.use_cases.auditar_accion_critica import AuditarAccionCriticaUseCase
 from src.application.use_cases.clasificar_riesgo_termico import ClasificarRiesgoTermicoUseCase
+from src.application.use_cases.detectar_anomalia_reloj import VENTANA_REFERENCIA as VENTANA_REFERENCIA_RELOJ
 from src.application.use_cases.detectar_anomalia_reloj import anomalias_de_reloj
 from src.application.use_cases.gestionar_dispositivos import ActualizarIntervaloReporteUseCase
 from src.application.use_cases.gestionar_firmware import RegistrarResultadoOtaUseCase, normalizar_version
@@ -62,6 +63,7 @@ from src.infrastructure.ai import gobierno
 from src.infrastructure.ai.prediccion_preventiva.servicio import obtener_servicio_preventivo
 from src.infrastructure.ai.random_forest_service import CODIGO_DESACTIVADO, get_random_forest_service
 from src.infrastructure.config import get_settings
+from src.infrastructure.database.exclusion_instancia import ExclusionInstancia
 from src.infrastructure.database.repositories.alerta_repository import SQLAlchemyAlertaRepository
 from src.infrastructure.database.repositories.audit_log_repository import (
     SQLAlchemyAuditLogRepository,
@@ -1229,6 +1231,19 @@ async def _procesar_lectura_mqtt(
             )
             return
 
+        # IOT-007: reloj del nodo adelantado o con saltos dentro del arranque
+        # (SNTP no autenticado). Se evalúa ANTES de persistir para dejar la
+        # marca `reloj_en_duda` en la propia fila (evidencia de solo anexado:
+        # no se puede fijar después); se audita solo si la lectura se guarda.
+        anomalias: list = []
+        if lectura.boot_id is not None and lectura.seq_no is not None:
+            # El mismo instante que estamparía el caso de uso (HU-05).
+            lectura.received_at = datetime.now(tz=timezone.utc)
+            previas = await lectura_repository.listar_sincronizadas_anteriores(
+                lectura.device_id, lectura.boot_id, lectura.seq_no, VENTANA_REFERENCIA_RELOJ,
+            )
+            anomalias = anomalias_de_reloj(lectura, previas)
+            lectura.reloj_en_duda = bool(anomalias)
         episodio_previo = await alerta_repository.obtener_episodio_abierto(payload.device_id)
         try:
             lectura_guardada = await use_case.execute(lectura)
@@ -1265,26 +1280,20 @@ async def _procesar_lectura_mqtt(
                 notificaciones,
             )
             return
-        # IOT-007: reloj del nodo adelantado o con saltos dentro del arranque
-        # (SNTP no autenticado). Se audita; la lectura se conserva.
-        if lectura_guardada.boot_id is not None and lectura_guardada.seq_no is not None:
-            previa = await lectura_repository.obtener_sincronizada_anterior(
-                lectura_guardada.device_id, lectura_guardada.boot_id, lectura_guardada.seq_no
+        # IOT-007: se audita; la lectura se conserva (con su marca).
+        if anomalias:
+            auditoria_reloj = AuditarAccionCriticaUseCase(
+                SQLAlchemyAuditLogRepository(session), SQLAlchemyTrazabilidadRepository(session)
             )
-            anomalias = anomalias_de_reloj(lectura_guardada, previa)
-            if anomalias:
-                auditoria_reloj = AuditarAccionCriticaUseCase(
-                    SQLAlchemyAuditLogRepository(session), SQLAlchemyTrazabilidadRepository(session)
+            for anomalia in anomalias:
+                await auditoria_reloj.execute(
+                    usuario_id=None,
+                    accion=anomalia.accion,
+                    recurso=f"dispositivos/{lectura_guardada.device_id}",
+                    detalle=anomalia.detalle,
+                    ip_origen=None,
                 )
-                for anomalia in anomalias:
-                    await auditoria_reloj.execute(
-                        usuario_id=None,
-                        accion=anomalia.accion,
-                        recurso=f"dispositivos/{lectura_guardada.device_id}",
-                        detalle=anomalia.detalle,
-                        ip_origen=None,
-                    )
-                    logger.warning("Anomalía de reloj %s: %s", anomalia.accion, anomalia.detalle)
+                logger.warning("Anomalía de reloj %s: %s", anomalia.accion, anomalia.detalle)
         episodio_actual = await alerta_repository.obtener_episodio_abierto(payload.device_id)
         # HU-06: si este arranque ya tiene una lectura sincronizada, reconstruye la
         # hora de las capturadas sin NTP (incluida esta, si llegó sin sincronizar).
@@ -1646,8 +1655,13 @@ async def _ingesta_mqtt(app: FastAPI, settings) -> AsyncIterator[None]:
         # construir el cliente (configuración TLS, parámetros incompatibles con
         # la versión de aiomqtt) no es un MqttError y antes tumbaba el arranque
         # completo del backend en Railway.
+        # D10 (HU-12 esc. 4): con client_id fijo, conectar mientras otra
+        # instancia consume la expulsaría. El candado se toma dentro de la
+        # tarea (no bloquea el arranque) y se suelta DESPUÉS de desconectar.
+        exclusion = ExclusionInstancia(settings.database_url) if settings.mqtt_exclusion_instancia else None
+        app.state.exclusion_mqtt = exclusion
         try:
-            async with mqtt_session(settings, manejador) as tarea_mqtt:
+            async with mqtt_session(settings, manejador, exclusion) as tarea_mqtt:
                 app.state.mqtt = tarea_mqtt
                 yield
         except Exception as exc:
@@ -1656,8 +1670,12 @@ async def _ingesta_mqtt(app: FastAPI, settings) -> AsyncIterator[None]:
             )
             app.state.mqtt = None
             yield
+        finally:
+            if exclusion is not None:
+                await exclusion.liberar()
     else:
         app.state.mqtt = None
+        app.state.exclusion_mqtt = None
         yield
 
 
@@ -1804,6 +1822,16 @@ def create_app() -> FastAPI:
             # Sin tabla alembic_version (BD creada con create_all en pruebas).
             await session.rollback()
             revision = None
+        exclusion_mqtt = getattr(request.app.state, "exclusion_mqtt", None)
+        exclusion = exclusion_mqtt.estado() if exclusion_mqtt is not None else None
+        # D10: sin el candado esta instancia no consume MQTT (otra lo tiene o
+        # PostgreSQL no responde). «pendiente» (aún no se intentó, al arrancar)
+        # y «liberado» (cierre ordenado) no son una degradación.
+        sin_candado = (
+            exclusion is not None
+            and not exclusion["lock_adquirido"]
+            and exclusion.get("situacion") not in ("pendiente", "liberado")
+        )
         vigilante = getattr(request.app.state, "vigilante_sin_datos", None)
         api_broker = getattr(request.app.state, "broker_api", None)
         broker_api = "sin_configurar" if api_broker is None else ("ok" if api_broker else "error")
@@ -1819,7 +1847,10 @@ def create_app() -> FastAPI:
         # estado; uno simplemente ausente, no: la ingesta no depende de la IA.
         modelo_rechazado = bool(modelo_ia["motivo_rechazo"] or modelo_ia["preventivo"]["motivo_rechazo"])
         return {
-            "status": "ok" if db == "ok" and broker_api != "error" and not modelo_rechazado else "degradado",
+            "status": (
+                "ok" if db == "ok" and broker_api != "error" and not modelo_rechazado and not sin_candado
+                else "degradado"
+            ),
             "timestamp": datetime.now(tz=timezone.utc).isoformat(),
             "db": db,
             "alembic_revision": revision,
@@ -1828,7 +1859,9 @@ def create_app() -> FastAPI:
             "alembic_head": _alembic_head(),
             # Resultado de BrokerAdmin.verificar_api() al arrancar.
             "broker_api": broker_api,
-            "mqtt": _estado_mqtt(request),
+            # D10 / HU-12 esc. 4: candado de instancia del consumidor (None
+            # si la ingesta no arrancó o la exclusión está desactivada).
+            "mqtt": {**_estado_mqtt(request), "exclusion_instancia": exclusion},
             "notificaciones": _estado_notificaciones(request),
             # HU-55 / HU-12 esc. 4: con qué comando arrancó el proceso. Lo deja
             # scripts/arrancar_api.py (1 worker, proxy de confianza); None si el

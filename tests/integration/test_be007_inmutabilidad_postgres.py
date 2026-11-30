@@ -76,6 +76,8 @@ def test_lecturas_solo_admiten_reanclaje(migrada):
     )
     _ejecutar(migrada, f"UPDATE thermal_readings SET timestamp_estimado = now() WHERE id = '{fila}'")
     assert _rechaza(migrada, f"UPDATE thermal_readings SET temperatura_interna = 4.0 WHERE id = '{fila}'")
+    # IOT-007/D8 (0045): la marca de hora en duda se fija al insertar y no cambia.
+    assert _rechaza(migrada, f"UPDATE thermal_readings SET reloj_en_duda = true WHERE id = '{fila}'")
     assert _rechaza(migrada, f"DELETE FROM thermal_readings WHERE id = '{fila}'")
 
 

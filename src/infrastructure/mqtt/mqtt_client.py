@@ -8,6 +8,7 @@ from collections import deque
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
+from typing import Protocol
 
 import aiomqtt
 
@@ -511,6 +512,97 @@ def _con_jitter(espera: float) -> float:
     return espera * (1.0 - RECONEXION_JITTER * _aleatorio())
 
 
+class ExclusionDeInstancia(Protocol):
+    """D10: candado que impide que dos procesos del backend conecten a la vez
+    con el mismo client_id (ver infrastructure/database/exclusion_instancia)."""
+
+    async def adquirir(self) -> bool: ...
+
+    async def vigente(self) -> bool: ...
+
+
+async def consumir_con_exclusion(
+    settings: Settings, manejador: MensajeHandler, exclusion: ExclusionDeInstancia
+) -> None:
+    """D10 (HU-12 esc. 4): conecta al broker solo con el candado de instancia.
+
+    Sin él no hay conexión MQTT: otra instancia está consumiendo con el mismo
+    client_id y conectar la expulsaría. Se reintenta cada
+    `mqtt_exclusion_reintento_segundos`, de modo que en un redeploy la
+    instancia nueva toma el relevo en cuanto la anterior cierra. Mientras
+    consume se comprueba el candado con la misma cadencia. Si su conexión se
+    cortó, se intenta recuperar (si lo retiene la sesión zombi de este mismo
+    proceso, `ExclusionInstancia` la termina); si lo tiene otra instancia o
+    PostgreSQL no responde, este proceso deja de consumir: solo se consume con
+    el candado comprobado.
+    """
+    reintento = settings.mqtt_exclusion_reintento_segundos
+    # Un WARNING por cambio de estado («ocupado» / «sin_conexion»), no uno por
+    # reintento: con PostgreSQL caído no se culpa a otra instancia.
+    avisado: str | None = None
+    while True:
+        try:
+            obtenido = await exclusion.adquirir()
+            estado = None if obtenido else "ocupado"
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            # Sin poder comprobarlo no se conecta: otra instancia podría tenerlo.
+            estado = "sin_conexion"
+            if avisado != estado:
+                logger.warning(
+                    "No se pudo comprobar el candado de instancia: PostgreSQL no responde (%s). Este "
+                    "proceso NO se conecta al broker y reintenta cada %g s.", type(exc).__name__, reintento,
+                )
+        if estado == "ocupado" and avisado != estado:
+            logger.warning(
+                "El consumidor MQTT lo tiene otra instancia del backend (candado de instancia "
+                "ocupado): este proceso NO se conecta al broker y reintenta cada %g s.", reintento
+            )
+        if estado is not None:
+            avisado = estado
+            await asyncio.sleep(reintento)
+            continue
+        if avisado is not None:
+            logger.warning("Candado de instancia obtenido: este proceso toma el consumidor MQTT.")
+        avisado = None
+        consumidor = asyncio.create_task(consumir_con_reconexion(settings, manejador))
+        try:
+            while True:
+                await asyncio.wait({consumidor}, timeout=reintento)
+                if consumidor.done():
+                    # consumir_con_reconexion no termina por sí sola: propagar.
+                    consumidor.result()
+                    return
+                if await exclusion.vigente():
+                    continue
+                try:
+                    recuperado = await exclusion.adquirir()
+                except Exception as exc:
+                    # Sin candado comprobado no se consume: en una partición
+                    # parcial (solo este proceso pierde PostgreSQL) el servidor
+                    # suelta la sesión, otra instancia lo toma y se conecta con
+                    # el mismo client_id. Sin base tampoco se pueden persistir
+                    # lecturas; la sesión persistente del broker las retiene.
+                    logger.warning(
+                        "Se perdió el candado de instancia y PostgreSQL no responde (%s): "
+                        "se desconecta el consumidor MQTT de este proceso.", type(exc).__name__,
+                    )
+                    avisado = "sin_conexion"
+                    break
+                if not recuperado:
+                    logger.warning(
+                        "Se perdió el candado de instancia y otra instancia lo tomó: "
+                        "se desconecta el consumidor MQTT de este proceso."
+                    )
+                    avisado = "ocupado"
+                    break
+        finally:
+            consumidor.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await consumidor
+
+
 def _espera_tras_sesion(espera: float, sesiones_previas: int) -> float:
     """Espera antes del próximo intento: la inicial si el intento que acaba de
     terminar conectó y se sostuvo; si no, la que tocaba según el backoff."""
@@ -522,14 +614,20 @@ def _espera_tras_sesion(espera: float, sesiones_previas: int) -> float:
 
 
 @contextlib.asynccontextmanager
-async def mqtt_session(settings: Settings, manejador: MensajeHandler) -> AsyncIterator[asyncio.Task]:
+async def mqtt_session(
+    settings: Settings, manejador: MensajeHandler, exclusion: ExclusionDeInstancia | None = None
+) -> AsyncIterator[asyncio.Task]:
     """Ciclo de vida de la ingesta MQTT para el lifespan de FastAPI.
 
     Cede la tarea consumidora y no un cliente: con reconexión automática el
     cliente concreto cambia en cada reintento, así que guardar la referencia a
-    uno solo daría una idea falsa de sesión estable.
+    uno solo daría una idea falsa de sesión estable. Con `exclusion` (D10) la
+    tarea solo conecta mientras tiene el candado de instancia.
     """
-    task = asyncio.create_task(consumir_con_reconexion(settings, manejador))
+    if exclusion is None:
+        task = asyncio.create_task(consumir_con_reconexion(settings, manejador))
+    else:
+        task = asyncio.create_task(consumir_con_exclusion(settings, manejador, exclusion))
     try:
         yield task
     finally:

@@ -380,6 +380,12 @@ class Settings(BaseSettings):
     # broker. Acota cuánto tarda la ingesta en volver cuando el broker vuelve.
     # Mínimo 1 s (la espera inicial): menos sería reintentar en bucle cerrado.
     mqtt_reconexion_espera_maxima_s: float = Field(default=10.0, ge=1.0, le=60.0)
+    # D10 (HU-12 esc. 4): antes de conectar el consumidor MQTT (client_id fijo)
+    # el proceso toma un candado advisory de PostgreSQL; sin él no conecta y
+    # reintenta cada `mqtt_exclusion_reintento_segundos`. Desactivarlo vuelve
+    # al comportamiento anterior (una segunda instancia expulsa a la activa).
+    mqtt_exclusion_instancia: bool = True
+    mqtt_exclusion_reintento_segundos: float = Field(default=5.0, gt=0, le=300)
 
     # Solo se aceptan entornos con semántica de seguridad conocida. Un valor
     # como "prod" no debe omitir silenciosamente los controles de production.

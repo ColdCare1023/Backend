@@ -103,6 +103,9 @@ class LecturaTermica:
     # sobrescribe: es lo que declaró el nodo.
     uptime_ms: int | None = None
     timestamp_estimado: datetime | None = None
+    # IOT-007/D8: hora en duda por una anomalía de reloj (se fija antes de
+    # persistir). None = no evaluada (filas anteriores, lecturas manuales).
+    reloj_en_duda: bool | None = None
     # HU-18/21/34: `nivel_riesgo` (arriba) sigue siendo la clase cruda que
     # produce el pipeline IA/salvaguarda (model_class). `excursion_confirmada`
     # y `riesgo_efectivo` son conceptos DISTINTOS y deliberadamente separados
