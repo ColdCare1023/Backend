@@ -55,9 +55,12 @@ Guía completa y evidencia: [docs/operacion/HU-55_despliegue_railway.md](docs/op
 Equivalencias con la numeración anterior, la que usan las evidencias antiguas: [docs/EQUIVALENCIA_HU_v3.3.md](docs/EQUIVALENCIA_HU_v3.3.md).
 
 La imagen es [`infra-local/backend/Dockerfile`](infra-local/backend/Dockerfile) (la misma que usa
-`infra-local/`: dependencias con hash, usuario sin privilegios) y la configuración del servicio está en
-[`railway.json`](railway.json). Las migraciones corren como *pre-deploy* (`alembic upgrade head`): si fallan,
-Railway no reemplaza la versión en marcha.
+`infra-local/`: dependencias con hash, usuario sin privilegios). Producción construye con ese Dockerfile y corre
+las migraciones como *pre-deploy* (`alembic upgrade head`): si fallan, Railway no reemplaza la versión en marcha.
+La configuración del servicio está en el panel de Railway; [`railway.json`](railway.json) es su copia versionada
+(Railway deja de leer config-as-code; la guía toma el 2026-12-01). La guía tiene la tabla del panel y las
+variables de producción recomendadas que siguen pendientes (`FORWARDED_ALLOW_IPS=100.64.0.0/10`,
+`RAILWAY_DEPLOYMENT_DRAINING_SECONDS=30` y `TRAZABILIDAD_V3_DESDE`).
 
 ### Pasos
 
@@ -68,7 +71,8 @@ Railway no reemplaza la versión en marcha.
    (el healthcheck de Railway llega con ese `Host`; sin él, el despliegue nunca queda *healthy*).
 4. En *Settings → Deploy*: *Pre-deploy Command* `alembic upgrade head`, *Healthcheck Path* `/health`,
    *Replicas* 1, *Serverless* (apagado por inactividad) desactivado y *Custom Start Command* vacío o
-   `python -m scripts.arrancar_api` (si el servicio aplica `railway.json`, todo esto ya viene de ahí).
+   `python -m scripts.arrancar_api`, *Builder* Dockerfile con *Dockerfile Path* `infra-local/backend/Dockerfile`
+   (los mismos valores que `railway.json`; desde el fin de config-as-code solo cuenta el panel).
    En *Variables*, `RAILWAY_DEPLOYMENT_DRAINING_SECONDS=30` (ver «Apagado ordenado»: Railway da 0 s por defecto).
 5. Desplegar. Railway ejecuta `alembic upgrade head` (pre-deploy) y, solo si termina bien, arranca
    `python -m scripts.arrancar_api` en `$PORT`; `/health` responde en cuanto la API está lista.
@@ -95,18 +99,18 @@ defecto `127.0.0.1`). El mismo comando está en las cuatro vías de despliegue, 
 | Vía | Archivo | Cuándo la usa Railway |
 |---|---|---|
 | Dockerfile | `CMD` de `infra-local/backend/Dockerfile` | Builder = Dockerfile |
-| Config-as-code | `deploy.startCommand` de `railway.json` | Si el servicio aplica `railway.json` |
+| Config-as-code | `deploy.startCommand` de `railway.json` | Mientras Railway lea config-as-code (fin anunciado; la guía toma el 2026-12-01) |
 | Railpack | `deploy.startCommand` de `railpack.json` | Builder = Railpack (sin comando en el panel) |
 | Procfile | `web:` de `Procfile` | Railpack, si no hay `railpack.json` |
 
-**Nota sobre Railpack.** El servicio de producción construye con Railpack, que no usa el `CMD` del
-Dockerfile, y en la práctica tampoco aplicó `railway.json`: el *pre-deploy* `alembic upgrade head` y el
-healthcheck `/health` se configuraron a mano en el panel (ver `docs/operacion/HU-55_despliegue_railway.md`).
-Railpack toma el comando de arranque, en este orden, de la variable `RAILPACK_START_CMD`, de `railpack.json`
-y del `Procfile`; un *Custom Start Command* escrito en el panel de Railway los reemplaza a todos. Deje ese
-campo vacío (o con `python -m scripts.arrancar_api`) y compruébelo en `/health/detalle` → `arranque`: debe
-decir `{"lanzador": "scripts.arrancar_api", "workers": 1}`. `null` significa que el proceso arrancó con otro
-comando. Railpack no instala `postgresql-client`: el respaldo programado (HU-29) necesita la imagen del
+**Nota sobre Railpack.** Producción construye con el Dockerfile (*Builder* Dockerfile en el panel, observado el
+29–30/11/2026), así que usa su `CMD` y el *Custom Start Command* del panel, ambos `python -m scripts.arrancar_api`.
+Hasta el 15/11/2026 el panel decía Railpack, aunque Railway aplicaba `railway.json` (ver
+`docs/operacion/HU-55_despliegue_railway.md`). Si el builder volviera a Railpack, este tomaría el comando de
+arranque, en este orden, de la variable `RAILPACK_START_CMD`, de `railpack.json` y del `Procfile`; un *Custom
+Start Command* escrito en el panel los reemplaza a todos. Compruebe el comando en `/health/detalle` → `arranque`:
+debe decir `{"lanzador": "scripts.arrancar_api", "workers": 1}`. `null` significa que el proceso arrancó con
+otro comando. Railpack no instala `postgresql-client`: el respaldo programado (HU-29) necesita la imagen del
 Dockerfile.
 
 **Apagado ordenado (N1).** En cada redespliegue Railway envía SIGTERM a la versión anterior y, pasado el

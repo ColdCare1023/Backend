@@ -1,0 +1,70 @@
+"""HU-55 esc. 4: la documentación entregable del despliegue no se contradice.
+
+En producción (panel de Railway observado el 29 y 30/11/2026) el servicio
+construye con `infra-local/backend/Dockerfile` y corre `alembic upgrade head`
+como pre-deploy: lo mismo que fija `railway.json`. Estas pruebas evitan que
+vuelva a aparecer la versión anterior («producción construye con Railpack y
+no aplica railway.json») y que la guía y `railway.json` se separen."""
+
+import json
+import re
+from pathlib import Path
+
+RAIZ = Path(__file__).resolve().parents[2]
+GUIA = RAIZ / "docs" / "operacion" / "HU-55_despliegue_railway.md"
+ENTREGABLES = [
+    RAIZ / "README.md",
+    GUIA,
+    RAIZ / "infra-local" / "backend" / "Dockerfile",
+    RAIZ / "scripts" / "arrancar_api.py",
+    RAIZ / "tests" / "unit" / "test_hu55_arranque.py",
+]
+AFIRMACIONES_OBSOLETAS = [
+    r"producción\s+(se\s+)?construye\s+con\s+Railpack",
+    r"tampoco\s+(se\s+)?aplic\w*\s+`?railway\.json",
+]
+
+
+def _seccion(texto: str, titulo: str) -> str:
+    inicio = texto.index(titulo)
+    siguiente = texto.find("\n## ", inicio + len(titulo))
+    return texto[inicio : siguiente if siguiente != -1 else len(texto)]
+
+
+def test_ningun_entregable_dice_que_produccion_construye_con_railpack():
+    contradicciones = [
+        f"{ruta.relative_to(RAIZ)}: {patron}"
+        for ruta in ENTREGABLES
+        for patron in AFIRMACIONES_OBSOLETAS
+        if re.search(patron, " ".join(ruta.read_text(encoding="utf-8").split()), re.IGNORECASE)
+    ]
+    assert contradicciones == []
+
+
+def test_la_tabla_del_panel_de_la_guia_coincide_con_railway_json():
+    config = json.loads((RAIZ / "railway.json").read_text(encoding="utf-8"))
+    build, deploy = config["build"], config["deploy"]
+    assert build["builder"] == "DOCKERFILE"
+    panel = _seccion(GUIA.read_text(encoding="utf-8"), "## Configuración del panel")
+    filas = {
+        "Builder": "Dockerfile",
+        "Dockerfile Path": f"`{build['dockerfilePath']}`",
+        "Pre-deploy Command": f"`{deploy['preDeployCommand'][0]}`",
+        "Custom Start Command": f"`{deploy['startCommand']}`",
+        "Healthcheck Path / Timeout": f"`{deploy['healthcheckPath']}` / {deploy['healthcheckTimeout']} s",
+        "Restart Policy": f"On Failure, {deploy['restartPolicyMaxRetries']} reintentos",
+        "Replicas": str(deploy["numReplicas"]),
+    }
+    for campo, valor in filas.items():
+        assert re.search(rf"\|[^|\n]*{re.escape(campo)}[^|\n]*\|\s*{re.escape(valor)}\s*\|", panel), campo
+    assert deploy["restartPolicyType"] == "ON_FAILURE"
+    assert deploy["sleepApplication"] is False and "Serverless | desactivado" in panel
+
+
+def test_la_guia_recomienda_las_variables_de_produccion_pendientes():
+    """Recomendaciones, no cambios aplicados: la guía dice qué falta definir."""
+    pendientes = _seccion(GUIA.read_text(encoding="utf-8"), "## Variables de producción recomendadas")
+    assert "`FORWARDED_ALLOW_IPS`" in pendientes and "`100.64.0.0/10`" in pendientes
+    assert "`RAILWAY_DEPLOYMENT_DRAINING_SECONDS`" in pendientes and "`30`" in pendientes
+    assert "`TRAZABILIDAD_V3_DESDE`" in pendientes
+    assert "sin aplicar" in pendientes
