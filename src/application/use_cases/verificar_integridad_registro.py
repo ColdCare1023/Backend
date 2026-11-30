@@ -1,3 +1,4 @@
+import json
 from collections import defaultdict
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field, replace
@@ -611,7 +612,32 @@ _CAMPOS_ENCADENADOS: dict[str, Callable[[LecturaTermica], object]] = {
     "ia_experimental": lambda lectura: bool((lectura.payload or {}).get("ia_experimental")),
     "origen": lambda lectura: lectura.origen,
     "registrado_por": lambda lectura: lectura.registrado_por,
+    # Desde la migración 0047: lo que la API de lecturas muestra desde la fila.
+    # Los eslabones anteriores no llevan estas claves, así que no se comparan
+    # (ver `_campos_discrepantes`): su verificación no cambia.
+    "estado_conectividad": lambda lectura: lectura.estado_conectividad,
+    "estado_temperatura_interna": lambda lectura: lectura.estado_temperatura_interna,
+    "estado_temperatura_ambiental": lambda lectura: lectura.estado_temperatura_ambiental,
+    "estado_humedad_ambiental": lambda lectura: lectura.estado_humedad_ambiental,
+    "mc38_status": lambda lectura: lectura.mc38_status,
+    "schema_version": lambda lectura: lectura.schema_version,
+    "received_at": lambda lectura: lectura.received_at,
+    "duracion_apertura_segundos": lambda lectura: (lectura.payload or {}).get("duracion_apertura_segundos"),
+    "door_open_streak_s": lambda lectura: (lectura.payload or {}).get("door_open_streak_s"),
+    "ia_sombra": lambda lectura: (lectura.payload or {}).get("ia_sombra"),
+    # La clasificación que quedó en la fila (la que se muestra), no la del
+    # modelo legado que llevan las claves sin sufijo.
+    "origen_clasificacion_lectura": lambda lectura: lectura.origen_clasificacion,
+    "estado_inferencia_lectura": lambda lectura: lectura.estado_inferencia,
+    "motivo_no_inferencia_lectura": lambda lectura: lectura.motivo_no_inferencia,
+    # HU-47: la evidencia de la inferencia que muestra /api/ia/inferencia/{id}.
+    "probabilidades_ia": lambda lectura: lectura.probabilidades_ia,
+    "vector_features_ia": lambda lectura: lectura.vector_features_ia,
+    "inferido_en": lambda lectura: lectura.inferido_en,
+    "puntuacion_calibrada": lambda lectura: (lectura.payload or {}).get("puntuacion_calibrada"),
 }
+# Encadenados como texto ISO 8601 (timestamp_canonico): se comparan como instantes.
+_CAMPOS_HORA = frozenset({"received_at", "inferido_en"})
 
 
 def _normalizar(valor: object) -> tuple[str, object] | None:
@@ -626,13 +652,111 @@ def _normalizar(valor: object) -> tuple[str, object] | None:
         return ("num", float(valor))
     if isinstance(valor, Enum):
         return ("txt", str(valor.value))
+    if isinstance(valor, datetime):
+        return ("hora", _a_utc(valor))
+    if isinstance(valor, dict):
+        # Evidencia anidada (ia_sombra): independiente del orden de las claves.
+        return ("json", json.dumps(valor, sort_keys=True, default=str))
     return ("txt", str(valor))
+
+
+def _hora_encadenada(valor: object) -> object:
+    """Instante encadenado como texto ISO 8601; si no se interpreta, se compara
+    tal cual (y difiere de la hora de la fila)."""
+    if isinstance(valor, str):
+        try:
+            return datetime.fromisoformat(valor)
+        except ValueError:
+            return valor
+    return valor
 
 
 def _base_de_arranque(timestamp: datetime, uptime_ms: int) -> datetime:
     """Hora real del instante 0 del arranque, la misma cuenta que
     `reanclar_no_sincronizadas`: timestamp - uptime_ms."""
     return _a_utc(timestamp) - timedelta(milliseconds=uptime_ms)
+
+
+@dataclass(frozen=True, slots=True)
+class _Arranques:
+    """Lo que hace falta para juzgar `timestamp_estimado` en un periodo.
+
+    - bases: bases (timestamp - uptime_ms) de las lecturas `synced` de cada arranque.
+    - anclados: arranques con una lectura `synced` con uptime_ms cuyo eslabón está en
+      la cadena leída ANTES que las filas. La ingesta reancla en la misma
+      transacción que persiste cada lectura del arranque (main.py, HU-06), así
+      que con ese ancla confirmado toda `unsynced` con uptime_ms ya visible
+      tiene su hora estimada."""
+
+    bases: dict[int, set[datetime]] = field(default_factory=dict)
+    anclados: frozenset[int] = frozenset()
+
+
+def _null_ilegitimo(registro: RegistroTrazabilidad, arranques: _Arranques) -> bool:
+    """HU-37 esc. 2: `timestamp_estimado` puesto a NULL en una lectura reanclada.
+    Se juzga con lo encadenado (time_quality, uptime_ms, boot_id) y solo en los
+    eslabones que encadenan uptime_ms (f606eb5): los anteriores conservan su
+    verificación."""
+    payload = registro.payload or {}
+    return (
+        payload.get("time_quality") == "unsynced"
+        and payload.get("uptime_ms") is not None
+        and payload.get("boot_id") in arranques.anclados
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class _HoraReconstruida:
+    eslabon: RegistroTrazabilidad
+    hora: datetime
+    # Bases encadenadas (timestamp - uptime_ms) de las `synced` del arranque.
+    bases: frozenset[datetime]
+
+
+def _horas_reconstruidas_encadenadas(cadena: list[RegistroTrazabilidad]) -> list[_HoraReconstruida]:
+    """Hora reconstruida de cada `unsynced` encadenada, calculada SOLO con la
+    cadena, para verificar el periodo de esa hora aunque la fila ya no aparezca
+    en él (timestamp_estimado a NULL o desplazado).
+
+    Repite `reanclar_no_sincronizadas` en el orden de la cadena: la ingesta
+    reancla en la misma transacción que encadena cada lectura del arranque
+    (main.py, HU-06), con la `synced` de menor seq_no presente en ese momento.
+    Solo eslabones que encadenan uptime_ms (f606eb5); un arranque con alguna
+    `synced` sin esa clave se omite: su ancla no se puede calcular de la cadena."""
+    anclas: dict[int, tuple[int, datetime]] = {}
+    bases: dict[int, set[datetime]] = defaultdict(set)
+    pendientes: dict[int, list[RegistroTrazabilidad]] = defaultdict(list)
+    inciertos: set[int] = set()
+    esperadas: dict[int, list[tuple[RegistroTrazabilidad, datetime]]] = defaultdict(list)
+    for registro in cadena:
+        if registro.tipo_evento != EVENTO_LECTURA_TERMICA:
+            continue
+        payload = registro.payload or {}
+        boot_id, seq_no = payload.get("boot_id"), payload.get("seq_no")
+        if boot_id is None or seq_no is None or payload.get("origen", ORIGEN_DISPOSITIVO) != ORIGEN_DISPOSITIVO:
+            continue
+        uptime_ms = payload.get("uptime_ms")
+        if payload.get("time_quality") == "synced":
+            if "uptime_ms" not in payload:
+                inciertos.add(boot_id)
+            elif uptime_ms is not None:
+                base = _base_de_arranque(registro.timestamp, int(uptime_ms))
+                bases[boot_id].add(base)
+                if boot_id not in anclas or seq_no < anclas[boot_id][0]:
+                    anclas[boot_id] = (seq_no, base)
+        elif payload.get("time_quality") == "unsynced" and uptime_ms is not None:
+            pendientes[boot_id].append(registro)
+        if boot_id in anclas:
+            base = anclas[boot_id][1]
+            for pendiente in pendientes.pop(boot_id, []):
+                hora = base + timedelta(milliseconds=int((pendiente.payload or {})["uptime_ms"]))
+                esperadas[boot_id].append((pendiente, hora))
+    return [
+        _HoraReconstruida(eslabon=eslabon, hora=hora, bases=frozenset(bases[boot_id]))
+        for boot_id, lista in esperadas.items()
+        if boot_id not in inciertos
+        for eslabon, hora in lista
+    ]
 
 
 def _reanclaje_ilegitimo(lectura: LecturaTermica, bases: dict[int, set[datetime]]) -> bool:
@@ -651,7 +775,7 @@ def _reanclaje_ilegitimo(lectura: LecturaTermica, bases: dict[int, set[datetime]
 
 
 def _campos_discrepantes(
-    registro: RegistroTrazabilidad, lectura: LecturaTermica, bases: dict[int, set[datetime]]
+    registro: RegistroTrazabilidad, lectura: LecturaTermica, arranques: _Arranques
 ) -> tuple[str, ...]:
     """Campos encadenados en que la fila difiere del eslabón. Solo se comparan
     los que el payload contiene: los eslabones antiguos no llevan todos."""
@@ -659,11 +783,16 @@ def _campos_discrepantes(
     distintos = [
         campo
         for campo, de_la_fila in _CAMPOS_ENCADENADOS.items()
-        if campo in payload and _normalizar(payload[campo]) != _normalizar(de_la_fila(lectura))
+        if campo in payload
+        and _normalizar(_hora_encadenada(payload[campo]) if campo in _CAMPOS_HORA else payload[campo])
+        != _normalizar(de_la_fila(lectura))
     ]
     if _a_utc(lectura.timestamp) != _a_utc(registro.timestamp):
         distintos.append("timestamp")
-    if _reanclaje_ilegitimo(lectura, bases):
+    if lectura.timestamp_estimado is None:
+        if _null_ilegitimo(registro, arranques):
+            distintos.append("timestamp_estimado")
+    elif _reanclaje_ilegitimo(lectura, arranques.bases):
         distintos.append("timestamp_estimado")
     return tuple(sorted(distintos))
 
@@ -776,9 +905,25 @@ class VerificarIntegridadPorDispositivoYPeriodoUseCase:
         def en_periodo(registro: RegistroTrazabilidad) -> bool:
             return desde <= _a_utc(registro.timestamp) <= hasta
 
+        # HU-37 esc. 2: lecturas que la cadena ubica en el periodo por su hora
+        # reconstruida, con el eslabón fuera de él (hora de recepción) y sin
+        # fila entre las del periodo: su `timestamp_estimado` se borró o se movió.
+        claves_filas = {_clave_lectura(lectura) for lectura in lecturas}
+        desaparecidas = (
+            [
+                reconstruida
+                for reconstruida in _horas_reconstruidas_encadenadas(cadena)
+                if desde <= _a_utc(reconstruida.hora) <= hasta
+                and not en_periodo(reconstruida.eslabon)
+                and _clave_eslabon(reconstruida.eslabon) not in claves_filas
+            ]
+            if self._lectura_repository is not None
+            else []
+        )
+
         corte = corte_v3_trazabilidad()
         indices_en_rango = [i for i, r in enumerate(cadena) if en_periodo(r)]
-        if not indices_en_rango and not lecturas:
+        if not indices_en_rango and not lecturas and not desaparecidas:
             return ResultadoVerificacionSegmento(
                 device_id=device_id,
                 desde=desde,
@@ -799,7 +944,7 @@ class VerificarIntegridadPorDispositivoYPeriodoUseCase:
         filas_por_clave: dict[tuple, list[LecturaTermica]] = defaultdict(list)
         for lectura in lecturas:
             filas_por_clave[_clave_lectura(lectura)].append(lectura)
-        bases = await self._bases_de_arranque(device_id, lecturas, cadena)
+        arranques = await self._bases_de_arranque(device_id, lecturas, cadena)
 
         # Ancla: el hash del registro INMEDIATAMENTE ANTERIOR al segmento
         # dentro de esta misma cadena (o génesis si el segmento empieza en el
@@ -864,7 +1009,7 @@ class VerificarIntegridadPorDispositivoYPeriodoUseCase:
                     discrepancia = TipoDiscrepancia.LECTURA_AUSENTE
                 else:
                     lectura_id = lectura.id
-                    campos = _campos_discrepantes(registro, lectura, bases)
+                    campos = _campos_discrepantes(registro, lectura, arranques)
                     discrepancia = TipoDiscrepancia.LECTURA_DIFIERE_DE_CADENA if campos else None
                 # Un enlace roto o un sello alterado ya explican el registro;
                 # si no, la diferencia con la fila basta para darlo por
@@ -913,7 +1058,7 @@ class VerificarIntegridadPorDispositivoYPeriodoUseCase:
             if eslabon is not None:
                 # Su eslabón tiene la hora fuera del periodo: o la fila se
                 # movió hacia dentro (difiere), o entró por su hora reanclada.
-                campos = _campos_discrepantes(eslabon, lectura, bases)
+                campos = _campos_discrepantes(eslabon, lectura, arranques)
                 if not campos:
                     continue
                 corruptos, no_verificables = self._marcar_eslabon_discrepante(
@@ -939,6 +1084,10 @@ class VerificarIntegridadPorDispositivoYPeriodoUseCase:
                         origen_id=ORIGEN_ID_LECTURA,
                     )
                 )
+        for reconstruida in desaparecidas:
+            corruptos, no_verificables = await self._contrastar_hora_reconstruida(
+                device_id, reconstruida, registros_dispositivo, en_resultado, corruptos, no_verificables
+            )
 
         primer_inconsistente = min(
             (
@@ -977,25 +1126,32 @@ class VerificarIntegridadPorDispositivoYPeriodoUseCase:
 
     async def _bases_de_arranque(
         self, device_id: str, lecturas: list[LecturaTermica], cadena: list[RegistroTrazabilidad]
-    ) -> dict[int, set[datetime]]:
+    ) -> _Arranques:
         """Bases (timestamp - uptime_ms) de las lecturas `synced` de cada
-        arranque con alguna fila reanclada en el periodo. El ancla puede tener
-        su hora fuera del periodo, por eso se consulta aparte.
+        arranque con alguna fila reanclada en el periodo, o `unsynced` con
+        uptime_ms sin reanclar (para juzgar un NULL). El ancla puede tener su
+        hora fuera del periodo, por eso se consulta aparte.
 
         La fila del ancla fuera del periodo no se contrasta con su eslabón:
         alterar su uptime_ms fabricaba una base a medida. La base sale por eso
         del eslabón (hora y uptime_ms encadenados). Solo los eslabones
         anteriores a encadenar uptime_ms, y los confirmados después de leer
-        la cadena, dejan la base a la fila."""
+        la cadena, dejan la base a la fila. Estos últimos no cuentan como
+        `anclados`: su reanclaje pudo confirmarse después de leer las filas."""
         arranques = {
             lectura.boot_id
             for lectura in lecturas
-            if lectura.timestamp_estimado is not None and lectura.boot_id is not None
+            if lectura.boot_id is not None
+            and (
+                lectura.timestamp_estimado is not None
+                or (lectura.time_quality == "unsynced" and lectura.uptime_ms is not None)
+            )
         }
         if not arranques or self._lectura_repository is None:
-            return {}
+            return _Arranques()
         eslabones = {_clave_eslabon(r): r for r in cadena if r.tipo_evento == EVENTO_LECTURA_TERMICA}
         bases: dict[int, set[datetime]] = defaultdict(set)
+        anclados: set[int] = set()
         sin_eslabon: list[LecturaTermica] = []
         for sincronizada in await self._lectura_repository.listar_sincronizadas_con_uptime(device_id, arranques):
             if sincronizada.boot_id is None or sincronizada.uptime_ms is None:
@@ -1004,7 +1160,10 @@ class VerificarIntegridadPorDispositivoYPeriodoUseCase:
             payload = (eslabon.payload or {}) if eslabon is not None else {}
             if eslabon is None:
                 sin_eslabon.append(sincronizada)
-            elif "uptime_ms" not in payload:
+                continue
+            if payload.get("time_quality") == "synced" and payload.get("uptime_ms", sincronizada.uptime_ms) is not None:
+                anclados.add(sincronizada.boot_id)
+            if "uptime_ms" not in payload:
                 bases[sincronizada.boot_id].add(_base_de_arranque(sincronizada.timestamp, sincronizada.uptime_ms))
             elif payload["uptime_ms"] is not None and payload.get("time_quality") == "synced":
                 bases[sincronizada.boot_id].add(_base_de_arranque(eslabon.timestamp, int(payload["uptime_ms"])))
@@ -1015,7 +1174,39 @@ class VerificarIntegridadPorDispositivoYPeriodoUseCase:
                     bases[sincronizada.boot_id].add(
                         _base_de_arranque(sincronizada.timestamp, sincronizada.uptime_ms)
                     )
-        return bases
+        return _Arranques(bases=dict(bases), anclados=frozenset(anclados))
+
+    async def _contrastar_hora_reconstruida(
+        self,
+        device_id: str,
+        reconstruida: _HoraReconstruida,
+        registros: list[EstadoRegistroSegmento],
+        en_resultado: dict[UUID, int],
+        corruptos: int,
+        no_verificables: int,
+    ) -> tuple[int, int]:
+        """La fila de una lectura que la cadena ubica en el periodo por su hora
+        reconstruida y que no apareció en él: se busca por su identidad y se
+        contrasta con su eslabón (NULL o una base distinta de las encadenadas
+        del arranque es `timestamp_estimado` alterado)."""
+        assert self._lectura_repository is not None
+        eslabon = reconstruida.eslabon
+        payload = eslabon.payload or {}
+        boot_id = payload["boot_id"]
+        fila = await self._lectura_repository.obtener_por_device_boot_seq(device_id, boot_id, payload["seq_no"])
+        if fila is None:
+            return self._marcar_eslabon_discrepante(
+                registros, en_resultado, eslabon, None, (), corruptos, no_verificables,
+                tipo=TipoDiscrepancia.LECTURA_AUSENTE,
+            )
+        arranque = _Arranques(bases={boot_id: set(reconstruida.bases)}, anclados=frozenset({boot_id}))
+        campos = _campos_discrepantes(eslabon, fila, arranque)
+        if not campos:
+            # Reanclada con otra base encadenada del arranque: está en su sitio.
+            return corruptos, no_verificables
+        return self._marcar_eslabon_discrepante(
+            registros, en_resultado, eslabon, fila, campos, corruptos, no_verificables
+        )
 
     async def _claves_posteriores_al_corte(
         self, device_id: str, cadena: list[RegistroTrazabilidad]
@@ -1040,10 +1231,11 @@ class VerificarIntegridadPorDispositivoYPeriodoUseCase:
         registros: list[EstadoRegistroSegmento],
         en_resultado: dict[UUID, int],
         eslabon: RegistroTrazabilidad,
-        lectura: LecturaTermica,
+        lectura: LecturaTermica | None,
         campos: tuple[str, ...],
         corruptos: int,
         no_verificables: int,
+        tipo: TipoDiscrepancia = TipoDiscrepancia.LECTURA_DIFIERE_DE_CADENA,
     ) -> tuple[int, int]:
         """Eslabón con hora fuera del periodo cuya fila aparece en él con otros
         valores: se señala sobre el propio eslabón (una sola entrada por ID),
@@ -1055,9 +1247,9 @@ class VerificarIntegridadPorDispositivoYPeriodoUseCase:
             device_id=eslabon.device_id,
             integro=False,
             estado=EstadoRegistro.CORRUPTO,
-            tipo_discrepancia=TipoDiscrepancia.LECTURA_DIFIERE_DE_CADENA,
+            tipo_discrepancia=tipo,
             chain_seq=eslabon.chain_seq,
-            lectura_id=lectura.id,
+            lectura_id=lectura.id if lectura is not None else None,
             campos_discrepantes=campos,
         )
         indice = en_resultado.get(eslabon.id)
@@ -1068,7 +1260,7 @@ class VerificarIntegridadPorDispositivoYPeriodoUseCase:
         previo = registros[indice]
         if previo.estado == EstadoRegistro.CORRUPTO:
             # Un enlace roto o un sello alterado ya lo explican.
-            registros[indice] = replace(previo, lectura_id=lectura.id, campos_discrepantes=campos)
+            registros[indice] = replace(previo, lectura_id=marcado.lectura_id, campos_discrepantes=campos)
             return corruptos, no_verificables
         registros[indice] = marcado
         return corruptos + 1, no_verificables - (previo.estado == EstadoRegistro.NO_VERIFICABLE)

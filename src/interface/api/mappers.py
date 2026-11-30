@@ -129,6 +129,10 @@ def lectura_to_response(lectura: LecturaTermica) -> LecturaResponse:
         sin_hora=lectura_sin_hora(lectura),
         origen_hora=origen_hora(lectura),
         recibida_en=lectura.received_at,
+        estado_temperatura_interna=lectura.estado_temperatura_interna,
+        estado_temperatura_ambiental=lectura.estado_temperatura_ambiental,
+        estado_humedad_ambiental=lectura.estado_humedad_ambiental,
+        mc38_status=lectura.mc38_status,
         estado_sensores={
             "temperatura_interna": _estado_sensor(lectura.temperatura_interna, -55.0, 125.0),
             "temperatura_ambiental": _estado_sensor(lectura.temperatura_ambiental, -40.0, 125.0),

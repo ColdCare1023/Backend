@@ -208,7 +208,8 @@ async def _publicar_ack_lectura(
 
 def _payload_en_conflicto(existente, nueva) -> bool:
     """True si dos lecturas con la misma identidad traen valores distintos
-    (HU-11 esc. 3 / HU-22 esc. 4): sensores, puerta y duración de la apertura.
+    (HU-11 esc. 3 / HU-22 esc. 4): sensores, puerta, duración de la apertura y
+    estados por sensor.
     `captured_at` queda fuera a propósito: el firmware lo vuelve a serializar
     al reintentar (docs/evidencias/HU-11_evidencia.md), y un reintento con
     boot_id+seq_no iguales es un duplicado, no un conflicto."""
@@ -221,13 +222,28 @@ def _payload_en_conflicto(existente, nueva) -> bool:
         valor = (lectura.payload or {}).get("duracion_apertura_segundos")
         return int(valor) if isinstance(valor, (int, float)) and not isinstance(valor, bool) else None
 
+    def estado_distinto(campo: str) -> bool:
+        # HU-22 esc. 1/4: los estados por sensor se guardan (0047). Solo cuentan
+        # si ambos lados los declaran: el firmware anterior no los envía.
+        a, b = getattr(existente, campo, None), getattr(nueva, campo, None)
+        return a is not None and b is not None and a != b
+
     return (
         distinto(existente.temperatura_interna, nueva.temperatura_interna)
         or distinto(existente.temperatura_ambiental, nueva.temperatura_ambiental)
         or distinto(existente.humedad_ambiental, nueva.humedad_ambiental)
         or existente.apertura_refrigerador != nueva.apertura_refrigerador
         or duracion_puerta(existente) != duracion_puerta(nueva)
+        or any(estado_distinto(campo) for campo in _ESTADOS_DE_SENSOR)
     )
+
+
+_ESTADOS_DE_SENSOR = (
+    "estado_temperatura_interna",
+    "estado_temperatura_ambiental",
+    "estado_humedad_ambiental",
+    "mc38_status",
+)
 
 
 # Última expulsión por dispositivo: se expulsa una vez por ventana, no con cada
@@ -1185,6 +1201,12 @@ async def _procesar_lectura_mqtt(
             seq_no=payload.seq_no,
             time_quality=payload.time_quality,
             uptime_ms=payload.uptime_ms,
+            # HU-22 esc. 1: estados de calidad por sensor (en v1, traducidos
+            # por contrato_v1.a_lectura_interna).
+            estado_temperatura_interna=payload.estado_temperatura_interna,
+            estado_temperatura_ambiental=payload.estado_temperatura_ambiental,
+            estado_humedad_ambiental=payload.estado_humedad_ambiental,
+            mc38_status=payload.mc38_status,
             payload=evidencia_edge(
                 firmware_version=payload.firmware_version,
                 duracion_apertura_segundos=payload.duracion_apertura_segundos,

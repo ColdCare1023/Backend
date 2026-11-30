@@ -276,6 +276,15 @@ class LecturaResponse(BaseModel):
     # Es solo evidencia rotulada: no cambia `riesgo_efectivo` ni abre alertas.
     ia_sombra: IaSombraResponse | None = None
     estado_sensores: dict[str, str] | None = None
+    # HU-22 esc. 1: estados de calidad por sensor declarados por el nodo y
+    # persistidos (aditivos; None en lecturas anteriores a la migración 0047,
+    # manuales o de firmware que no los envía). `estado_sensores` (arriba) es
+    # la plausibilidad del valor calculada por el backend, no lo declarado.
+    # `str` y no Literal: una fila alterada no debe tumbar todo el listado.
+    estado_temperatura_interna: str | None = Field(default=None, description="ok | sensor_error | fuera_de_rango")
+    estado_temperatura_ambiental: str | None = Field(default=None, description="ok | sensor_error | fuera_de_rango")
+    estado_humedad_ambiental: str | None = Field(default=None, description="ok | sensor_error | fuera_de_rango")
+    mc38_status: str | None = Field(default=None, description="ok | not_installed")
     # HU-05: identidad lógica declarada por el firmware (None en payloads
     # de dispositivos aún no actualizados) y versión del contrato de payload.
     reading_id: str | None = None
@@ -579,6 +588,8 @@ class DispositivoResponse(BaseModel):
     fecha_instalacion: date | None = None
     instalado_por: UUID | None = None
     observaciones_instalacion: str | None = None
+    # HU-51 esc. 2: quién instaló físicamente el sensor (None si no consta).
+    responsable_instalacion: str | None = None
     # HU-52: responsable registrado (destinatario del correo de excursión).
     responsable_nombre: str | None = None
     responsable_email: str | None = None
@@ -752,6 +763,10 @@ class InstalacionDispositivoRequest(_PeticionEstricta):
     ubicacion: str | None = Field(default=None, max_length=200)
     fecha_instalacion: date | None = None
     observaciones: str | None = Field(default=None, max_length=2000)
+    # HU-51 esc. 2: responsable físico de la instalación (texto libre, puede
+    # no tener cuenta). Opcional: si falta, se conserva el valor previo y
+    # `instalado_por` sigue siendo el usuario autenticado.
+    responsable_instalacion: str | None = Field(default=None, max_length=120)
 
 
 class ResponsableDispositivoRequest(_PeticionEstricta):

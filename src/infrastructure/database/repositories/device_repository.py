@@ -36,6 +36,7 @@ def _to_dict(model: DeviceModel) -> dict:
         "fecha_instalacion": model.fecha_instalacion,
         "instalado_por": model.instalado_por,
         "observaciones_instalacion": model.observaciones_instalacion,
+        "responsable_instalacion": model.responsable_instalacion,
         "responsable_nombre": model.responsable_nombre,
         "responsable_email": model.responsable_email,
         "responsable_telefono": model.responsable_telefono,
@@ -252,6 +253,7 @@ class SQLAlchemyDeviceRepository(IDeviceRepository):
         fecha_instalacion: date | None,
         instalado_por: UUID | None,
         observaciones: str | None,
+        responsable_instalacion: str | None = None,
     ) -> dict:
         model = await self._session.get(DeviceModel, device_id)
         if model is None:
@@ -260,6 +262,7 @@ class SQLAlchemyDeviceRepository(IDeviceRepository):
         model.fecha_instalacion = fecha_instalacion
         model.instalado_por = instalado_por
         model.observaciones_instalacion = observaciones
+        model.responsable_instalacion = responsable_instalacion
         await self._session.flush()
         return _to_dict(model)
 
