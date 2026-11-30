@@ -14,6 +14,7 @@ su metadata externa, como hoy en producción: el hash de la versión activa no
 es el suyo y aplicárselo lo rechazaría sin motivo.
 """
 
+import asyncio
 import logging
 from collections.abc import Callable
 
@@ -156,3 +157,19 @@ async def aplicar_desde_registro(settings, repositorio, activa: VersionModeloIA 
     if version is not None:
         registrada = await repositorio.obtener_por_version(version)
     aplicar_version_activa(settings, activa, registrada)
+    # CPU y disco: en un hilo, para no bloquear el bucle de eventos.
+    await asyncio.to_thread(precargar, settings)
+
+
+def precargar(settings) -> None:
+    """Verifica y deserializa YA lo que el estado recién aplicado permite
+    cargar (al arrancar y tras registrar, activar o desactivar). Aplicar un
+    estado vacía el modelo para reverificarlo; sin esto la primera lectura
+    lo deserializaba dentro de IA_INFERENCIA_TIMEOUT_S y podía quedar
+    `fallida`. Nunca lanza: un rechazo queda recordado por cada servicio
+    (y en su log), como si lo hubiera encontrado esa lectura."""
+    if settings.ia_legado_modo != "desactivado":
+        get_random_forest_service().modelo_disponible  # noqa: B018 (carga perezosa)
+    preventivo = servicio_preventivo(settings)
+    if preventivo.habilitado:
+        preventivo.disponible  # noqa: B018 (carga perezosa)

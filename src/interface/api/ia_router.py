@@ -276,6 +276,11 @@ async def registrar_version_modelo(
     )
     if not body.activar:
         await session.commit()
+        # HU-46 esc. 3: registrar la versión que declara el artefacto legado
+        # basta para que vuelva a verificarse (contra este hash) y a cargarse,
+        # sin reiniciar ni activar. Otra versión no cambia lo cargado.
+        if body.version == get_random_forest_service().version_declarada():
+            await gobierno.aplicar_desde_registro(settings, SQLAlchemyModeloIARepository(session))
         return _version_a_response(registrada)
 
     ip_origen = request.client.host if request.client else None
