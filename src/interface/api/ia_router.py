@@ -491,9 +491,6 @@ async def consultar_inferencia_lectura(
         resultado = await use_case.execute(lectura_id)
     except RecursoNoEncontradoError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
-    if resultado["feature_schema_version"] is None and resultado["modelo_version"] is not None:
-        metadata = get_random_forest_service().metadata or {}
-        resultado["feature_schema_version"] = metadata.get("feature_schema_version")
     return InferenciaLecturaResponse(**resultado)
 
 

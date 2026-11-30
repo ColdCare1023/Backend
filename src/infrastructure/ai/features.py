@@ -13,6 +13,12 @@ FEATURE_NAMES: tuple[str, ...] = (
     "estado_conectividad_online",
 )
 
+# HU-18 esc. 4: versión del esquema de características del modelo legado. El
+# servicio rechaza un artefacto cuyo `feature_names` no sea FEATURE_NAMES, así
+# que el esquema lo fija este código y no la metadata del archivo (que no lo
+# declara). Cambiar FEATURE_NAMES obliga a cambiar este identificador.
+ESQUEMA_FEATURES_LEGADO = "legado_termico_v1"
+
 
 @dataclass(frozen=True, slots=True)
 class FeaturesRiesgoTermico:

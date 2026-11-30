@@ -1045,10 +1045,19 @@ class InferenciaLecturaResponse(BaseModel):
     riesgo_efectivo: NivelRiesgo | None = None
     # HU-34 esc. 4: ver LecturaResponse.estado_riesgo.
     estado_riesgo: str | None = None
-    # HU-18 esc. 4: contexto de la inferencia.
+    # HU-18 esc. 4: contexto de la inferencia. `modelo_tipo`: «legado» o
+    # «preventivo» (None sin inferencia). `horizonte_declaracion`:
+    # «con_horizonte» (H en `horizonte_min`), «sin_horizonte» (el legado
+    # clasifica el instante, no predice a H minutos) o «no_consta».
     horizonte_min: int | None = None
+    horizonte_declaracion: Literal["con_horizonte", "sin_horizonte", "no_consta"] | None = None
     feature_schema_version: str | None = None
     politica_operativa: str | None = None
+    modelo_tipo: Literal["legado", "preventivo"] | None = None
+    # HU-18 esc. 4: clase producida por el modelo, solo normal o
+    # riesgo_preventivo; None si la clase final la decidió la regla (p. ej.
+    # excursion_critica) o no hubo inferencia.
+    clase_modelo: Literal["normal", "riesgo_preventivo"] | None = None
     # HU-20: la clase la produjo el modelo legado (datos sintéticos).
     ia_experimental: bool = False
     # HU-18 esc. 4: predicción del modelo preventivo para esta lectura, si
