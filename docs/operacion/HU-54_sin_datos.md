@@ -64,3 +64,22 @@ incidente por nodo, y tampoco hay un aviso por correo de «ingesta caída». Hoy
 ese estado solo se ve en `/health/detalle` y en el log. El tablero (estado
 operativo calculado) sigue mostrando SIN_DATOS a los nodos sin lecturas
 recientes, porque solo informa y no avisa a nadie.
+
+## Hora de detección (D7)
+
+`abierto_en` (en la API y el SSE, `detectado_en`) es por contrato **último
+reporte + umbral**. Lo usan el tablero, el reporte HU-38 y la recuperación de
+avisos, así que no cambia. Por eso siempre marcaba 30 s y no reflejaba el
+retardo real de detección. Desde la migración 0045, cada SIN_DATOS registra además
+estos campos aditivos (en la API de incidentes, en el evento SSE y en la
+auditoría `SIN_DATOS_DETECTADO`):
+
+| Campo | Qué es |
+|---|---|
+| `detectado_real_en` | Hora UTC en que el vigilante lo detectó (umbral + espera hasta la pasada + tiempo sin ingesta) |
+| `ausencia_estimada_desde` | Inicio estimado de la ausencia: último reporte + intervalo del nodo (la primera lectura que no llegó) |
+
+La auditoría añade `silencio_al_detectar_s` (silencio real) y
+`silencio_escuchado_s` (la parte con la ingesta conectada). El MTTD se mide
+como `detectado_real_en − ausencia_estimada_desde`. Los incidentes anteriores a
+la migración tienen ambos campos en `null`.

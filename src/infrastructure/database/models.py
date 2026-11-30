@@ -721,6 +721,11 @@ class IncidenteOperativoModel(Base):
     notificacion_intentos: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
     # HU-44: lectura que disparó una excursión no verificada (temperatura, hora).
     detalle: Mapped[dict | None] = mapped_column(JSONVariant, nullable=True)
+    # HU-54 (D7): `abierto_en` es «último reporte + umbral» por contrato; estas
+    # dos dicen cuándo lo detectó de verdad el backend y desde cuándo se estima
+    # que falta el dato (último reporte + intervalo). Solo SIN_DATOS (migración 0045).
+    detectado_real_en: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    ausencia_estimada_desde: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = _created_at_column()
 
 

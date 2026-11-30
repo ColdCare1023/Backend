@@ -192,6 +192,7 @@ class DespachadorNotificaciones:
                         incidente_id=incidente.id, device_id=incidente.device_id, abierto_en=incidente.abierto_en,
                         ultimo_reporte_en=incidente.ultimo_reporte_en, umbral_segundos=incidente.umbral_segundos,
                         tipo=incidente.tipo, detalle=incidente.detalle,
+                        detectado_real_en=incidente.detectado_real_en,
                     )
                 )
         self.encolar_todos(avisos)

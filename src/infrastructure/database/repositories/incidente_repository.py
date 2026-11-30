@@ -24,6 +24,8 @@ def _to_entity(model: IncidenteOperativoModel) -> IncidenteOperativo:
         notificado_en=model.notificado_en,
         notificacion_intentos=model.notificacion_intentos or 0,
         detalle=model.detalle,
+        detectado_real_en=model.detectado_real_en,
+        ausencia_estimada_desde=model.ausencia_estimada_desde,
     )
 
 
@@ -49,10 +51,12 @@ class SQLAlchemyIncidenteRepository(IIncidenteRepository):
     async def abrir(
         self, device_id: str, abierto_en: datetime, ultimo_reporte_en: datetime | None, umbral_segundos: int,
         tipo: str = TIPO_SIN_DATOS, detalle: dict | None = None,
+        detectado_real_en: datetime | None = None, ausencia_estimada_desde: datetime | None = None,
     ) -> IncidenteOperativo:
         model = IncidenteOperativoModel(
             device_id=device_id, tipo=tipo, abierto_en=abierto_en,
             ultimo_reporte_en=ultimo_reporte_en, umbral_segundos=umbral_segundos, detalle=detalle,
+            detectado_real_en=detectado_real_en, ausencia_estimada_desde=ausencia_estimada_desde,
         )
         self._session.add(model)
         await self._session.flush()

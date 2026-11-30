@@ -51,6 +51,10 @@ def _como_utc(instante: datetime | None) -> datetime | None:
     return instante if instante.tzinfo else instante.replace(tzinfo=timezone.utc)
 
 
+def _iso(instante: datetime | None) -> str | None:
+    return _como_utc(instante).isoformat() if instante is not None else None
+
+
 @dataclass(frozen=True, slots=True)
 class AvisoSinDatos:
     """Aviso pendiente de un incidente operativo recién abierto (SIN_DATOS y,
@@ -64,6 +68,9 @@ class AvisoSinDatos:
     umbral_segundos: int
     tipo: str = TIPO_SIN_DATOS
     detalle: dict | None = None
+    # HU-54 (D7): cuándo lo detectó de verdad el backend (`abierto_en` es
+    # «último reporte + umbral»). None en los incidentes de HU-44.
+    detectado_real_en: datetime | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -84,6 +91,10 @@ class CambioIncidente:
             "umbral_silencio_segundos": self.incidente.umbral_segundos,
             "recuperado_en": self.incidente.resuelto_en.isoformat() if self.incidente.resuelto_en else None,
             "detalle": self.incidente.detalle,
+            # HU-54 (D7), aditivos: `detectado_en` sigue siendo «último reporte
+            # + umbral»; estos dan la hora real y el inicio estimado del hueco.
+            "detectado_real_en": _iso(self.incidente.detectado_real_en),
+            "ausencia_estimada_desde": _iso(self.incidente.ausencia_estimada_desde),
         }
 
 
@@ -174,14 +185,25 @@ class VigilarSinDatosUseCase:
             # dé por resuelto un SIN_DATOS legítimo anterior al reinicio.
             atribuible = silencio if self._escuchado is None else min(silencio, self._escuchado(ultimo_reporte, ahora))
             if atribuible >= umbral and abierto is None:
-                cambios.append(await self._abrir(dispositivo, ultimo_reporte, umbral))
+                cambios.append(await self._abrir(dispositivo, ultimo_reporte, umbral, ahora, atribuible))
             elif silencio < umbral and abierto is not None:
                 cambios.append(await resolver_incidente(self._incidentes, self._auditoria, abierto, ultimo_reporte))
         return cambios
 
-    async def _abrir(self, dispositivo: dict, ultimo_reporte: datetime, umbral: int) -> CambioIncidente:
+    async def _abrir(
+        self, dispositivo: dict, ultimo_reporte: datetime, umbral: int, ahora: datetime, escuchado_s: float
+    ) -> CambioIncidente:
+        # `abierto_en` conserva su contrato (último reporte + umbral: lo usan el
+        # tablero, el reporte HU-38 y la recuperación de avisos). D7: la hora
+        # real de detección y el inicio estimado del hueco (la lectura que no
+        # llegó) se guardan aparte para medir la latencia de detección.
         detectado = ultimo_reporte + timedelta(seconds=umbral)
-        incidente = await self._incidentes.abrir(dispositivo["id"], detectado, ultimo_reporte, umbral)
+        intervalo = dispositivo.get("intervalo_reporte_segundos") or INTERVALO_REPORTE_POR_DEFECTO
+        ausencia_desde = ultimo_reporte + timedelta(seconds=intervalo)
+        incidente = await self._incidentes.abrir(
+            dispositivo["id"], detectado, ultimo_reporte, umbral,
+            detectado_real_en=ahora, ausencia_estimada_desde=ausencia_desde,
+        )
         latido = _como_utc(dispositivo.get("ultimo_latido_en"))
         await self._auditoria.execute(
             usuario_id=None,
@@ -192,6 +214,11 @@ class VigilarSinDatosUseCase:
                 "ultimo_reporte_en": ultimo_reporte.isoformat(),
                 "umbral_s": umbral,
                 "intervalo_s": dispositivo.get("intervalo_reporte_segundos"),
+                "detectado_real_en": ahora.isoformat(),
+                "ausencia_estimada_desde": ausencia_desde.isoformat(),
+                "silencio_al_detectar_s": round((ahora - ultimo_reporte).total_seconds(), 1),
+                # D2: la parte de ese silencio con la ingesta escuchando.
+                "silencio_escuchado_s": round(escuchado_s, 1),
                 # Un latido posterior a la última lectura: el nodo vive pero
                 # no entrega lecturas (sensor, cola o ACK), no está apagado.
                 "nodo_con_latido": bool(latido and latido > ultimo_reporte),
@@ -202,7 +229,7 @@ class VigilarSinDatosUseCase:
         self.avisos_pendientes.append(
             AvisoSinDatos(
                 incidente_id=incidente.id, device_id=dispositivo["id"], abierto_en=detectado,
-                ultimo_reporte_en=ultimo_reporte, umbral_segundos=umbral,
+                ultimo_reporte_en=ultimo_reporte, umbral_segundos=umbral, detectado_real_en=ahora,
             )
         )
         return CambioIncidente(incidente, "abierto")
