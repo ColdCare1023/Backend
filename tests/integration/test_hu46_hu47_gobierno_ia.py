@@ -201,10 +201,52 @@ def test_consultar_inferencia_de_lectura_devuelve_evidencia(client, token_tecnic
     assert cuerpo["riesgo_efectivo"] == tercera["riesgo_efectivo"]
     assert cuerpo["estado_inferencia"] == tercera["estado_inferencia"]
     assert cuerpo["ia_experimental"] is tercera["ia_experimental"]
-    if cuerpo["modelo_version"] is not None:
-        # Solo si hay un modelo Random Forest real cargado en este entorno.
-        assert cuerpo["probabilidades_por_clase"] is not None
-        assert cuerpo["vector_features"] is not None
+    # HU-47 esc. 1, sin condiciones: el artefacto legado del repositorio se
+    # carga en las pruebas (metadata externa), así que la evidencia completa
+    # tiene que estar: versión, vector de entrada, probabilidades de AMBAS
+    # clases binarias, clasificación final y hora de la inferencia.
+    assert cuerpo["estado_inferencia"] == "completada"
+    assert cuerpo["modelo_version"] == "4.0.0-binario"
+    probabilidades = cuerpo["probabilidades_por_clase"]
+    assert set(probabilidades) == {"normal", "riesgo_preventivo"}
+    assert abs(sum(probabilidades.values()) - 1.0) < 1e-6
+    assert cuerpo["vector_features"]["temperatura_interna"] == 5.0
+    assert cuerpo["clasificacion_final"] in {"normal", "riesgo_preventivo"}
+    assert cuerpo["timestamp_inferencia"] is not None
+
+
+def test_inferencia_de_una_excursion_confirmada_la_muestra_aparte_y_no_como_probabilidad(
+    client, token_tecnico, token_farmaceutico
+):
+    """HU-47 esc. 1: `excursion_critica` sale de la regla determinista 2-8 °C
+    como resultado independiente; nunca aparece como clase ni probabilidad
+    del modelo, ni se le atribuye una versión de modelo."""
+    base = datetime.now(timezone.utc).replace(second=0, microsecond=0) - timedelta(minutes=20)
+    lectura = {
+        "device_id": DEVICE_ID, "temperatura_ambiental": 21.0, "humedad_ambiental": 55.0,
+        "apertura_refrigerador": False, "estado_conectividad": "online",
+    }
+    for minutos in (5, 10):
+        client.post(
+            "/api/lecturas",
+            json={**lectura, "timestamp": (base + timedelta(minutes=minutos)).isoformat(), "temperatura_interna": 5.0},
+            headers=auth_header(token_tecnico),
+        )
+    excursion = client.post(
+        "/api/lecturas",
+        json={**lectura, "timestamp": (base + timedelta(minutes=15)).isoformat(), "temperatura_interna": 9.6},
+        headers=auth_header(token_tecnico),
+    ).json()
+
+    cuerpo = client.get(f"/api/ia/inferencia/{excursion['id']}", headers=auth_header(token_farmaceutico)).json()
+
+    assert cuerpo["excursion_confirmada"] is True
+    assert cuerpo["riesgo_efectivo"] == "excursion_critica"
+    # La regla decidió: no hay inferencia de modelo que mostrar como tal.
+    assert cuerpo["estado_inferencia"] != "completada"
+    assert cuerpo["modelo_version"] is None
+    assert cuerpo["confianza"] is None
+    assert "excursion_critica" not in (cuerpo["probabilidades_por_clase"] or {})
 
 
 def test_consultar_inferencia_de_lectura_inexistente_da_404(client, token_farmaceutico):
