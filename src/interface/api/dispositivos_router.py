@@ -30,6 +30,7 @@ from src.application.use_cases.registrar_estado_nodo import (
     construir_vista_buffer,
 )
 from src.application.use_cases.registrar_hash_encadenado import RegistrarHashEncadenadoUseCase
+from src.application.use_cases.registrar_lectura_termica import credencial_revocada
 from src.application.use_cases.retencion_compromiso import abrir_monitoreo_suspendido
 from src.application.use_cases.vigilar_sin_datos import umbral_sin_datos
 from src.domain.exceptions import DomainError, RecursoNoEncontradoError
@@ -717,6 +718,11 @@ async def rotar_credencial(
     use_case = RotarCredencialDispositivoUseCase(
         repositorio, RegistrarHashEncadenadoUseCase(SQLAlchemyTrazabilidadRepository(session))
     )
+    # HU-44 esc. 1 (decisión provisional R5): una rotación sobre una credencial
+    # revocada no reactiva la sesión revocada. Mientras el broker siga
+    # aceptando el token anterior (operación pendiente), se trata como una
+    # rotación por compromiso: retención hasta la prueba de posesión.
+    tras_revocacion = await credencial_revocada(repositorio, device_id)
     try:
         token = await use_case.execute(device_id, admin.id, body.motivo, causa=body.causa)
     except RecursoNoEncontradoError as exc:
@@ -732,7 +738,8 @@ async def rotar_credencial(
         usuario_id=admin.id,
         accion="ROTAR_CREDENCIAL_DISPOSITIVO",
         recurso=f"dispositivos/{device_id}/credenciales",
-        detalle={"motivo": body.motivo, "causa": body.causa},
+        detalle={"motivo": body.motivo, "causa": body.causa}
+        | ({"tras_revocacion": True} if tras_revocacion else {}),
         ip_origen=ip,
     )
     # HU-44: una rotación nueva cierra la retención que hubiera en curso; lo
@@ -767,7 +774,7 @@ async def rotar_credencial(
     # HU-44: si el token anterior se filtró y la consola sigue sin cambiar, el
     # broker aún lo acepta y el backend no distingue al nodo de quien lo tenga.
     # Hasta la confirmación, la ingesta retiene la telemetría sin acuse.
-    retenida = pendiente and body.causa == "compromiso"
+    retenida = pendiente and (body.causa == "compromiso" or tras_revocacion)
     if retenida:
         await repositorio.marcar_rotacion_por_compromiso(device_id)
         await AuditarAccionCriticaUseCase(
