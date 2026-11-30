@@ -20,6 +20,9 @@ Uso:
 `recomputar` es el atacante que, tras alterar un eslabón, rehace los hashes de ahí al final:
 con v1/v2 (sin clave) la cadena vuelve a ser coherente y solo un ancla externa lo delata; con v3
 exige la clave HMAC, que el atacante no tiene.
+
+`verificar` aplica las reglas D3 de la API (monotonía de versión y el corte
+TRAZABILIDAD_V3_DESDE, o --v3-desde). Un corte sin zona horaria se toma como UTC.
 """
 
 from __future__ import annotations
@@ -34,7 +37,7 @@ from datetime import datetime, timedelta, timezone
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import create_async_engine
 
-from scripts._fechas import a_datetime
+from scripts._fechas import a_datetime, a_datetime_opcional
 from src.domain.value_objects.hash_encadenado import GENESIS_HASH, hash_esperado, timestamp_canonico
 
 TRIGGERS = (
@@ -66,12 +69,22 @@ def generar_eslabones(
     return filas
 
 
-def verificar_eslabones(filas: list[dict], clave: bytes | None) -> int | None:
-    """Posición (chain_seq) del primer eslabón que no cuadra, o None si es íntegra."""
+def verificar_eslabones(filas: list[dict], clave: bytes | None, corte: datetime | None = None) -> int | None:
+    """Posición (chain_seq) del primer eslabón que no cuadra, o None si es íntegra.
+
+    D3, las mismas dos reglas que `/api/trazabilidad/verificar`: tras el primer
+    v3 de la cadena, un v1/v2 es ruptura (monotonía), y desde `corte`
+    (TRAZABILIDAD_V3_DESDE) todo eslabón debe ser v3. La referencia sigue
+    siendo la API: este script no trata los bloques de aislamiento (HU-47)."""
     previo = GENESIS_HASH
+    hay_v3 = False
     for esperada, fila in enumerate(filas, start=1):
         if fila["chain_seq"] != esperada:
             return fila["chain_seq"]  # hueco o inserción: la posición no es la que toca
+        if fila["hash_version"] >= 3:
+            hay_v3 = True
+        elif hay_v3 or (corte is not None and a_datetime(fila["timestamp"]) >= corte):
+            return fila["chain_seq"]  # degradación de versión de hash
         esperado = hash_esperado(
             fila["hash_version"], fila["chain_id"], fila["previous_hash"], fila["timestamp"], fila["payload"], clave
         )
@@ -192,7 +205,8 @@ async def _verificar(args, url: str) -> int:
         # Un error de nombre no puede pasar como «cadena íntegra».
         print(f"Cadena {args.chain_id}: NO EXISTE o está vacía (0 eslabones).")
         return 2
-    roto = verificar_eslabones(filas, clave)
+    corte = a_datetime_opcional(getattr(args, "v3_desde", ""))
+    roto = verificar_eslabones(filas, clave, corte)
     if roto is None:
         print(f"Cadena {args.chain_id}: ÍNTEGRA ({len(filas)} eslabones).")
         return 0
@@ -289,6 +303,9 @@ def main(argv: list[str] | None = None) -> int:
     p = sub.add_parser("verificar")
     p.add_argument("--chain-id", required=True)
     p.add_argument("--clave", default=os.getenv("TRAZABILIDAD_HMAC_KEY", ""))
+    p.add_argument(
+        "--v3-desde", default=os.getenv("TRAZABILIDAD_V3_DESDE", ""), help="Corte D3 (ISO 8601); vacío = sin corte"
+    )
     p = sub.add_parser("alterar")
     p.add_argument("--chain-id", required=True)
     p.add_argument("--seq", type=int, required=True)
