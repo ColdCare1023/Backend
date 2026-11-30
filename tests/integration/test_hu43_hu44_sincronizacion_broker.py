@@ -189,7 +189,7 @@ async def test_revocacion_por_api_audita_retiro_y_expulsion(client, token_admin,
     assert client.post(
         f"/api/dispositivos/{DEVICE_ID}/credenciales/revocar", json={"motivo": "expuesto"},
         headers=auth_header(token_admin),
-    ).status_code == 204
+    ).status_code == 200  # HU-44 esc. 3: ahora con el resultado en el cuerpo
 
     assert await _operaciones(db_session_factory, "BROKER_OPERACION_SINCRONIZADA") == [
         "aprovisionar", "retirar", "expulsar_sesion",
@@ -234,6 +234,119 @@ async def test_expulsion_que_el_broker_no_hizo_queda_como_fallida(
     ]
     assert [e.chain_id for e in await _eslabones(db_session_factory, "BROKER_OPERACION_FALLIDA")] == [DEVICE_ID]
     assert "expulsar_sesion" not in await _operaciones(db_session_factory, "BROKER_OPERACION_SINCRONIZADA")
+
+
+def _estado(client, token_admin) -> dict:
+    return next(
+        d for d in client.get("/api/dispositivos", headers=auth_header(token_admin)).json() if d["id"] == DEVICE_ID
+    )
+
+
+def test_revocacion_confirmada_por_el_broker_devuelve_su_resultado(client, token_admin, broker):
+    """HU-44 esc. 3: la respuesta dice qué hizo el broker (credencial retirada y
+    sesión expulsada) en lugar de un 204 sin cuerpo."""
+    _alta(client, token_admin)
+
+    respuesta = client.post(
+        f"/api/dispositivos/{DEVICE_ID}/credenciales/revocar", json={"motivo": "expuesto"},
+        headers=auth_header(token_admin),
+    )
+
+    assert respuesta.status_code == 200
+    cuerpo = respuesta.json()
+    assert cuerpo["device_id"] == DEVICE_ID
+    assert cuerpo["credencial_broker_retirada"] is True
+    assert cuerpo["sesion_broker_cerrada"] is True
+    assert cuerpo["broker_pendiente"] is None
+    assert cuerpo["mensaje_broker"] is None
+
+
+async def test_expulsion_fallida_en_la_revocacion_se_informa_y_queda_pendiente(
+    client, token_admin, broker, db_session_factory
+):
+    """HU-44 esc. 3: si el broker no expulsa la sesión, la revocación no informa
+    éxito en silencio: la respuesta lo dice y el dispositivo queda con la
+    expulsión pendiente (visible, auditada y encadenada) hasta corregirla."""
+    _alta(client, token_admin)
+    broker.expulsion = False
+
+    respuesta = client.post(
+        f"/api/dispositivos/{DEVICE_ID}/credenciales/revocar", json={"motivo": "expuesto"},
+        headers=auth_header(token_admin),
+    )
+
+    assert respuesta.status_code == 200
+    cuerpo = respuesta.json()
+    assert cuerpo["credencial_broker_retirada"] is True
+    assert cuerpo["sesion_broker_cerrada"] is False
+    assert cuerpo["broker_pendiente"] == "expulsar_sesion"
+    assert "no expulsó la sesión" in cuerpo["mensaje_broker"]
+    estado = _estado(client, token_admin)
+    assert estado["broker_pendiente"] == "expulsar_sesion"
+    assert estado["broker_pendiente_motivo"] == "api_broker_error"
+    assert estado["broker_pendiente_desde"] is not None
+    assert await _operaciones(db_session_factory, "BROKER_OPERACION_PENDIENTE") == ["expulsar_sesion"]
+    eslabones = await _eslabones(db_session_factory, "BROKER_OPERACION_PENDIENTE")
+    assert [(e.chain_id, e.payload["operacion"]) for e in eslabones] == [(DEVICE_ID, "expulsar_sesion")]
+
+
+async def test_confirmar_reintenta_la_expulsion_pendiente(client, token_admin, broker, db_session_factory):
+    """HU-44 esc. 3: la corrección del pendiente reutiliza la confirmación, que
+    vuelve a expulsar la sesión; si el broker la cierra, el pendiente se limpia."""
+    _alta(client, token_admin)
+    broker.expulsion = False
+    client.post(
+        f"/api/dispositivos/{DEVICE_ID}/credenciales/revocar", json={"motivo": "expuesto"},
+        headers=auth_header(token_admin),
+    )
+    broker.expulsion = True
+
+    respuesta = client.post(
+        f"/api/dispositivos/{DEVICE_ID}/broker/confirmar", json={"nota": "sesión expulsada"},
+        headers=auth_header(token_admin),
+    )
+
+    assert respuesta.status_code == 200
+    assert respuesta.json()["broker_pendiente"] is None
+    reintento = (await _eventos(db_session_factory, "BROKER_OPERACION_SINCRONIZADA"))[-1]
+    assert reintento.detalle == {"operacion": "expulsar_sesion", "origen": "consola_confirmada"}
+
+
+def test_reintento_de_expulsion_fallido_mantiene_el_pendiente(client, token_admin, broker):
+    _alta(client, token_admin)
+    broker.expulsion = False
+    client.post(
+        f"/api/dispositivos/{DEVICE_ID}/credenciales/revocar", json={"motivo": "expuesto"},
+        headers=auth_header(token_admin),
+    )
+
+    respuesta = client.post(
+        f"/api/dispositivos/{DEVICE_ID}/broker/confirmar", json={}, headers=auth_header(token_admin)
+    )
+
+    assert respuesta.status_code == 200
+    assert respuesta.json()["broker_pendiente"] == "expulsar_sesion"
+    assert respuesta.json()["broker_pendiente_motivo"] == "api_broker_error"
+
+
+def test_retiro_pendiente_tiene_prioridad_sobre_la_expulsion_fallida(client, token_admin, broker):
+    """Modo manual: el usuario sigue en el broker. El pendiente es «retirar»
+    (confirmarlo vuelve a expulsar la sesión) y la respuesta dice que la sesión
+    tampoco se cerró."""
+    broker.credencial = None
+    _alta(client, token_admin)
+    broker.expulsion = False
+
+    cuerpo = client.post(
+        f"/api/dispositivos/{DEVICE_ID}/credenciales/revocar", json={"motivo": "expuesto"},
+        headers=auth_header(token_admin),
+    ).json()
+
+    assert cuerpo["credencial_broker_retirada"] is None
+    assert cuerpo["sesion_broker_cerrada"] is False
+    assert cuerpo["broker_pendiente"] == "retirar"
+    assert "consola de EMQX" in cuerpo["mensaje_broker"]
+    assert _estado(client, token_admin)["broker_pendiente"] == "retirar"
 
 
 async def test_sin_api_del_broker_no_se_inventa_ningun_resultado(

@@ -552,10 +552,11 @@ class DispositivoResponse(BaseModel):
     responsable_email: str | None = None
     # HU-53 (v3.3, retirada): se conserva por compatibilidad; ya no se usa.
     responsable_telefono: str | None = None
-    # HU-43/HU-44: operación en el broker sin confirmar («aprovisionar» o
-    # «retirar»). Mientras no sea None, la consola de EMQX no refleja el estado
-    # de la credencial que muestra el sistema.
-    broker_pendiente: Literal["aprovisionar", "retirar"] | None = None
+    # HU-43/HU-44: operación en el broker sin confirmar («aprovisionar»,
+    # «retirar» o, si una revocación no logró cerrar la sesión abierta,
+    # «expulsar_sesion»). Mientras no sea None, la consola de EMQX no refleja
+    # el estado de la credencial que muestra el sistema.
+    broker_pendiente: Literal["aprovisionar", "retirar", "expulsar_sesion"] | None = None
     broker_pendiente_motivo: str | None = None
     broker_pendiente_desde: datetime | None = None
     broker_pendiente_por: UUID | None = None
@@ -758,6 +759,29 @@ class RotarCredencialRequest(_PeticionEstricta):
 
 class RevocarCredencialRequest(_PeticionEstricta):
     motivo: str = Field(min_length=1, max_length=200)
+
+
+class RevocacionCredencialResponse(BaseModel):
+    """HU-44 esc. 3: resultado de la revocación en el broker. En el backend la
+    credencial queda revocada de inmediato; aquí consta qué hizo el broker,
+    para no informar éxito en silencio si no lo hizo."""
+
+    device_id: str
+    revocada_en: datetime
+    # True: el broker retiró el usuario del nodo. False: la API del broker
+    # falló (queda pendiente «retirar»). None: no se intentó (modo manual o
+    # API sin configurar; queda pendiente «retirar» en la consola).
+    credencial_broker_retirada: bool | None = None
+    # True: el broker cerró la sesión abierta (o no había). False: no la cerró
+    # (queda pendiente «expulsar_sesion» si no hay otro pendiente). None: sin
+    # API del broker configurada.
+    sesion_broker_cerrada: bool | None = None
+    # Operación que sigue pendiente en el broker tras la revocación (la misma
+    # que muestra el dispositivo) y su motivo.
+    broker_pendiente: Literal["aprovisionar", "retirar", "expulsar_sesion"] | None = None
+    broker_pendiente_motivo: str | None = None
+    # Instrucción cuando el broker no confirmó todo.
+    mensaje_broker: str | None = None
 
 
 class CredencialDispositivoResponse(BaseModel):

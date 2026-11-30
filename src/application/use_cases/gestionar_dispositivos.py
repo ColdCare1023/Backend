@@ -495,9 +495,10 @@ class ActualizarResponsableDispositivoUseCase:
 # HU-43/HU-44: operaciones sobre el usuario del nodo en el broker.
 OPERACION_BROKER_APROVISIONAR = "aprovisionar"
 OPERACION_BROKER_RETIRAR = "retirar"
-# Expulsión de la sesión MQTT abierta (`DELETE /clients/{id}`). No deja nada
-# pendiente: la sesión ya no existe o el nodo se reconectará con la credencial
-# vigente; solo se registra su resultado.
+# Expulsión de la sesión MQTT abierta (`DELETE /clients/{id}`). En general solo
+# se registra su resultado: la sesión ya no existe o el nodo se reconectará con
+# la credencial vigente. HU-44 esc. 3: en una revocación, si el broker no la
+# cerró (y no queda ya otro pendiente), queda pendiente; confirmarla la reintenta.
 OPERACION_BROKER_EXPULSAR_SESION = "expulsar_sesion"
 
 # Eventos (bitácora y cadena del dispositivo) del resultado de una llamada a la

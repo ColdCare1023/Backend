@@ -184,7 +184,7 @@ def test_revocar_elimina_la_credencial_del_broker(client, token_tecnico, token_a
         json={"motivo": "token posiblemente comprometido"},
         headers=auth_header(token_admin),
     )
-    assert revocacion.status_code == 204
+    assert revocacion.status_code == 200  # HU-44 esc. 3: ahora con el resultado en el cuerpo
     assert DEVICE_ID not in broker_espia.aprovisionados
     assert broker_espia.eliminados == [DEVICE_ID]
     assert broker_espia.expulsados[-1] == DEVICE_ID
