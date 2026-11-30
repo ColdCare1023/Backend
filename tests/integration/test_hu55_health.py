@@ -178,13 +178,25 @@ def test_d4_bd_caida_un_token_caducado_sigue_siendo_401(client, bd_caida):
     assert "db" not in respuesta.json()
 
 
-def test_d4_bd_caida_un_rol_que_no_es_administrador_no_recibe_componentes(client, token_tecnico, bd_caida):
+@pytest.fixture
+def detalle_403_con_bd(client, token_tecnico):
+    """El 403 que recibe un técnico con la BD disponible (antes de tumbarla)."""
+    respuesta = client.get("/health/detalle", headers=auth_header(token_tecnico))
+    assert respuesta.status_code == 403
+    return respuesta.json()
+
+
+def test_d4_bd_caida_un_rol_que_no_es_administrador_recibe_el_mismo_403(
+    client, token_tecnico, detalle_403_con_bd, bd_caida
+):
+    """Negar no necesita la BD: con el rol de un token bien firmado basta, aunque
+    la sesión estuviera revocada. El contrato no cambia (403, no 503) y un rol
+    sin acceso al estado del servicio no se entera de que la BD está caída."""
     respuesta = client.get("/health/detalle", headers=auth_header(token_tecnico))
 
-    assert respuesta.status_code == 503
-    cuerpo = respuesta.json()
-    assert set(cuerpo) == {"detail"}
-    assert "Traceback" not in respuesta.text
+    assert respuesta.status_code == 403
+    assert respuesta.json() == detalle_403_con_bd
+    assert "retry-after" not in respuesta.headers
 
 
 def test_d4_un_error_que_no_es_de_conexion_a_la_bd_no_se_oculta(app, token_admin, monkeypatch):

@@ -296,7 +296,8 @@ async def get_admin_o_sesion_no_verificable(
       avisos) y `sesion_verificada: false`. Nada de proxy, IP, migraciones,
       arranque ni modelo: un token revocado aún sin caducar no debe ver más
       que eso mientras la revocación no pueda comprobarse.
-    - Token válido de otro rol: 503 sin componentes.
+    - Token válido de otro rol: el mismo 403 de siempre (negar no necesita la
+      BD; el RBAC_DENEGADO, que no puede auditarse, queda en el log).
     - Cualquier otro error (no de conexión a la BD) se propaga: no se oculta.
     """
     try:
@@ -310,15 +311,22 @@ async def get_admin_o_sesion_no_verificable(
         motivo = type(exc).__name__
     # Fuera del except: la excepción de la BD no queda encadenada a la respuesta.
     payload = _decodificar_o_401(token, jwt_handler)
+    try:
+        verificar_permiso(payload.rol, (Rol.ADMINISTRADOR,))
+    except PermisoDenegadoError as exc:
+        # Negar no necesita la BD: el rol de un token bien firmado basta, aunque
+        # la sesión estuviera revocada. Mismo 403 que con la BD disponible; el
+        # RBAC_DENEGADO no puede auditarse sin BD, así que queda en el log.
+        logger.warning(
+            "RBAC denegado sin auditar en %s (rol %s): base de datos inaccesible (%s).",
+            _ruta_de(request),
+            payload.rol.value,
+            motivo,
+        )
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from None
     logger.warning(
         "Base de datos inaccesible al verificar la sesión de %s (%s): se responde el estado degradado.",
         _ruta_de(request),
         motivo,
     )
-    if payload.rol is not Rol.ADMINISTRADOR:
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="Servicio no disponible temporalmente. Vuelva a intentarlo en unos segundos.",
-            headers={"Retry-After": str(SEGUNDOS_REINTENTO_BD_INACCESIBLE)},
-        )
     return SesionNoVerificable(usuario_id=payload.sub)
