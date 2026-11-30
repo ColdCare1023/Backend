@@ -19,6 +19,20 @@ def clave_hmac_trazabilidad() -> bytes | None:
     clave = get_settings().trazabilidad_hmac_key
     return clave.encode("utf-8") if clave else None
 
+
+def corte_v3_trazabilidad() -> datetime | None:
+    """D3: TRAZABILIDAD_V3_DESDE, desde cuándo todo eslabón debe ser v3. Vive
+    fuera de la base de datos (variables del entorno), como la clave: quien
+    solo escribe en PostgreSQL no puede moverlo para encubrir una degradación."""
+    return get_settings().trazabilidad_v3_desde
+
+
+def _exige_v3() -> bool:
+    """D3: en producción (o con corte configurado) nunca se escribe un eslabón
+    v1/v2: sería indistinguible de una degradación hecha sin la clave."""
+    return get_settings().environment == "production" or corte_v3_trazabilidad() is not None
+
+
 # HU-25: cadena independiente por unidad monitoreada. Un evento ligado a un
 # dispositivo (lectura, alerta, acción correctiva, evento de conectividad)
 # encadena bajo chain_id=device_id; un evento sin dispositivo (login, cambio
@@ -105,12 +119,20 @@ class RegistrarHashEncadenadoUseCase:
         timestamp = timestamp or datetime.now(tz=timezone.utc)
         chain_id_efectivo = chain_id or device_id or CHAIN_ID_SISTEMA
 
+        clave = clave_hmac_trazabilidad()
+        if not clave and _exige_v3():
+            # config.py ya impide arrancar así; esto cubre una configuración
+            # alterada en caliente. Mejor fallar que escribir un eslabón v2.
+            raise RuntimeError(
+                "No se registra un eslabón sin HMAC (v1/v2): en producción o con "
+                "TRAZABILIDAD_V3_DESDE configurado, TRAZABILIDAD_HMAC_KEY es obligatoria."
+            )
+
         async def registrar() -> RegistroTrazabilidad:
             ultimo_hash, ultimo_seq = await self._trazabilidad_repository.obtener_ultimo_eslabon(
                 chain_id_efectivo
             )
             previous_hash = previous_hash_forzado or ultimo_hash
-            clave = clave_hmac_trazabilidad()
             hash_encadenado = HashEncadenado.encadenar(
                 chain_id_efectivo, previous_hash, timestamp_canonico(timestamp), payload, clave=clave
             )

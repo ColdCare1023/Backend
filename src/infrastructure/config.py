@@ -1,5 +1,6 @@
 import hashlib
 import warnings
+from datetime import datetime
 from functools import lru_cache
 from typing import Literal
 
@@ -124,6 +125,33 @@ class Settings(BaseSettings):
     # recalcular la cadena. Vacía = eslabones v2 (SHA-256 sin clave), solo
     # admitido fuera de producción.
     trazabilidad_hmac_key: str = ""
+    # D3 (HU-24/HU-26): corte externo a la base de datos (fecha-hora ISO 8601
+    # con zona horaria, p. ej. 2026-12-01T00:00:00-05:00). Desde esa hora todo
+    # eslabón debe ser v3: uno v1/v2 con timestamp >= corte es una ruptura
+    # (degradación hecha sin la clave). Vacío = sin corte: solo rige la
+    # monotonía por cadena y la verificación declara la protección limitada.
+    # Opcional mientras no se decida la fecha de producción (pendiente).
+    trazabilidad_v3_desde: datetime | None = None
+
+    @field_validator("trazabilidad_v3_desde", mode="before")
+    @classmethod
+    def _corte_vacio_es_ninguno(cls, valor: object) -> object:
+        """Una variable declarada pero vacía (Railway, .env) equivale a sin corte."""
+        if isinstance(valor, str) and not valor.strip():
+            return None
+        return valor
+
+    @field_validator("trazabilidad_v3_desde")
+    @classmethod
+    def _corte_con_zona_horaria(cls, valor: datetime | None) -> datetime | None:
+        """Sin offset la hora es ambigua (UTC o Lima, 5 h de diferencia): se
+        rechaza en vez de suponer una zona."""
+        if valor is not None and valor.tzinfo is None:
+            raise ValueError(
+                "TRAZABILIDAD_V3_DESDE debe incluir la zona horaria "
+                "(p. ej. 2026-12-01T00:00:00-05:00 o 2026-12-01T05:00:00Z)."
+            )
+        return valor
     # BE-002: API REST de administración del broker (EMQX). Aprovisiona y
     # elimina las credenciales de los dispositivos en la autenticación integrada
     # del broker (usuario = device_id, contraseña = token) y expulsa su sesión
@@ -395,6 +423,16 @@ class Settings(BaseSettings):
                 f"recomendado para HS256 es {LONGITUD_MINIMA_CLAVE_JWT} (RFC 7518 §3.2).",
                 ClaveJWTDebilWarning,
                 stacklevel=2,
+            )
+        return self
+
+    @model_validator(mode="after")
+    def _corte_v3_exige_clave(self) -> "Settings":
+        """D3: desde el corte solo se admiten eslabones v3, que exigen la clave.
+        Sin ella, cada eslabón nuevo sería una ruptura (en cualquier entorno)."""
+        if self.trazabilidad_v3_desde is not None and not self.trazabilidad_hmac_key:
+            raise ValueError(
+                "TRAZABILIDAD_V3_DESDE exige TRAZABILIDAD_HMAC_KEY: desde el corte todo eslabón debe ser v3."
             )
         return self
 
