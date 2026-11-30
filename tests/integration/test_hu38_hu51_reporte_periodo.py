@@ -297,6 +297,54 @@ async def test_conteo_listado_y_acciones_se_anclan_en_la_captura_sin_recorte(
     assert [a["mensaje"] for a in respuesta.json()["alertas"]] == ["excursion_critica"]
 
 
+async def test_una_unsynced_reanclada_se_ancla_en_su_hora_estimada(
+    client, token_farmaceutico, db_session_factory
+):
+    """HU-38 esc. 3 + HU-31: la hora de captura de una lectura `unsynced`
+    reanclada es `timestamp_estimado`; su `timestamp` es la LLEGADA. Una
+    crítica capturada dentro del periodo y drenada del buffer después de
+    `hasta` se cuenta, se lista y lleva sus acciones, igual que la lectura."""
+    desde, hasta = AHORA - timedelta(hours=2), AHORA - timedelta(minutes=10)
+    async with db_session_factory() as session:
+        session.add(DeviceModel(id=DEVICE, created_at=AHORA - timedelta(days=30)))
+        await session.flush()
+        lectura = ThermalReadingModel(
+            device_id=DEVICE, timestamp=AHORA, timestamp_estimado=AHORA - timedelta(minutes=30),
+            time_quality="unsynced", temperatura_interna=9.5, estado_conectividad="online",
+            apertura_refrigerador=False, riesgo_efectivo="excursion_critica",
+        )
+        session.add(lectura)
+        await session.flush()
+        alerta = ThermalAlertModel(
+            reading_id=lectura.id, device_id=DEVICE, nivel_riesgo="excursion_critica", mensaje="drenada",
+            lectura_inicial_id=lectura.id, lectura_mas_reciente_id=lectura.id, created_at=AHORA,
+        )
+        session.add(alerta)
+        await session.flush()
+        alerta.episodio_abierto = None
+        usuario = await SQLAlchemyUsuarioRepository(session).obtener_por_email("farmaceutico@farmacia.example.org")
+        session.add(CorrectiveActionModel(
+            alert_id=alerta.id, usuario_id=usuario.id, descripcion="accion-drenada",
+            decision="Inmovilizar", justificacion="Superó 8 °C",
+        ))
+        await session.commit()
+
+    datos = await _reporte(db_session_factory, desde, hasta)
+
+    assert datos["estadisticas"]["por_nivel"] == {"excursion_critica": 1}
+    assert datos["estadisticas"]["episodios_por_nivel"] == {"excursion_critica": 1}
+    assert [a["mensaje"] for a in datos["alertas"]] == ["drenada"]
+    assert [a["descripcion"] for a in datos["acciones"]] == ["accion-drenada"]
+
+    respuesta = client.get(
+        "/api/reportes/bpa",
+        params={"fecha_desde": desde.isoformat(), "fecha_hasta": hasta.isoformat(), "device_id": DEVICE},
+        headers=auth_header(token_farmaceutico),
+    )
+    assert respuesta.status_code == 200, respuesta.text
+    assert [a["mensaje"] for a in respuesta.json()["alertas"]] == ["drenada"]
+
+
 def test_las_acciones_correctivas_se_listan_todas_en_tablas_paginadas():
     n = generador_pdf.FILAS_POR_TABLA_EVENTOS * 2 + 7  # obliga a partir la tabla
     base = datetime(2026, 11, 1, tzinfo=timezone.utc)

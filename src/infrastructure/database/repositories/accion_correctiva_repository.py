@@ -7,6 +7,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from src.domain.entities.accion_correctiva import AccionCorrectiva
 from src.domain.repositories.i_accion_correctiva_repository import IAccionCorrectivaRepository
 from src.infrastructure.database.models import CorrectiveActionModel, ThermalAlertModel, ThermalReadingModel
+from src.infrastructure.database.repositories.alerta_repository import HORA_CAPTURA_INICIAL
 
 
 def _to_entity(model: CorrectiveActionModel) -> AccionCorrectiva:
@@ -81,9 +82,9 @@ class SQLAlchemyAccionCorrectivaRepository(IAccionCorrectivaRepository):
         if device_id:
             stmt = stmt.where(ThermalAlertModel.device_id == device_id)
         if desde is not None:
-            stmt = stmt.where(ThermalReadingModel.timestamp >= desde)
+            stmt = stmt.where(HORA_CAPTURA_INICIAL >= desde)
         if hasta is not None:
-            stmt = stmt.where(ThermalReadingModel.timestamp <= hasta)
+            stmt = stmt.where(HORA_CAPTURA_INICIAL <= hasta)
         stmt = stmt.order_by(CorrectiveActionModel.created_at.asc(), CorrectiveActionModel.id.asc())
         result = await self._session.execute(stmt)
         return [(_to_entity(m), device) for m, device in result.all()]

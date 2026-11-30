@@ -10,6 +10,12 @@ from src.domain.value_objects.estado_alerta import EstadoAlerta
 from src.domain.value_objects.nivel_riesgo import NivelRiesgo
 from src.infrastructure.database.models import ThermalAlertModel, ThermalReadingModel
 
+# HU-38 esc. 3 + HU-31: hora de CAPTURA de la lectura inicial del episodio, la
+# misma expresión que `_HORA_CAPTURA` de las lecturas: `timestamp_estimado` de
+# una `unsynced` reanclada (su `timestamp` es la llegada al backend) o, si no,
+# `timestamp`. Requiere el JOIN de `_con_lectura_inicial`.
+HORA_CAPTURA_INICIAL = func.coalesce(ThermalReadingModel.timestamp_estimado, ThermalReadingModel.timestamp)
+
 
 def _to_entity(model: ThermalAlertModel) -> AlertaTermica:
     return AlertaTermica(
@@ -230,8 +236,7 @@ class SQLAlchemyAlertaRepository(IAlertaRepository):
         """Filtros del periodo del reporte (HU-38/HU-51).
 
         El periodo se ancla en el instante de CAPTURA de la lectura que abrió
-        el episodio (`thermal_readings.timestamp`), igual que el resto del
-        reporte. Filtrar por `created_at` de la alerta (hora de inserción en
+        el episodio (`HORA_CAPTURA_INICIAL`), igual que el resto del reporte. Filtrar por `created_at` de la alerta (hora de inserción en
         la BD) desalinea el conteo cuando la ingesta llega con retraso
         (buffer offline del ESP32, colas MQTT) y deja episodios fuera del
         periodo al que pertenecen. Requiere el JOIN de `_con_lectura_inicial`.
@@ -240,9 +245,9 @@ class SQLAlchemyAlertaRepository(IAlertaRepository):
         if device_id:
             filtros.append(ThermalAlertModel.device_id == device_id)
         if desde is not None:
-            filtros.append(ThermalReadingModel.timestamp >= desde)
+            filtros.append(HORA_CAPTURA_INICIAL >= desde)
         if hasta is not None:
-            filtros.append(ThermalReadingModel.timestamp <= hasta)
+            filtros.append(HORA_CAPTURA_INICIAL <= hasta)
         return filtros
 
     @staticmethod
@@ -269,7 +274,7 @@ class SQLAlchemyAlertaRepository(IAlertaRepository):
         stmt = (
             self._con_lectura_inicial(select(ThermalAlertModel))
             .where(*self._filtros_periodo(device_id, desde, hasta))
-            .order_by(ThermalReadingModel.timestamp.desc(), ThermalAlertModel.created_at.desc())
+            .order_by(HORA_CAPTURA_INICIAL.desc(), ThermalAlertModel.created_at.desc())
             .limit(limite)
         )
         return [_to_entity(m) for m in (await self._session.execute(stmt)).scalars().all()]
@@ -285,7 +290,7 @@ class SQLAlchemyAlertaRepository(IAlertaRepository):
         stmt = (
             self._con_lectura_inicial(select(ThermalAlertModel))
             .where(ThermalAlertModel.nivel_riesgo == nivel_riesgo, *self._filtros_periodo(device_id, desde, hasta))
-            .order_by(ThermalReadingModel.timestamp.desc())
+            .order_by(HORA_CAPTURA_INICIAL.desc())
             .limit(limite)
         )
         return [_to_entity(m) for m in (await self._session.execute(stmt)).scalars().all()]
