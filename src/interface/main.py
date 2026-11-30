@@ -1742,8 +1742,14 @@ def create_app() -> FastAPI:
         tarea_mqtt = getattr(request.app.state, "mqtt", None)
         exclusion_mqtt = getattr(request.app.state, "exclusion_mqtt", None)
         exclusion = exclusion_mqtt.estado() if exclusion_mqtt is not None else None
-        # D10: sin el candado esta instancia no consume MQTT (otra lo tiene).
-        sin_candado = exclusion is not None and not exclusion["lock_adquirido"]
+        # D10: sin el candado esta instancia no consume MQTT (otra lo tiene o
+        # PostgreSQL no responde). «pendiente» (aún no se intentó, al arrancar)
+        # y «liberado» (cierre ordenado) no son una degradación.
+        sin_candado = (
+            exclusion is not None
+            and not exclusion["lock_adquirido"]
+            and exclusion.get("situacion") not in ("pendiente", "liberado")
+        )
         despachador = getattr(request.app.state, "notificaciones", None)
         vigilante = getattr(request.app.state, "vigilante_sin_datos", None)
         api_broker = getattr(request.app.state, "broker_api", None)

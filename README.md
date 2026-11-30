@@ -153,7 +153,8 @@ almacén compartido (p. ej. Redis) para el resto, fuera del alcance del prototip
 candado advisory de sesión en PostgreSQL (`pg_try_advisory_lock`, clave fija) en una conexión dedicada que
 mantiene mientras vive. Si otra instancia lo tiene (solape de un redeploy, un arranque manual equivocado), este
 proceso **no** se conecta al broker —con el `client_id` fijo expulsaría al consumidor activo—, lo deja en el log
-(WARNING) y en `/health/detalle` (`mqtt.exclusion_instancia.lock_adquirido=false`, `status=degradado`) y
+(WARNING, una vez por cambio de estado) y en `/health/detalle` (`mqtt.exclusion_instancia.lock_adquirido=false`,
+`situacion=ocupado` o `sin_conexion`, `status=degradado`; `pendiente` al arrancar no degrada) y
 reintenta cada `MQTT_EXCLUSION_REINTENTO_SEGUNDOS`; al cerrarse la otra, toma el relevo. El candado se suelta
 después de desconectar del broker. Si la conexión del candado se corta, el proceso intenta recuperarlo: si lo
 retiene su propia sesión anterior (conexión half-open que el servidor aún no cerró), la termina

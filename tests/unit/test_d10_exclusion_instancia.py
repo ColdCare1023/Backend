@@ -278,3 +278,12 @@ async def test_con_postgres_caido_avisa_una_vez_y_sin_culpar_a_otra_instancia(mo
     assert len(avisos) == 2, avisos
     assert "PostgreSQL" in avisos[0] and "otra instancia" not in avisos[0]
     assert "otra instancia" in avisos[1]
+
+
+@pytest.mark.asyncio
+async def test_antes_del_primer_intento_el_candado_esta_pendiente():
+    exclusion = ExclusionInstancia("postgresql+asyncpg://u:p@127.0.0.1:1/x", 1)
+
+    assert exclusion.estado() == {"mecanismo": "pg_advisory_lock", "lock_adquirido": False,
+                                  "situacion": "pendiente", "desde": None}
+    await exclusion.liberar()

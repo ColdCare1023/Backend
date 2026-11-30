@@ -108,3 +108,31 @@ def test_d10_health_detalle_informa_la_exclusion_de_instancia(client, token_admi
     assert cuerpo["mqtt"]["exclusion_instancia"]["lock_adquirido"] is False
     assert cuerpo["mqtt"]["exclusion_instancia"]["mecanismo"] == "pg_advisory_lock"
     assert cuerpo["status"] == "degradado"
+
+
+def test_d10_health_no_degrada_mientras_el_candado_esta_pendiente(client, token_admin, app):
+    """Al arrancar, antes del primer intento, una instancia única y sana no
+    sale degradada; ocupado o sin conexión con PostgreSQL, sí."""
+
+    class _Exclusion:
+        def __init__(self, situacion: str) -> None:
+            self.situacion = situacion
+
+        def estado(self) -> dict:
+            return {"mecanismo": "pg_advisory_lock", "lock_adquirido": False,
+                    "situacion": self.situacion, "desde": None}
+
+    base = client.get("/health/detalle", headers=auth_header(token_admin)).json()["status"]
+    estados = {}
+    try:
+        for situacion in ("pendiente", "ocupado", "sin_conexion"):
+            app.state.exclusion_mqtt = _Exclusion(situacion)
+            cuerpo = client.get("/health/detalle", headers=auth_header(token_admin)).json()
+            estados[situacion] = cuerpo["status"]
+            assert cuerpo["mqtt"]["exclusion_instancia"]["situacion"] == situacion
+    finally:
+        app.state.exclusion_mqtt = None
+
+    assert estados == {"pendiente": base, "ocupado": "degradado", "sin_conexion": "degradado"}
+    assert base == "ok"
+
