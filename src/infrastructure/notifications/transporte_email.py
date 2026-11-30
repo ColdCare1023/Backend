@@ -130,9 +130,10 @@ class HttpApiTransporte:
             raise ErrorEnvioCorreo(f"HTTP {exc.response.status_code}") from exc
         except httpx.HTTPError as exc:
             raise ErrorEnvioCorreo(f"{type(exc).__name__}") from exc
+        # El id es opcional: un 2xx sin cuerpo JSON legible sigue siendo un envío confirmado.
         try:
             datos = respuesta.json()
-        except ValueError:
+        except (ValueError, AttributeError):
             return None
         identificador = datos.get("id") if isinstance(datos, dict) else None
         return identificador[:100] if isinstance(identificador, str) and identificador else None
