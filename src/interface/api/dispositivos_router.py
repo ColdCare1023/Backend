@@ -19,6 +19,7 @@ from src.application.use_cases.gestionar_dispositivos import (
     DarDeBajaDispositivoUseCase,
     RegistrarAltaDispositivoUseCase,
     RegistrarCalibracionUseCase,
+    RegistrarOperacionCredencialUseCase,
     RegistrarResultadoBrokerUseCase,
     RegistrarSincronizacionBrokerUseCase,
     RevocarCredencialDispositivoUseCase,
@@ -771,6 +772,10 @@ async def rotar_credencial(
             origen="rotacion", motivo_operacion=body.motivo,
         )
         await _registrar_expulsion(session, device_id, cerrada, admin.id, ip, "rotacion", body.motivo)
+        if cerrada is False and not (await repositorio.obtener(device_id) or {}).get("broker_pendiente"):
+            # HU-44 esc. 3: la sesión anterior sigue abierta; no se informa
+            # éxito en silencio: queda «expulsar_sesion» pendiente y visible.
+            await _marcar_expulsion_pendiente(session, broker, device_id, admin.id, ip, "rotacion", body.motivo)
     # HU-44: si el token anterior se filtró y la consola sigue sin cambiar, el
     # broker aún lo acepta y el backend no distingue al nodo de quien lo tenga.
     # Hasta la confirmación, la ingesta retiene la telemetría sin acuse.
@@ -806,6 +811,22 @@ async def rotar_credencial(
             if broadcaster is not None:
                 await broadcaster.publicar(cambio.como_evento_sse(), cambio.incidente.tipo)
     mensaje = _mensaje_aprovisionar(device_id, aprovisionada, relevo_api=relevo_api)
+    if cerrada is False:
+        mensaje = " ".join(
+            filter(None, [mensaje, "La API del broker no expulsó la sesión anterior del nodo: confirme la operación "
+                                   "en el sistema para reintentar la expulsión."])
+        )
+    estado = await repositorio.obtener(device_id) or {}
+    evento_id, resultado_broker = await RegistrarOperacionCredencialUseCase(
+        RegistrarHashEncadenadoUseCase(SQLAlchemyTrazabilidadRepository(session))
+    ).execute(
+        device_id, "rotacion", body.motivo, admin.id,
+        credencial=aprovisionada, sesion_cerrada=cerrada,
+        broker_pendiente=estado.get("broker_pendiente"),
+        broker_pendiente_motivo=estado.get("broker_pendiente_motivo"),
+        extra={"causa": body.causa, "telemetria_retenida": retenida, "tras_revocacion": tras_revocacion},
+    )
+    await session.commit()
     if retenida and mensaje:
         mensaje += (
             " Rotación por compromiso: el sistema retiene la telemetría del nodo (sin acuse; queda en "
@@ -816,6 +837,9 @@ async def rotar_credencial(
         device_id=device_id, token=token, generado_en=datetime.now(tz=timezone.utc),
         credencial_aprovisionada=aprovisionada, mensaje_broker=mensaje,
         sesion_broker_cerrada=cerrada, telemetria_retenida=retenida,
+        broker_pendiente=estado.get("broker_pendiente"),
+        broker_pendiente_motivo=estado.get("broker_pendiente_motivo"),
+        resultado_broker=resultado_broker, evento_id=evento_id,
     )
 
 
@@ -881,6 +905,16 @@ async def revocar_credencial(
     if expulsada is False:
         await _marcar_expulsion_pendiente(session, broker, device_id, admin.id, ip, "revocacion", body.motivo)
     estado = await repositorio.obtener(device_id) or {}
+    evento_id, resultado_broker = await RegistrarOperacionCredencialUseCase(
+        RegistrarHashEncadenadoUseCase(SQLAlchemyTrazabilidadRepository(session))
+    ).execute(
+        device_id, "revocacion", body.motivo, admin.id,
+        credencial=eliminada, sesion_cerrada=expulsada,
+        broker_pendiente=estado.get("broker_pendiente"),
+        broker_pendiente_motivo=estado.get("broker_pendiente_motivo"),
+        extra={"pendiente_anulado": anulado} if anulado else None,
+    )
+    await session.commit()
     return RevocacionCredencialResponse(
         device_id=device_id,
         revocada_en=estado.get("mqtt_credencial_actualizada_en") or datetime.now(tz=timezone.utc),
@@ -889,6 +923,8 @@ async def revocar_credencial(
         broker_pendiente=estado.get("broker_pendiente"),
         broker_pendiente_motivo=estado.get("broker_pendiente_motivo"),
         mensaje_broker=_mensaje_revocacion(device_id, eliminada, expulsada),
+        resultado_broker=resultado_broker,
+        evento_id=evento_id,
     )
 
 

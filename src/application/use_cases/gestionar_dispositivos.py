@@ -629,6 +629,77 @@ class RegistrarResultadoBrokerUseCase:
         return True
 
 
+# HU-44 esc. 3: evento único (append-only, cadena del dispositivo) de cada
+# rotación o revocación, con user_id, device_id, motivo, timestamp y el
+# resultado de la operación en EMQX. Las filas enlazadas (ROTACION_/
+# REVOCACION_CREDENCIAL_DISPOSITIVO, BROKER_OPERACION_*) se conservan; este
+# evento las resume en una sola fila consultable.
+EVENTO_OPERACION_CREDENCIAL = "OPERACION_CREDENCIAL_DISPOSITIVO"
+RESULTADO_BROKER_SINCRONIZADO = "sincronizado"
+RESULTADO_BROKER_PENDIENTE = "broker_pendiente"
+RESULTADO_BROKER_ERROR = "error"
+
+
+def resultado_operacion_broker(
+    credencial: bool | None, sesion_cerrada: bool | None, broker_pendiente: str | None
+) -> str:
+    """«error» si el broker rechazó algo (False); «broker_pendiente» si queda
+    una operación por hacer o no se pudo intentar; si no, «sincronizado»."""
+    if credencial is False or sesion_cerrada is False:
+        return RESULTADO_BROKER_ERROR
+    if broker_pendiente or credencial is None:
+        return RESULTADO_BROKER_PENDIENTE
+    return RESULTADO_BROKER_SINCRONIZADO
+
+
+class RegistrarOperacionCredencialUseCase:
+    """HU-44 esc. 3: deja el evento unificado de una rotación o revocación
+    DESPUÉS de conocer el resultado en el broker."""
+
+    def __init__(self, registrar_hash: RegistrarHashEncadenadoUseCase) -> None:
+        self._registrar_hash = registrar_hash
+
+    async def execute(
+        self,
+        device_id: str,
+        operacion: str,
+        motivo: str,
+        user_id: UUID,
+        *,
+        credencial: bool | None,
+        sesion_cerrada: bool | None,
+        broker_pendiente: str | None,
+        broker_pendiente_motivo: str | None,
+        extra: dict | None = None,
+    ) -> tuple[UUID | None, str]:
+        """Devuelve el id del eslabón y el resultado («sincronizado»,
+        «broker_pendiente» o «error»)."""
+        cuando = datetime.now(tz=timezone.utc)
+        resultado = resultado_operacion_broker(credencial, sesion_cerrada, broker_pendiente)
+        registro = await self._registrar_hash.execute(
+            tipo_evento=EVENTO_OPERACION_CREDENCIAL,
+            payload={
+                "user_id": str(user_id),
+                "device_id": device_id,
+                "operacion": operacion,
+                "motivo": motivo,
+                "timestamp": cuando.isoformat(),
+                "resultado": resultado,
+                "broker": {
+                    "credencial": credencial,
+                    "sesion_cerrada": sesion_cerrada,
+                    "broker_pendiente": broker_pendiente,
+                    "broker_pendiente_motivo": broker_pendiente_motivo,
+                },
+                **(extra or {}),
+            },
+            device_id=device_id,
+            usuario_id=user_id,
+            timestamp=cuando,
+        )
+        return registro.id, resultado
+
+
 class ConfirmarOperacionBrokerUseCase:
     """HU-43/HU-44: el administrador declara que ya creó, actualizó o retiró el
     usuario del nodo en la consola del broker. Queda en la cadena quién, cuándo

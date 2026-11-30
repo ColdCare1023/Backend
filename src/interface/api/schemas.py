@@ -889,6 +889,10 @@ class RevocacionCredencialResponse(BaseModel):
     broker_pendiente_motivo: str | None = None
     # Instrucción cuando el broker no confirmó todo.
     mensaje_broker: str | None = None
+    # HU-44 esc. 3: resultado global en el broker y eslabón del evento
+    # unificado (OPERACION_CREDENCIAL_DISPOSITIVO) que lo registra.
+    resultado_broker: Literal["sincronizado", "broker_pendiente", "error"] | None = None
+    evento_id: UUID | None = None
 
 
 class CredencialDispositivoResponse(BaseModel):
@@ -911,6 +915,12 @@ class CredencialDispositivoResponse(BaseModel):
     # HU-44: rotación por compromiso con la consola pendiente: la ingesta
     # retiene la telemetría (sin acuse) hasta que se confirme la consola.
     telemetria_retenida: bool = False
+    # HU-44 esc. 3: lo que quedó pendiente en el broker, el resultado global y
+    # el eslabón del evento unificado (aditivos).
+    broker_pendiente: Literal["aprovisionar", "retirar", "expulsar_sesion"] | None = None
+    broker_pendiente_motivo: str | None = None
+    resultado_broker: Literal["sincronizado", "broker_pendiente", "error"] | None = None
+    evento_id: UUID | None = None
 
 
 class DispositivoAltaResponse(DispositivoResponse):
