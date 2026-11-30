@@ -142,6 +142,13 @@ class Settings(BaseSettings):
     # las instancias» del cliente se actualicen: 10 cubre el uso real de una
     # cuenta (varias pestañas y dispositivos) sin anular la protección BE-019.
     sse_max_streams_por_usuario: int = Field(default=10, ge=1, le=100)
+    # HU-19 esc. 1: eventos que se retienen para reenviarlos a quien reconecta
+    # con Last-Event-ID (SSE_TAM_BUFFER_REENVIO) y segundos durante los que se
+    # siguen reteniendo, sin despacharse, cuando se fue el último cliente
+    # (SSE_RETENCION_SIN_CLIENTES_S; 0 = no retener). Decisión provisional:
+    # README, «Reconexión del tiempo real».
+    sse_tam_buffer_reenvio: int = Field(default=2000, ge=100, le=20000)
+    sse_retencion_sin_clientes_s: float = Field(default=60.0, ge=0, le=600)
 
     # Mínimo privilegio de dispositivos: en estricto, solo device_id
     # provisionados en la tabla `devices` pueden registrar lecturas.
@@ -383,6 +390,12 @@ class Settings(BaseSettings):
     #   desactivado: no se ejecuta; solo regla de rango y salvaguarda.
     #   activo: comportamiento anterior (su clase abre alertas preventivas).
     ia_legado_modo: Literal["experimental", "desactivado", "activo"] = "experimental"
+    # HU-46 esc. 3 (decisión provisional, pendiente de ratificar con el asesor;
+    # ver README «Gobierno del modelo legado»): fuera de la versión activa que lo
+    # gobierna, el legado solo se deserializa si su versión declarada está
+    # registrada en ai_model_versions y su SHA-256 coincide con el registrado.
+    # false = verificación anterior con su metadata externa (reversible).
+    ia_legado_exigir_version_registrada: bool = True
     # La alerta crítica (regla 2-8 °C) nunca espera a la IA: clasificar y predecir
     # corren en un hilo con este tope. Si vence, la lectura queda con
     # estado_inferencia=fallida y sigue la regla determinista.

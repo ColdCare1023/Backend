@@ -17,6 +17,7 @@ from sqlalchemy.pool import StaticPool
 
 from src.domain.entities.usuario import PRIVACY_POLICY_VERSION, Usuario
 from src.domain.value_objects.rol import Rol
+from src.infrastructure.ai import random_forest_service
 from src.infrastructure.database.base import Base
 from src.infrastructure.database.repositories.usuario_repository import SQLAlchemyUsuarioRepository
 from src.infrastructure.security.password_hasher import hash_password
@@ -57,6 +58,21 @@ def _estado_en_memoria_hu44():
     interfaz_main._EXPULSIONES_REVOCADAS.clear()
     interfaz_main._PAUSA_ANTES_DE_EXPULSAR_S = 0.0
     yield
+
+
+@pytest.fixture(autouse=True)
+def _gobierno_del_legado_por_prueba():
+    """HU-46: activar o desactivar una versión fija, en el servicio legado
+    (singleton del proceso), el hash aprobado y la exigencia de versión
+    registrada. Cada prueba empieza sin ellos, como el proceso antes de leer
+    el registro."""
+    yield
+    servicio = random_forest_service._instancia
+    if servicio is None:
+        return
+    if servicio.hash_aprobado is not None:
+        servicio.fijar_hash_aprobado(None)
+    servicio.no_exigir_version_registrada()
 
 
 @pytest.fixture

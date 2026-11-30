@@ -14,6 +14,8 @@ su metadata externa, como hoy en producción: el hash de la versión activa no
 es el suyo y aplicárselo lo rechazaría sin motivo.
 """
 
+import asyncio
+import logging
 from collections.abc import Callable
 
 from src.domain.entities.version_modelo_ia import VersionModeloIA
@@ -28,6 +30,8 @@ from src.infrastructure.ai.prediccion_preventiva.servicio import (
 )
 from src.infrastructure.ai.random_forest_service import CODIGOS_RECHAZO as CODIGOS_RECHAZO_LEGADO
 from src.infrastructure.ai.random_forest_service import get_random_forest_service
+
+logger = logging.getLogger("infrastructure.ai.gobierno")
 
 MODELO_PREVENTIVO = "preventivo"
 MODELO_LEGADO = "legado"
@@ -102,22 +106,70 @@ def verificador_de_activacion(settings) -> Callable[[VersionModeloIA], list[str]
     )
 
 
-def aplicar_version_activa(settings, activa: VersionModeloIA | None) -> None:
+def aplicar_version_activa(
+    settings, activa: VersionModeloIA | None, registrada_legado: VersionModeloIA | None = None
+) -> None:
     """Al arrancar, tras cada activación y tras desactivar: desde aquí solo se
     carga el artefacto de la versión activa (HU-46 esc. 3).
 
     Sin versión activa (`activa=None`, p. ej. después de
-    POST /desactivar) se vuelve a la línea base: el preventivo en modo activo
-    no carga (`sin_version_activa_registrada`) y el legado deja de exigir el
-    hash de una versión registrada y vuelve a verificarse con su metadata
-    externa, como antes de cualquier activación (P-12)."""
+    POST /desactivar) el preventivo en modo activo no carga
+    (`sin_version_activa_registrada`) y el legado deja de exigir el hash de la
+    versión activa.
+
+    `registrada_legado`: la fila de `ai_model_versions` de la versión que
+    declara el artefacto legado (None si no está registrada). Cuando el legado
+    no es el modelo que gobierna la versión activa, y con
+    IA_LEGADO_EXIGIR_VERSION_REGISTRADA (por defecto), su SHA-256 se compara
+    con ESE hash registrado antes de deserializarlo; sin fila, no se
+    deserializa. Con la exigencia desactivada se verifica con su metadata
+    externa, como antes (P-12). Decisión provisional: ver README."""
     servicio_preventivo(settings).fijar_version_activa(
         (activa.version, activa.model_hash) if activa is not None else None
     )
-    if modelo_gobernado(settings) != MODELO_LEGADO:
-        return
     legado = get_random_forest_service()
-    if activa is not None:
+    if modelo_gobernado(settings) == MODELO_LEGADO and activa is not None:
         legado.fijar_hash_aprobado(activa.model_hash)
-    elif legado.hash_aprobado is not None:
+        return
+    if legado.hash_aprobado is not None:
         legado.fijar_hash_aprobado(None)
+    if getattr(settings, "ia_legado_exigir_version_registrada", False):
+        hash_registrado = registrada_legado.model_hash if registrada_legado is not None else None
+        legado.exigir_version_registrada(hash_registrado)
+        if hash_registrado is None and settings.ia_legado_modo != "desactivado" and legado.hash_artefacto():
+            logger.warning(
+                "Modelo legado sin versión registrada (%s): no se deserializa hasta registrar su versión "
+                "en ai_model_versions. La regla 2-8 °C sigue operando.",
+                legado.version_declarada() or "sin versión declarada",
+            )
+    else:
+        legado.no_exigir_version_registrada()
+
+
+async def aplicar_desde_registro(settings, repositorio, activa: VersionModeloIA | None = None) -> None:
+    """Lee del registro la versión activa (si no se pasa) y la versión
+    registrada del artefacto legado (por la versión que declara su metadata,
+    sin deserializarlo) y las aplica (ver aplicar_version_activa)."""
+    if activa is None:
+        activa = await repositorio.obtener_activa()
+    registrada = None
+    version = get_random_forest_service().version_declarada()
+    if version is not None:
+        registrada = await repositorio.obtener_por_version(version)
+    aplicar_version_activa(settings, activa, registrada)
+    # CPU y disco: en un hilo, para no bloquear el bucle de eventos.
+    await asyncio.to_thread(precargar, settings)
+
+
+def precargar(settings) -> None:
+    """Verifica y deserializa YA lo que el estado recién aplicado permite
+    cargar (al arrancar y tras registrar, activar o desactivar). Aplicar un
+    estado vacía el modelo para reverificarlo; sin esto la primera lectura
+    lo deserializaba dentro de IA_INFERENCIA_TIMEOUT_S y podía quedar
+    `fallida`. Nunca lanza: un rechazo queda recordado por cada servicio
+    (y en su log), como si lo hubiera encontrado esa lectura."""
+    if settings.ia_legado_modo != "desactivado":
+        get_random_forest_service().modelo_disponible  # noqa: B018 (carga perezosa)
+    preventivo = servicio_preventivo(settings)
+    if preventivo.habilitado:
+        preventivo.disponible  # noqa: B018 (carga perezosa)

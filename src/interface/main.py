@@ -1619,14 +1619,16 @@ async def _aplicar_version_activa() -> None:
     """HU-46 esc. 3: la versión activa de la base decide qué artefacto se
     acepta: el preventivo con IA_PREVENTIVO_MODO=activo, si no el legado."""
     async with _session_factory() as session:
-        activa = await SQLAlchemyModeloIARepository(session).obtener_activa()
-    gobierno.aplicar_version_activa(get_settings(), activa)
+        await gobierno.aplicar_desde_registro(get_settings(), SQLAlchemyModeloIARepository(session))
 
 
 @contextlib.asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     settings = get_settings()
-    app.state.sse_broadcaster = SSEBroadcaster()
+    app.state.sse_broadcaster = SSEBroadcaster(
+        tam_buffer_reenvio=settings.sse_tam_buffer_reenvio,
+        segundos_retencion_sin_clientes=settings.sse_retencion_sin_clientes_s,
+    )
     if (
         settings.environment == "production"
         and settings.mqtt_enabled

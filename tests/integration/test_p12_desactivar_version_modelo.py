@@ -13,8 +13,9 @@ sin versión activa. Ahora:
 - encadena MODELO_IA_VERSION_DESACTIVADA (quién, cuándo, versión, motivo y el
   hash anterior de la cadena) y deja DESACTIVAR_VERSION_MODELO_IA en la bitácora;
 - no queda versión activa: el preventivo en modo activo no carga
-  (`sin_version_activa_registrada`), el legado vuelve a verificarse con su
-  metadata y el riesgo efectivo es el de antes de cualquier activación;
+  (`sin_version_activa_registrada`), el legado vuelve a verificarse contra el
+  hash registrado de su versión (HU-46 esc. 3; sin fila, no se deserializa) y
+  el riesgo efectivo es el de antes de cualquier activación;
 - HU-47: una lectura clasificada después no cruza con la versión desactivada.
 
 También IA-B05 v6 y v7 por la API: el 409 de /activar trae `codigos`.
@@ -114,6 +115,18 @@ def _registrar_y_activar(client, token, sha) -> dict:
     return respuesta.json()
 
 
+def _registrar_version_del_legado(client, token) -> None:
+    """HU-46 esc. 3: la versión que declara el artefacto legado, con su hash,
+    en el registro (sin activarla). Sin ella el legado no se deserializa fuera
+    de la versión activa que lo gobierne."""
+    legado = RandomForestRiesgoService()
+    respuesta = client.post(
+        "/api/ia/modelo/versiones",
+        json=_cuerpo_version(legado.version_declarada(), legado.hash_artefacto()), headers=auth_header(token),
+    )
+    assert respuesta.status_code == 201, respuesta.text
+
+
 def _desactivar(client, token, version=VERSION, motivo=MOTIVO):
     return client.post(
         f"/api/ia/modelo/versiones/{version}/desactivar", json={"motivo": motivo}, headers=auth_header(token)
@@ -173,8 +186,22 @@ def test_tras_desactivar_health_dice_sin_version_activa(client, token_admin, ent
     assert modelo["preventivo"]["es_version_activa_registrada"] is False
     assert modelo["version_activa_registrada"] is None
     assert modelo["en_uso"]["aprobado"] is False and modelo["en_uso"]["disponible"] is False
-    # El legado sigue cargado como respaldo experimental, sin rechazo.
+    # HU-46 esc. 3: la versión del legado no está registrada; no se deserializa
+    # y no es un rechazo.
+    assert modelo["disponible"] is False and modelo["motivo_codigo"] == "sin_version_registrada"
+    assert modelo["motivo_rechazo"] is None
+
+
+def test_tras_desactivar_el_legado_registrado_sigue_como_respaldo(client, token_admin, entorno):
+    _, sha, _ = entorno
+    _registrar_version_del_legado(client, token_admin)
+    _registrar_y_activar(client, token_admin, sha)
+    assert _desactivar(client, token_admin).status_code == 200
+
+    modelo = client.get("/health/detalle", headers=auth_header(token_admin)).json()["modelo_ia"]
+
     assert modelo["disponible"] is True and modelo["motivo_codigo"] is None
+    assert modelo["hash_registrado_fijado"] is True and modelo["hash_aprobado_fijado"] is False
 
 
 async def test_se_puede_volver_a_activar_despues_de_desactivar(client, token_admin, entorno, db_session_factory):
@@ -380,6 +407,8 @@ async def test_tras_desactivar_el_riesgo_efectivo_vuelve_a_la_linea_base(
 ):
     servicio, sha, _ = entorno
     antes = await _ingestar(db_session_factory, servicio, "ESP32-P12-ANTES")
+    # Línea base con el legado registrado (HU-46 esc. 3), como antes de activar.
+    _registrar_version_del_legado(client, token_admin)
     _registrar_y_activar(client, token_admin, sha)
     activa = await _ingestar(db_session_factory, servicio, "ESP32-P12-ACTIVA")
     assert _desactivar(client, token_admin).status_code == 200
@@ -401,6 +430,7 @@ async def test_desactivar_devuelve_el_legado_a_su_verificacion_de_siempre(
     entorno (R-A). El arranque fija el hash de V al legado y lo rechaza; al
     desactivar V el legado vuelve a cargar y el estado es la línea base."""
     _, sha, _ = entorno
+    _registrar_version_del_legado(client, token_admin)
     _registrar_y_activar(client, token_admin, sha)
     # R-A + reinicio: preventivo desactivado, la versión y el SHA quedan como estaban.
     _configurar(IA_PREVENTIVO_MODO="desactivado")
@@ -420,11 +450,13 @@ async def test_desactivar_devuelve_el_legado_a_su_verificacion_de_siempre(
     assert cuerpo["modelo_ia"]["version_activa_registrada"] is None
     evento = (await _eventos(db_session_factory, "MODELO_IA_VERSION_DESACTIVADA"))[0]
     assert evento.payload["modelo"] == "legado", "con el preventivo apagado la versión gobernaba el legado"
-    # Otro reinicio: sin versión activa nada fija un hash al legado.
+    # Otro reinicio: sin versión activa nada fija un hash APROBADO al legado;
+    # se verifica contra el registrado de su versión (HU-46 esc. 3).
     reiniciado = RandomForestRiesgoService()
     monkeypatch.setattr(rf, "_instancia", reiniciado)
     await main._aplicar_version_activa()
     assert reiniciado.hash_aprobado is None and reiniciado.modelo_disponible is True
+    assert reiniciado.estado()["hash_registrado_fijado"] is True
 
 
 # ── HU-47 esc. 2: la historia de periodos incluye las desactivaciones ───────

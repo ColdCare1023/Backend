@@ -139,7 +139,11 @@ def test_activar_la_version_preventiva_desplegada(client, token_admin, preventiv
     assert respuesta.json()["activa"] is True
     # Desde la activación se carga el preventivo y el legado no se rechaza.
     assert servicio.disponible is True and servicio.es_version_activa_registrada() is True
-    assert rf.get_random_forest_service().modelo_disponible is True
+    legado = rf.get_random_forest_service()
+    # HU-46 esc. 3 (IA_LEGADO_EXIGIR_VERSION_REGISTRADA): la versión del legado
+    # no está registrada, así que no se deserializa; no es un rechazo.
+    assert legado.motivo_rechazo() is None
+    assert legado.motivo_codigo() == "sin_version_registrada" and legado.modelo_disponible is False
 
 
 async def test_activar_con_el_hash_del_legado_se_rechaza_si_clasifica_el_preventivo(
@@ -212,6 +216,11 @@ def test_health_sin_version_activa_dice_por_que_no_carga(client, token_admin, pr
 
 def test_health_con_la_version_activa_dice_disponible_y_aprobado(client, token_admin, preventivo_activo):
     _, sha, _ = preventivo_activo
+    # HU-46 esc. 3: el legado se registra con su propia versión y hash para
+    # seguir como respaldo experimental verificado contra el registro.
+    assert client.post(
+        "/api/ia/modelo/versiones", json=_cuerpo_version(VERSION_LEGADO, HASH_LEGADO), headers=auth_header(token_admin)
+    ).status_code == 201
     client.post("/api/ia/modelo/versiones", json=_cuerpo_version(VERSION, sha), headers=auth_header(token_admin))
     client.post(f"/api/ia/modelo/versiones/{VERSION}/activar", headers=auth_header(token_admin))
 
@@ -223,6 +232,23 @@ def test_health_con_la_version_activa_dice_disponible_y_aprobado(client, token_a
     assert modelo["en_uso"] == {"modelo": "preventivo", "version": VERSION, "disponible": True, "aprobado": True}
     # El legado sigue cargado como respaldo experimental, no rechazado.
     assert modelo["disponible"] is True and modelo["motivo_rechazo"] is None
+    assert modelo["version_registrada_exigida"] is True and modelo["hash_registrado_fijado"] is True
+    assert cuerpo["status"] == "ok"
+
+
+def test_health_con_el_legado_sin_registrar_no_se_degrada(client, token_admin, preventivo_activo):
+    """HU-46 esc. 3: el legado sin versión registrada no se deserializa, pero es
+    un registro pendiente, no una alteración: /health/detalle sigue «ok»."""
+    _, sha, _ = preventivo_activo
+    client.post("/api/ia/modelo/versiones", json=_cuerpo_version(VERSION, sha), headers=auth_header(token_admin))
+    client.post(f"/api/ia/modelo/versiones/{VERSION}/activar", headers=auth_header(token_admin))
+
+    cuerpo = client.get("/health/detalle", headers=auth_header(token_admin)).json()
+
+    modelo = cuerpo["modelo_ia"]
+    assert modelo["disponible"] is False and modelo["motivo_rechazo"] is None
+    assert modelo["motivo_codigo"] == "sin_version_registrada"
+    assert modelo["en_uso"]["modelo"] == "preventivo" and modelo["en_uso"]["aprobado"] is True
     assert cuerpo["status"] == "ok"
 
 

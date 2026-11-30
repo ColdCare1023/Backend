@@ -276,6 +276,11 @@ async def registrar_version_modelo(
     )
     if not body.activar:
         await session.commit()
+        # HU-46 esc. 3: registrar la versión que declara el artefacto legado
+        # basta para que vuelva a verificarse (contra este hash) y a cargarse,
+        # sin reiniciar ni activar. Otra versión no cambia lo cargado.
+        if body.version == get_random_forest_service().version_declarada():
+            await gobierno.aplicar_desde_registro(settings, SQLAlchemyModeloIARepository(session))
         return _version_a_response(registrada)
 
     ip_origen = request.client.host if request.client else None
@@ -309,7 +314,7 @@ async def registrar_version_modelo(
     )
     await session.commit()
     # HU-46 esc. 3: desde aquí solo se carga el artefacto de la versión activa.
-    gobierno.aplicar_version_activa(settings, activada)
+    await gobierno.aplicar_desde_registro(settings, SQLAlchemyModeloIARepository(session), activada)
     return _version_a_response(activada)
 
 
@@ -398,7 +403,7 @@ async def activar_version_modelo(
     )
     await session.commit()
     # HU-46 esc. 3: desde aquí solo se carga el artefacto de la versión activa.
-    gobierno.aplicar_version_activa(settings, activada)
+    await gobierno.aplicar_desde_registro(settings, SQLAlchemyModeloIARepository(session), activada)
     return _version_a_response(activada)
 
 
@@ -461,9 +466,10 @@ async def desactivar_version_modelo(
         ip_origen=ip_origen,
     )
     await session.commit()
-    # Sin versión activa: el preventivo no carga y el legado vuelve a su
-    # verificación de siempre (línea base, P-12).
-    gobierno.aplicar_version_activa(settings, None)
+    # Sin versión activa: el preventivo no carga y el legado solo se carga si
+    # su versión está registrada y su hash coincide (HU-46 esc. 3; con
+    # IA_LEGADO_EXIGIR_VERSION_REGISTRADA=false, la línea base de P-12).
+    await gobierno.aplicar_desde_registro(settings, repositorio)
     return _version_a_response(desactivada)
 
 

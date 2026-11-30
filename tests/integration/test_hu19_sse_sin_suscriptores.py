@@ -13,7 +13,7 @@ from datetime import datetime, timedelta, timezone
 from src.infrastructure.database.repositories.device_repository import SQLAlchemyDeviceRepository
 from src.interface import main
 from src.interface.api import sse_broadcaster
-from src.interface.api.sse_broadcaster import SSEBroadcaster
+from src.interface.api.sse_broadcaster import SEGUNDOS_RETENCION_SIN_CLIENTES, SSEBroadcaster
 from tests.conftest import auth_header
 
 DEVICE = "FARM-HU19-SIN-SSE"
@@ -42,9 +42,14 @@ async def test_publicar_sin_suscriptores_no_falla_y_la_lectura_persiste(
         await SQLAlchemyDeviceRepository(session).obtener_o_crear(DEVICE)
         await session.commit()
 
-    broadcaster = SSEBroadcaster()
+    instante = [1000.0]
+    broadcaster = SSEBroadcaster(reloj=lambda: instante[0])
     broadcaster.unsubscribe(broadcaster.subscribe())  # el último cliente cerró la pestaña
     assert broadcaster._subscribers == set()
+    # HU-19 esc. 1 (decisión provisional, README): durante
+    # SSE_RETENCION_SIN_CLIENTES_S se retiene sin despachar para la pestaña que
+    # reconecta. Pasada esa ventana rige el escenario 2 tal cual.
+    instante[0] += SEGUNDOS_RETENCION_SIN_CLIENTES + 1
     # Sin suscriptores no hay a quién despachar: publicar no falla, no crea
     # colas y ni siquiera serializa el evento (el despacho se omite).
     serializaciones: list[object] = []

@@ -31,7 +31,9 @@ async def test_el_evento_llega_a_todos_los_suscriptores():
     for cola in (cola_a, cola_b):
         mensaje = cola.get_nowait()
         assert mensaje.startswith("event: lectura\ndata: ")
-        assert json.loads(mensaje.split("data: ", 1)[1])["device_id"] == "ESP32-01"
+        datos = mensaje.split("data: ", 1)[1].split("\n", 1)[0]
+        assert json.loads(datos)["device_id"] == "ESP32-01"
+        assert mensaje.split("\n")[-1].startswith("id: ")  # HU-19: Last-Event-ID
 
 
 @pytest.mark.asyncio
@@ -105,6 +107,12 @@ def test_sin_descartes_el_estado_lo_dice():
         "suscriptores_cerrados_por_cola_llena": 0,
         "max_eventos_descartados_por_flujo": 0,
         "ultimo_descarte_en": None,
+        "ultimo_id": None,
+        "tam_buffer_reenvio": 2000,
+        "segundos_retencion_sin_clientes": 60.0,
+        "eventos_reenviados": 0,
+        "reconexiones_con_reenvio": 0,
+        "reconexiones_sin_reenvio": 0,
     }
 
 
