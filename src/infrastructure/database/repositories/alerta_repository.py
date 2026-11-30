@@ -259,6 +259,21 @@ class SQLAlchemyAlertaRepository(IAlertaRepository):
         )
         return {str(nivel): int(cantidad) for nivel, cantidad in (await self._session.execute(stmt)).all()}
 
+    async def listar_del_periodo(
+        self,
+        device_id: str | None = None,
+        desde: datetime | None = None,
+        hasta: datetime | None = None,
+        limite: int = 100,
+    ) -> list[AlertaTermica]:
+        stmt = (
+            self._con_lectura_inicial(select(ThermalAlertModel))
+            .where(*self._filtros_periodo(device_id, desde, hasta))
+            .order_by(ThermalReadingModel.timestamp.desc(), ThermalAlertModel.created_at.desc())
+            .limit(limite)
+        )
+        return [_to_entity(m) for m in (await self._session.execute(stmt)).scalars().all()]
+
     async def listar_por_nivel(
         self,
         nivel_riesgo: str,

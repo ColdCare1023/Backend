@@ -17,7 +17,12 @@ from src.application.use_cases.verificar_integridad_registro import (
     ProteccionDegradacion,
     VerificarIntegridadRegistroUseCase,
 )
-from src.infrastructure.database.models import CorrectiveActionModel, ThermalAlertModel, ThermalReadingModel
+from src.infrastructure.database.models import (
+    CorrectiveActionModel,
+    DeviceModel,
+    ThermalAlertModel,
+    ThermalReadingModel,
+)
 from src.infrastructure.database.repositories.accion_correctiva_repository import (
     SQLAlchemyAccionCorrectivaRepository,
 )
@@ -200,11 +205,20 @@ async def test_las_acciones_de_todas_las_alertas_del_periodo_se_incluyen_aunque_
     alertas.append(("riesgo_preventivo", AHORA - timedelta(hours=5)))  # fuera del periodo
     async with db_session_factory() as session:
         lectura = (await session.execute(select(ThermalReadingModel).limit(1))).scalar_one()
+        # La alerta de fuera del periodo nace de una lectura capturada fuera:
+        # el periodo se ancla en la captura de la lectura inicial.
+        lectura_fuera = ThermalReadingModel(
+            device_id=DEVICE, timestamp=AHORA - timedelta(hours=5), temperatura_interna=8.5,
+            estado_conectividad="online", apertura_refrigerador=False, riesgo_efectivo="riesgo_preventivo",
+        )
+        session.add(lectura_fuera)
+        await session.flush()
         usuario = await SQLAlchemyUsuarioRepository(session).obtener_por_email("farmaceutico@farmacia.example.org")
         for i, (nivel, creada) in enumerate(alertas):
+            origen = lectura if i < esperadas else lectura_fuera
             alerta = ThermalAlertModel(
-                reading_id=lectura.id, device_id=DEVICE, nivel_riesgo=nivel, mensaje=f"{nivel}-{i}",
-                lectura_inicial_id=lectura.id, lectura_mas_reciente_id=lectura.id, created_at=creada,
+                reading_id=origen.id, device_id=DEVICE, nivel_riesgo=nivel, mensaje=f"{nivel}-{i}",
+                lectura_inicial_id=origen.id, lectura_mas_reciente_id=origen.id, created_at=creada,
             )
             session.add(alerta)
             await session.flush()
@@ -225,6 +239,62 @@ async def test_las_acciones_de_todas_las_alertas_del_periodo_se_incluyen_aunque_
     assert descripciones == sorted(f"accion-{i}" for i in range(esperadas))  # …las acciones no
     assert {a["device_id"] for a in datos["acciones"]} == {DEVICE}
     assert all(a["vigente"] for a in datos["acciones"])
+
+
+async def test_conteo_listado_y_acciones_se_anclan_en_la_captura_sin_recorte(
+    client, token_farmaceutico, db_session_factory
+):
+    """HU-38 esc. 3, sin recorte: una crítica CAPTURADA dentro del periodo y
+    RECIBIDA después de `hasta` (buffer offline) se cuenta, se lista y lleva
+    sus acciones, en el PDF y en el JSON. Y una alerta recibida dentro pero
+    capturada antes de `desde` no entra en ninguno de los tres."""
+    desde, hasta = AHORA - timedelta(hours=2), AHORA - timedelta(minutes=10)
+    async with db_session_factory() as session:
+        session.add(DeviceModel(id=DEVICE, created_at=AHORA - timedelta(days=30)))
+        await session.flush()
+        dentro = ThermalReadingModel(
+            device_id=DEVICE, timestamp=AHORA - timedelta(minutes=30), temperatura_interna=9.5,
+            estado_conectividad="online", apertura_refrigerador=False, riesgo_efectivo="excursion_critica",
+        )
+        antes = ThermalReadingModel(
+            device_id=DEVICE, timestamp=AHORA - timedelta(hours=5), temperatura_interna=8.5,
+            estado_conectividad="online", apertura_refrigerador=False, riesgo_efectivo="riesgo_preventivo",
+        )
+        session.add_all([dentro, antes])
+        await session.flush()
+        usuario = await SQLAlchemyUsuarioRepository(session).obtener_por_email("farmaceutico@farmacia.example.org")
+        for nivel, lectura, creada in (
+            ("excursion_critica", dentro, AHORA),  # recibida después de `hasta`
+            ("riesgo_preventivo", antes, AHORA - timedelta(hours=1)),  # recibida dentro, capturada antes
+        ):
+            alerta = ThermalAlertModel(
+                reading_id=lectura.id, device_id=DEVICE, nivel_riesgo=nivel, mensaje=nivel,
+                lectura_inicial_id=lectura.id, lectura_mas_reciente_id=lectura.id, created_at=creada,
+            )
+            session.add(alerta)
+            await session.flush()
+            alerta.episodio_abierto = None
+            session.add(CorrectiveActionModel(
+                alert_id=alerta.id, usuario_id=usuario.id, descripcion=f"accion-{nivel}",
+                decision="Inmovilizar", justificacion="Superó 8 °C",
+            ))
+            await session.flush()
+        await session.commit()
+
+    datos = await _reporte(db_session_factory, desde, hasta)
+
+    assert datos["truncamiento"]["alertas_truncadas"] is False
+    assert datos["estadisticas"]["episodios_por_nivel"] == {"excursion_critica": 1}
+    assert [a["mensaje"] for a in datos["alertas"]] == ["excursion_critica"]
+    assert [a["descripcion"] for a in datos["acciones"]] == ["accion-excursion_critica"]
+
+    respuesta = client.get(
+        "/api/reportes/bpa",
+        params={"fecha_desde": desde.isoformat(), "fecha_hasta": hasta.isoformat(), "device_id": DEVICE},
+        headers=auth_header(token_farmaceutico),
+    )
+    assert respuesta.status_code == 200, respuesta.text
+    assert [a["mensaje"] for a in respuesta.json()["alertas"]] == ["excursion_critica"]
 
 
 def test_las_acciones_correctivas_se_listan_todas_en_tablas_paginadas():
