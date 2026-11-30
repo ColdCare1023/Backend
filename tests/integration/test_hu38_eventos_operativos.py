@@ -288,6 +288,52 @@ async def test_hu38_esc3_un_equipo_sin_telemetria_en_todo_el_periodo_es_una_brec
     assert DEVICE_MUDO in texto
 
 
+DEVICE_RETIRADO = "FARM-HU38-EV-03"
+
+
+async def _dado_de_baja(fabrica, device_id: str, cuando: datetime) -> None:
+    async with fabrica() as session:
+        modelo = await session.get(DeviceModel, device_id)
+        modelo.activo, modelo.dado_de_baja_en, modelo.motivo_baja = False, cuando, "averia"
+        await session.commit()
+
+
+async def test_hu38_esc3_el_silencio_tras_la_baja_del_equipo_no_es_una_brecha(
+    client, token_admin, token_farmaceutico, db_session_factory
+):
+    """HU-38 esc. 3 / HU-43: un nodo dado de baja deja de reportar a propósito;
+    el silencio posterior a la baja no es una brecha (ni «en curso»), y un
+    equipo retirado antes del período no aporta ninguna."""
+    _alta(client, token_admin)
+    for device_id in (DEVICE_MUDO, DEVICE_RETIRADO):
+        respuesta = client.post(
+            "/api/dispositivos",
+            json={"device_id": device_id, "ubicacion": "Cámara 2", "sensores_habilitados": ["ds18b20"]},
+            headers=auth_header(token_admin),
+        )
+        assert respuesta.status_code == 201, respuesta.text
+    for device_id in (DEVICE, DEVICE_MUDO, DEVICE_RETIRADO):
+        await _registrado_hace(db_session_factory, device_id, timedelta(days=3))
+    inicio = AHORA - timedelta(hours=12)
+    await _sembrar_lecturas(db_session_factory, DEVICE, inicio, 6)
+    baja = inicio + timedelta(hours=2)
+    await _dado_de_baja(db_session_factory, DEVICE, baja)  # a mitad del período
+    await _dado_de_baja(db_session_factory, DEVICE_RETIRADO, AHORA - timedelta(days=2))  # antes del período
+
+    eventos = (
+        await _reporte(db_session_factory, AHORA - timedelta(days=1), HASTA_FUTURO, device_id=None)
+    )["eventos_operativos"]
+
+    del_retirado_a_mitad = [b for b in eventos["brechas"] if b["device_id"] == DEVICE]
+    assert del_retirado_a_mitad, "el silencio antes de la primera lectura y hasta la baja sí cuenta"
+    assert all(b["hasta"] <= baja and not b["abierta"] for b in del_retirado_a_mitad)
+    [final] = [b for b in del_retirado_a_mitad if b["desde"] == inicio + timedelta(seconds=50)]
+    assert final["hasta"] == baja  # de su última lectura a la baja, no hasta ahora
+    assert not [b for b in eventos["brechas"] if b["device_id"] == DEVICE_RETIRADO]
+    [mudo] = [b for b in eventos["brechas"] if b["device_id"] == DEVICE_MUDO]
+    assert mudo["abierta"] is True  # el equipo activo sigue contando
+
+
 # ── Maquetación: todas las filas, en tablas paginadas ─────────────────────
 
 

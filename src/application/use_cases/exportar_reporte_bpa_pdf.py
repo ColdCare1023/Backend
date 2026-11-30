@@ -333,11 +333,17 @@ class ExportarReporteBPAPDFUseCase:
                 )
             buffer.sort(key=lambda e: e["desde"] or e["hasta"] or desde)
         for d in dispositivos:
+            # HU-43: tras la baja el nodo calla a propósito; ese silencio no es
+            # una brecha. El tramo útil del equipo termina en su baja.
+            baja = _como_utc(d["dado_de_baja_en"]) if d.get("dado_de_baja_en") else None
+            hasta_equipo = min(hasta, baja) if baja else hasta
+            if hasta_equipo <= desde:
+                continue
             umbral = umbral_sin_datos(d.get("intervalo_reporte_segundos"), self._n_intervalos_sin_datos)
             del_equipo, _ = await detectar_brechas(
-                self._lectura_repository, d["id"], desde, hasta,
+                self._lectura_repository, d["id"], desde, hasta_equipo,
                 umbral_segundos=umbral,
-                resumen=await self._lectura_repository.resumir_periodo(d["id"], desde, hasta),
+                resumen=await self._lectura_repository.resumir_periodo(d["id"], desde, hasta_equipo),
                 ahora=ahora,
                 registrado_en=_como_utc(d["created_at"]) if d.get("created_at") else None,
                 episodios=episodios_por_equipo.get(d["id"], []),
