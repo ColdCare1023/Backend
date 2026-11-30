@@ -15,6 +15,7 @@ import contextlib
 
 import pytest
 from sqlalchemy import text
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import create_async_engine
 
 from src.infrastructure.config import Settings
@@ -138,10 +139,73 @@ async def test_si_pierde_el_candado_y_otra_lo_toma_deja_de_consumir(dsn, monkeyp
             await _esperar_candado(b)
             await _esperar(lambda: activos.get("instancia_a") is False)
             assert a.estado()["lock_adquirido"] is False
+            # A nunca termina la sesión de otra instancia: B conserva el candado.
+            await asyncio.sleep(0.6)
+            assert await b.vigente() is True
+            assert a.estado()["situacion"] == "ocupado"
     finally:
         await a.liberar()
         await b.liberar()
         await motor.dispose()
+
+
+class _ConexionRota:
+    """Lado cliente de una conexión cortada (red, half-open): falla al usarla,
+    pero el servidor no se enteró y su sesión sigue reteniendo el candado."""
+
+    async def execute(self, *_a, **_k):
+        raise ConnectionResetError("conexión cortada")
+
+    async def commit(self) -> None:  # pragma: no cover
+        return None
+
+    async def invalidate(self) -> None:
+        return None
+
+    async def close(self) -> None:
+        return None
+
+
+@pytest.mark.asyncio
+async def test_si_el_candado_lo_retiene_su_propia_sesion_zombi_la_termina_y_sigue_consumiendo(dsn, monkeypatch):
+    """La conexión del candado de A se corta del lado de A, pero el servidor
+    mantiene la sesión (keepalive TCP de 2 h): sin esto nadie podía consumir.
+    A reconoce su propia sesión (pid y backend_start), la termina y recupera
+    el candado sin desconectar el consumidor."""
+    arranques: list[str] = []
+
+    async def consumidor_falso(settings, manejador):
+        arranques.append(manejador.__name__)
+        await asyncio.sleep(3600)
+
+    monkeypatch.setattr(mqtt_client, "consumir_con_reconexion", consumidor_falso)
+
+    async def instancia_a(client, message):  # pragma: no cover
+        return None
+
+    a = ExclusionInstancia(dsn, CLAVE)
+    b = ExclusionInstancia(dsn, CLAVE)
+    zombi = None
+    try:
+        async with mqtt_client.mqtt_session(_settings(0.1), instancia_a, a) as tarea:
+            await _esperar(lambda: arranques == ["instancia_a"] and a.estado()["lock_adquirido"])
+            zombi, a._conexion = a._conexion, _ConexionRota()
+            # A comprueba, ve la conexión rota y recupera el candado.
+            await _esperar(lambda: a._conexion is not None and a._conexion is not zombi
+                           and not isinstance(a._conexion, _ConexionRota))
+            await asyncio.sleep(0.3)
+            assert a.estado()["lock_adquirido"] is True
+            assert arranques == ["instancia_a"]  # el consumidor nunca se cortó
+            assert not tarea.done()
+            assert await b.adquirir() is False
+            with pytest.raises(DBAPIError):
+                await zombi.execute(text("SELECT 1"))  # la sesión zombi fue terminada
+    finally:
+        if zombi is not None:
+            with contextlib.suppress(Exception):
+                await zombi.invalidate()
+        await a.liberar()
+        await b.liberar()
 
 
 async def _esperar_candado(exclusion: ExclusionInstancia, limite_s: float = 5.0) -> None:

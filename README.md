@@ -155,8 +155,11 @@ mantiene mientras vive. Si otra instancia lo tiene (solape de un redeploy, un ar
 proceso **no** se conecta al broker —con el `client_id` fijo expulsaría al consumidor activo—, lo deja en el log
 (WARNING) y en `/health/detalle` (`mqtt.exclusion_instancia.lock_adquirido=false`, `status=degradado`) y
 reintenta cada `MQTT_EXCLUSION_REINTENTO_SEGUNDOS`; al cerrarse la otra, toma el relevo. El candado se suelta
-después de desconectar del broker. Si la conexión del candado se corta y otra instancia lo toma, esta deja de
-consumir. Con SQLite (pruebas, desarrollo) es un no-op. Sigue siendo necesario `numReplicas: 1`: el candado
+después de desconectar del broker. Si la conexión del candado se corta, el proceso intenta recuperarlo: si lo
+retiene su propia sesión anterior (conexión half-open que el servidor aún no cerró), la termina
+(`pg_terminate_backend`, solo si coinciden pid y `backend_start`) y sigue; si lo tiene otra instancia o
+PostgreSQL no responde, deja de consumir (solo consume con el candado comprobado; la sesión persistente del
+broker retiene los mensajes). Cada consulta del candado tiene un tiempo máximo de 5 s. Con SQLite (pruebas, desarrollo) es un no-op. Sigue siendo necesario `numReplicas: 1`: el candado
 protege el consumidor MQTT, no el resto del estado en memoria.
 
 **Reconexión MQTT (HU-12 esc. 3).** Si el broker cae, la ingesta reintenta con espera creciente (1, 2, 4… hasta

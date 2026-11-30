@@ -145,3 +145,99 @@ async def test_el_lifespan_suelta_el_candado_despues_de_desconectar_del_broker(m
         assert app.state.exclusion_mqtt.url == ajustes.database_url
 
     assert orden == ["conectar", "desconectar", "liberar"]
+
+
+@pytest.mark.asyncio
+async def test_si_pierde_el_candado_y_postgres_no_responde_deja_de_consumir(monkeypatch):
+    """D10: con la conexión del candado perdida y PostgreSQL sin responder no
+    se sabe quién lo tiene (en una partición parcial, otra instancia pudo
+    tomarlo y conectarse con el mismo client_id). Sin candado comprobado no se
+    consume: se desconecta y se vuelve a la espera."""
+    activos: list[bool] = []
+
+    async def consumidor(settings, manejador):
+        activos.append(True)
+        try:
+            await asyncio.sleep(3600)
+        finally:
+            activos[-1] = False
+
+    monkeypatch.setattr(mqtt_client, "consumir_con_reconexion", consumidor)
+
+    class _PierdePostgres:
+        def __init__(self) -> None:
+            self.intentos = 0
+
+        async def adquirir(self) -> bool:
+            self.intentos += 1
+            if self.intentos == 1:
+                return True
+            raise ConnectionRefusedError("sin base")
+
+        async def vigente(self) -> bool:
+            return False
+
+    exclusion = _PierdePostgres()
+
+    async def manejador(client, message):  # pragma: no cover
+        return None
+
+    async with mqtt_client.mqtt_session(_settings(), manejador, exclusion) as tarea:
+        while exclusion.intentos < 4:
+            await asyncio.sleep(0.01)
+        assert not tarea.done()
+        assert activos == [False]
+
+
+class _ConexionColgada:
+    """Conexión half-open: la consulta no vuelve nunca."""
+
+    def __init__(self) -> None:
+        self.invalidada = False
+
+    async def execute(self, *_a, **_k):
+        await asyncio.sleep(3600)
+
+    async def commit(self) -> None:  # pragma: no cover
+        return None
+
+    async def invalidate(self) -> None:
+        self.invalidada = True
+
+    async def close(self) -> None:
+        return None
+
+
+@pytest.mark.asyncio
+async def test_comprobar_el_candado_en_una_conexion_colgada_vence_el_tiempo_maximo():
+    exclusion = ExclusionInstancia("postgresql+asyncpg://u:p@127.0.0.1:1/x", 1, timeout_s=0.05)
+    colgada = _ConexionColgada()
+    exclusion._conexion = colgada
+    exclusion._marcar("adquirido")
+
+    assert await asyncio.wait_for(exclusion.vigente(), timeout=2) is False
+    assert colgada.invalidada is True
+    assert exclusion.estado()["lock_adquirido"] is False
+    assert exclusion.estado()["situacion"] == "sin_conexion"
+    await exclusion.liberar()
+
+
+@pytest.mark.asyncio
+async def test_tomar_el_candado_con_postgres_sin_responder_vence_el_tiempo_maximo():
+    from types import SimpleNamespace
+
+    exclusion = ExclusionInstancia("postgresql+asyncpg://u:p@127.0.0.1:1/x", 1, timeout_s=0.05)
+    await exclusion._motor.dispose()
+
+    async def conectar_colgado():
+        await asyncio.sleep(3600)
+
+    async def desechar() -> None:
+        return None
+
+    exclusion._motor = SimpleNamespace(connect=conectar_colgado, dispose=desechar)
+
+    with pytest.raises(TimeoutError):
+        await asyncio.wait_for(exclusion.adquirir(), timeout=2)
+    assert exclusion.estado()["situacion"] == "sin_conexion"
+    await exclusion.liberar()

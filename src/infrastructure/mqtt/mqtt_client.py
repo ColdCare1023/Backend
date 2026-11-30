@@ -435,8 +435,11 @@ async def consumir_con_exclusion(
     client_id y conectar la expulsaría. Se reintenta cada
     `mqtt_exclusion_reintento_segundos`, de modo que en un redeploy la
     instancia nueva toma el relevo en cuanto la anterior cierra. Mientras
-    consume se comprueba el candado con la misma cadencia: si su conexión se
-    cortó y otra instancia lo tomó, esta deja de consumir.
+    consume se comprueba el candado con la misma cadencia. Si su conexión se
+    cortó, se intenta recuperar (si lo retiene la sesión zombi de este mismo
+    proceso, `ExclusionInstancia` la termina); si lo tiene otra instancia o
+    PostgreSQL no responde, este proceso deja de consumir: solo se consume con
+    el candado comprobado.
     """
     reintento = settings.mqtt_exclusion_reintento_segundos
     avisado = False
@@ -475,10 +478,17 @@ async def consumir_con_exclusion(
                     continue
                 try:
                     recuperado = await exclusion.adquirir()
-                except Exception:
-                    # PostgreSQL inaccesible: tampoco otra instancia puede
-                    # tomar el candado ahora; se sigue consumiendo.
-                    continue
+                except Exception as exc:
+                    # Sin candado comprobado no se consume: en una partición
+                    # parcial (solo este proceso pierde PostgreSQL) el servidor
+                    # suelta la sesión, otra instancia lo toma y se conecta con
+                    # el mismo client_id. Sin base tampoco se pueden persistir
+                    # lecturas; la sesión persistente del broker las retiene.
+                    logger.warning(
+                        "Se perdió el candado de instancia y PostgreSQL no responde (%s): "
+                        "se desconecta el consumidor MQTT de este proceso.", type(exc).__name__,
+                    )
+                    break
                 if not recuperado:
                     logger.warning(
                         "Se perdió el candado de instancia y otra instancia lo tomó: "
