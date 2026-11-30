@@ -4,7 +4,7 @@ import logging
 import ssl
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
 import aiomqtt
@@ -43,6 +43,13 @@ CAPACIDAD_COLA_DISPOSITIVO = 200
 # Cubre lo que el nodo puede tener pendiente (CAPACIDAD_EVENTOS_PUERTA = 200
 # en LittleFS más CAPACIDAD_EVENTOS_RAM = 24, firmware `config.h`).
 CAPACIDAD_EVENTOS_DISPOSITIVO = 256
+# Como LimitadorAuditoria (HU-44): un aviso de descarte por cola y tipo en cada
+# ventana, con los suprimidos desde el anterior. Sin tope, una ráfaga de miles
+# de mensajes de un equipo eran miles de líneas síncronas en el bucle de
+# eventos que también atiende HTTP. El contador de ESTADO_CONEXION los cuenta
+# todos. (El limitador de HU-44 vive en `interface` y vuelca sus claves a la
+# bitácora de retención, por eso no se reutiliza aquí.)
+SEGUNDOS_AVISO_DESCARTE = 60.0
 SEGUNDOS_VACIADO_COLAS = 10.0
 
 # HU-07: el manejador recibe también el cliente activo, no solo el mensaje.
@@ -167,6 +174,18 @@ class _ColaEquipo:
     lecturas: int = 0
     eventos: int = 0
     descartes: int = 0
+    # es_lectura -> [instante del último aviso, avisos suprimidos desde entonces]
+    avisos: dict[bool, list] = field(default_factory=dict)
+
+    def permitir_aviso(self, es_lectura: bool) -> int | None:
+        """Suprimidos desde el aviso anterior si toca avisar; None si no."""
+        ahora = _monotonic()
+        previo = self.avisos.get(es_lectura)
+        if previo is None or ahora - previo[0] >= SEGUNDOS_AVISO_DESCARTE:
+            self.avisos[es_lectura] = [ahora, 0]
+            return previo[1] if previo else 0
+        previo[1] += 1
+        return None
 
     def admite(self, es_lectura: bool) -> bool:
         if es_lectura:
@@ -256,6 +275,7 @@ async def consumir_mensajes(client: aiomqtt.Client, manejador: MensajeHandler) -
         for tarea in trabajadores:
             tarea.cancel()
         await asyncio.gather(*trabajadores, return_exceptions=True)
+        _informar_avisos_suprimidos(colas)
 
 
 def _registrar_descarte(
@@ -273,19 +293,43 @@ def _registrar_descarte(
         ESTADO_CONEXION.eventos_perdidos_cola_llena += 1
         consecuencia = "evento PERDIDO: no tiene acuse lógico y el nodo no lo reenvía"
         tope = CAPACIDAD_EVENTOS_DISPOSITIVO
+    suprimidos = cola.permitir_aviso(es_lectura)
+    if suprimidos is None:
+        return
     logger.warning(
         "Cola MQTT %s llena (%d %s en espera); mensaje de %s en topic %s: %s "
-        "(descartes de esa cola en la sesión: %d; total desde el arranque: %d, eventos perdidos: %d).",
-        "propia" if clave else "compartida",
+        "(avisos suprimidos desde el anterior: %d; descartes de esa cola en la sesión: %d; "
+        "total desde el arranque: %d, eventos perdidos: %d).",
+        _nombre_cola(clave),
         tope,
         "lecturas" if es_lectura else "eventos",
         equipo or "<sin device_id>",
         message.topic,
         consecuencia,
+        suprimidos,
         cola.descartes,
         ESTADO_CONEXION.descartados_cola_llena,
         ESTADO_CONEXION.eventos_perdidos_cola_llena,
     )
+
+
+def _nombre_cola(clave: str) -> str:
+    return f"propia de {clave}" if clave else "compartida"
+
+
+def _informar_avisos_suprimidos(colas: dict[str, _ColaEquipo]) -> None:
+    """Al cerrar la sesión, lo que el límite de avisos solo contó."""
+    for clave, cola in colas.items():
+        for es_lectura, (_, suprimidos) in cola.avisos.items():
+            if suprimidos:
+                logger.warning(
+                    "Cola MQTT %s: %d avisos de %s suprimidos desde el último (fin de la sesión; "
+                    "descartes de esa cola en la sesión: %d).",
+                    _nombre_cola(clave),
+                    suprimidos,
+                    "lecturas descartadas" if es_lectura else "eventos perdidos",
+                    cola.descartes,
+                )
 
 
 async def _vaciar(colas: dict[str, _ColaEquipo]) -> None:
@@ -295,7 +339,13 @@ async def _vaciar(colas: dict[str, _ColaEquipo]) -> None:
     try:
         await asyncio.wait_for(asyncio.gather(*pendientes), SEGUNDOS_VACIADO_COLAS)
     except TimeoutError:
-        logger.warning("Quedaron mensajes MQTT sin procesar al cerrar la sesión; el nodo los reenviará.")
+        # Las lecturas sin acuse vuelven desde LittleFS; los eventos no.
+        logger.warning(
+            "Quedaron mensajes MQTT sin procesar al cerrar la sesión: %d lecturas en espera (el nodo las "
+            "reenviará) y %d eventos en espera (se pierden), además de los que estaban en curso.",
+            sum(cola.lecturas for cola in colas.values()),
+            sum(cola.eventos for cola in colas.values()),
+        )
 
 
 async def suscribir_o_fallar(client: aiomqtt.Client, topic: str) -> None:

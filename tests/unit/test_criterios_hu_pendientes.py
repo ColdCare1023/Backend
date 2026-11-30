@@ -94,6 +94,16 @@ class _ClienteQueCede(_Cliente):
         return generador()
 
 
+@pytest.fixture
+def caplog_mqtt(monkeypatch, caplog):
+    """`caplog` para los avisos del despachador. alembic.fileConfig
+    (test_migraciones) deshabilita los loggers existentes; sin esto las pruebas
+    de avisos dependen del orden de ejecución."""
+    monkeypatch.setattr(mqtt_client.logger, "disabled", False)
+    monkeypatch.setattr(mqtt_client.logger, "propagate", True)
+    return caplog
+
+
 class _ClienteConRafaga(_Cliente):
     """Como aiomqtt 2.5.1 al reconectar con sesión persistente: el broker
     entrega de golpe lo acumulado y `MessagesIterator.__anext__` lo reparte con
@@ -142,7 +152,7 @@ async def test_hu12_un_equipo_lento_no_retrasa_a_otro_y_cada_uno_conserva_su_ord
 
 
 @pytest.mark.asyncio
-async def test_hu12_esc2_cola_llena_de_un_equipo_no_detiene_a_otro_y_el_descarte_se_audita(caplog):
+async def test_hu12_esc2_cola_llena_de_un_equipo_no_detiene_a_otro_y_el_descarte_se_audita(caplog_mqtt):
     """HU-12 esc. 2: «un mensaje no bloquea el procesamiento de los demás». Con la
     cola del equipo LENTO llena, el despachador esperaba en `put()` y el mensaje
     de RAPIDO no se repartía hasta que LENTO liberara espacio (bloqueo de cabeza
@@ -163,7 +173,7 @@ async def test_hu12_esc2_cola_llena_de_un_equipo_no_detiene_a_otro_y_el_descarte
 
     # 1 en curso + `capacidad` en cola + 3 que ya no caben.
     mensajes = [_Mensaje("LENTO", n) for n in range(1, capacidad + 5)] + [_Mensaje("RAPIDO", 1)]
-    with caplog.at_level("WARNING", logger="infrastructure.mqtt.mqtt_client"):
+    with caplog_mqtt.at_level("WARNING", logger="infrastructure.mqtt.mqtt_client"):
         await asyncio.wait_for(mqtt_client.consumir_mensajes(_ClienteQueCede(mensajes), manejador), 5)
 
     assert atendidos.index(("RAPIDO", 1)) < atendidos.index(("LENTO", 1))
@@ -172,8 +182,13 @@ async def test_hu12_esc2_cola_llena_de_un_equipo_no_detiene_a_otro_y_el_descarte
     # manejador, así que tampoco recibe acuse lógico.
     assert lento == list(range(1, capacidad + 2))
     assert mqtt_client.ESTADO_CONEXION.descartados_cola_llena - descartes_antes == 3
-    avisos = [r.getMessage() for r in caplog.records if "descartada" in r.getMessage()]
-    assert len(avisos) == 3 and all("LENTO" in aviso for aviso in avisos)
+    # Un aviso por ventana (no uno por mensaje: en una ráfaga serían miles de
+    # líneas síncronas en el bucle que también atiende HTTP) y, al cerrar la
+    # sesión, cuántos se suprimieron; el contador sí los cuenta todos.
+    avisos = [r.getMessage() for r in caplog_mqtt.records if "lectura descartada sin acuse" in r.getMessage()]
+    assert len(avisos) == 1 and "LENTO" in avisos[0]
+    resumen = [r.getMessage() for r in caplog_mqtt.records if "fin de la sesión" in r.getMessage()]
+    assert len(resumen) == 1 and "LENTO" in resumen[0] and "2 avisos de lecturas descartadas" in resumen[0]
 
 
 @pytest.mark.asyncio
@@ -210,7 +225,7 @@ async def test_hu12_esc2_equipos_por_encima_del_tope_comparten_cola_sin_bloquear
 
 
 @pytest.mark.asyncio
-async def test_hu12_esc2_rafaga_al_reconectar_solo_descarta_lecturas_y_ningun_evento_se_pierde(monkeypatch, caplog):
+async def test_hu12_esc2_rafaga_al_reconectar_solo_descarta_lecturas_y_ningun_evento_se_pierde(monkeypatch, caplog_mqtt):
     """HU-12 esc. 2: la ráfaga de la sesión persistente llena la cola de E1 con
     un manejador sano. Solo se descartan lecturas (sin acuse: el nodo las
     conserva en LittleFS y las reenvía). Los eventos (puerta, conmutación,
@@ -232,7 +247,7 @@ async def test_hu12_esc2_rafaga_al_reconectar_solo_descarta_lecturas_y_ningun_ev
     mensajes.insert(20, _Mensaje("E1", 1000, "eventos"))  # puerta
     mensajes.insert(40, _Mensaje("E1", 2000, "eventos"))  # conmutacion_respaldo
     mensajes += [_Mensaje("E1", 3000, "eventos"), _Mensaje("E2", 1)]  # lwt_offline al final
-    with caplog.at_level("WARNING", logger="infrastructure.mqtt.mqtt_client"):
+    with caplog_mqtt.at_level("WARNING", logger="infrastructure.mqtt.mqtt_client"):
         await asyncio.wait_for(mqtt_client.consumir_mensajes(_ClienteConRafaga(mensajes), manejador), 5)
 
     descartes = mqtt_client.ESTADO_CONEXION.descartados_cola_llena - descartes_antes
@@ -247,13 +262,15 @@ async def test_hu12_esc2_rafaga_al_reconectar_solo_descarta_lecturas_y_ningun_ev
     e1 = [orden for equipo, _, orden in atendidos if equipo == "E1"]
     assert e1 == [orden for orden in llegada if orden in set(e1)]
     assert mqtt_client.ESTADO_CONEXION.eventos_perdidos_cola_llena == perdidos_antes
-    avisos = [r.getMessage() for r in caplog.records]
+    avisos = [r.getMessage() for r in caplog_mqtt.records]
     assert not any("PERDIDO" in aviso for aviso in avisos)
-    assert all("reenviará" in aviso for aviso in avisos if "descartada" in aviso)
+    descartadas = [aviso for aviso in avisos if "lectura descartada sin acuse" in aviso]
+    # Toda la ráfaga cae en una ventana: un solo aviso, que dice que se reenvía.
+    assert len(descartadas) == 1 and "reenviará" in descartadas[0]
 
 
 @pytest.mark.asyncio
-async def test_hu12_esc2_evento_sin_sitio_en_su_reserva_se_registra_como_perdido(monkeypatch, caplog):
+async def test_hu12_esc2_evento_sin_sitio_en_su_reserva_se_registra_como_perdido(monkeypatch, caplog_mqtt):
     """HU-12 esc. 2: los eventos tienen una reserva propia por equipo. Solo si
     esa reserva se agota (un nodo que inunda su tópico de eventos) se descarta
     un evento, y el aviso y el contador dicen que se PERDIÓ: no hay reenvío."""
@@ -272,14 +289,76 @@ async def test_hu12_esc2_evento_sin_sitio_en_su_reserva_se_registra_como_perdido
 
     # 1 en curso + 2 en la reserva + 2 que ya no caben.
     mensajes = [_Mensaje("LENTO", n, "eventos") for n in range(1, 6)] + [_Mensaje("RAPIDO", 1)]
-    with caplog.at_level("WARNING", logger="infrastructure.mqtt.mqtt_client"):
+    with caplog_mqtt.at_level("WARNING", logger="infrastructure.mqtt.mqtt_client"):
         await asyncio.wait_for(mqtt_client.consumir_mensajes(_ClienteQueCede(mensajes), manejador), 5)
 
     assert atendidos.index(("RAPIDO", 1)) < atendidos.index(("LENTO", 1))
     assert [orden for equipo, orden in atendidos if equipo == "LENTO"] == [1, 2, 3]
     assert mqtt_client.ESTADO_CONEXION.eventos_perdidos_cola_llena - perdidos_antes == 2
-    perdidos = [r.getMessage() for r in caplog.records if "PERDIDO" in r.getMessage()]
+    perdidos = [r.getMessage() for r in caplog_mqtt.records if "PERDIDO" in r.getMessage()]
     assert perdidos and all("LENTO" in aviso and "reenviará" not in aviso for aviso in perdidos)
+
+
+@pytest.mark.asyncio
+async def test_hu12_esc2_avisos_de_descarte_limitados_por_ventana_y_por_tipo(monkeypatch, caplog_mqtt):
+    """HU-12 esc. 2: el aviso de descarte se limita por cola y tipo con una
+    ventana (como LimitadorAuditoria en HU-44) e informa los suprimidos desde el
+    anterior. Una inundación de lecturas no tapa el aviso de un evento perdido."""
+    monkeypatch.setattr(mqtt_client, "CAPACIDAD_COLA_DISPOSITIVO", 1)
+    monkeypatch.setattr(mqtt_client, "CAPACIDAD_EVENTOS_DISPOSITIVO", 1)
+    ventana = mqtt_client.SEGUNDOS_AVISO_DESCARTE
+    # Un instante por descarte: lecturas en 0, 1, ventana+1; evento en 2.
+    instantes = iter([0.0, 1.0, 2.0, ventana + 1])
+    monkeypatch.setattr(mqtt_client, "_monotonic", lambda: next(instantes))
+    liberar = asyncio.Event()
+
+    async def manejador(_cliente, mensaje):
+        if mensaje.orden == 0:
+            await liberar.wait()
+        if mensaje.topic.startswith("farmacias/OTRO/"):
+            liberar.set()
+
+    mensajes = [
+        _Mensaje("E1", 0),  # en curso, atascado
+        _Mensaje("E1", 1),  # ocupa la única plaza de lecturas
+        _Mensaje("E1", 2),  # descartada: aviso (t=0)
+        _Mensaje("E1", 3),  # descartada: suprimido (t=1)
+        _Mensaje("E1", 10, "eventos"),  # ocupa la reserva de eventos
+        _Mensaje("E1", 11, "eventos"),  # perdido: aviso propio aunque haya uno de lecturas en la ventana (t=2)
+        _Mensaje("E1", 4),  # descartada tras la ventana: aviso con 1 suprimido
+        _Mensaje("OTRO", 1),
+    ]
+    with caplog_mqtt.at_level("WARNING", logger="infrastructure.mqtt.mqtt_client"):
+        await asyncio.wait_for(mqtt_client.consumir_mensajes(_ClienteQueCede(mensajes), manejador), 5)
+
+    lecturas = [r.getMessage() for r in caplog_mqtt.records if "lectura descartada sin acuse" in r.getMessage()]
+    assert len(lecturas) == 2
+    assert "avisos suprimidos desde el anterior: 0" in lecturas[0]
+    assert "avisos suprimidos desde el anterior: 1" in lecturas[1]
+    perdidos = [r.getMessage() for r in caplog_mqtt.records if "PERDIDO" in r.getMessage()]
+    assert len(perdidos) == 1 and "farmacias/E1/eventos" in perdidos[0]
+    # Nada quedó suprimido sin informar al cerrar la sesión.
+    assert not [r for r in caplog_mqtt.records if "fin de la sesión" in r.getMessage()]
+
+
+@pytest.mark.asyncio
+async def test_hu12_esc2_al_cerrar_la_sesion_el_aviso_distingue_lecturas_de_eventos_sin_procesar(monkeypatch, caplog_mqtt):
+    """HU-12 esc. 2: si el vaciado de las colas vence al cerrar la sesión, el
+    aviso no afirma que «el nodo los reenviará» también para los eventos, que
+    no se reenvían: dice cuántos de cada tipo quedaron."""
+    monkeypatch.setattr(mqtt_client, "SEGUNDOS_VACIADO_COLAS", 0.01)
+
+    async def manejador(_cliente, _mensaje):
+        await asyncio.Event().wait()  # nunca termina
+
+    mensajes = [_Mensaje("E1", 0), _Mensaje("E1", 1), _Mensaje("E1", 2, "eventos")]
+    with caplog_mqtt.at_level("WARNING", logger="infrastructure.mqtt.mqtt_client"):
+        await asyncio.wait_for(mqtt_client.consumir_mensajes(_ClienteQueCede(mensajes), manejador), 5)
+
+    avisos = [r.getMessage() for r in caplog_mqtt.records if "sin procesar" in r.getMessage()]
+    assert len(avisos) == 1
+    assert "1 lecturas en espera (el nodo las reenviará)" in avisos[0]
+    assert "1 eventos en espera (se pierden)" in avisos[0]
 
 
 def _alerta(nivel: str, n: int) -> dict:
