@@ -34,7 +34,15 @@ _monotonic = time.monotonic
 
 # HU-12: colas por equipo. Topes para que la memoria no crezca sin límite.
 MAX_COLAS_DISPOSITIVO = 256
+# Lecturas en espera por cola. Pasado el tope se descartan sin acuse: el nodo
+# las conserva en LittleFS hasta el ACK lógico y las reenvía.
 CAPACIDAD_COLA_DISPOSITIVO = 200
+# HU-12 esc. 2: reserva aparte para `/eventos` en cada cola. Un evento no tiene
+# acuse lógico: el nodo lo retira con el PUBACK del broker (BitacoraPuerta) y
+# el LWT lo publica el broker una sola vez, así que descartarlo es perderlo.
+# Cubre lo que el nodo puede tener pendiente (CAPACIDAD_EVENTOS_PUERTA = 200
+# en LittleFS más CAPACIDAD_EVENTOS_RAM = 24, firmware `config.h`).
+CAPACIDAD_EVENTOS_DISPOSITIVO = 256
 SEGUNDOS_VACIADO_COLAS = 10.0
 
 # HU-07: el manejador recibe también el cliente activo, no solo el mensaje.
@@ -62,6 +70,8 @@ class EstadoConexionMQTT:
     # HU-12 esc. 2: mensajes descartados desde el arranque porque la cola de su
     # equipo estaba llena (ver `consumir_mensajes`).
     descartados_cola_llena: int = 0
+    # De esos, eventos: no se reenvían, así que son pérdidas reales.
+    eventos_perdidos_cola_llena: int = 0
     _conectado_en: float | None = None
 
     def marcar(self, conectado: bool) -> None:
@@ -140,53 +150,103 @@ def _clave_dispositivo(topic: str) -> str:
     return partes[1] if len(partes) > 1 else ""
 
 
+def _es_lectura(topic: str) -> bool:
+    """Solo `/lecturas` tiene ACK lógico y reenvío desde LittleFS (HU-07). Todo
+    lo demás se trata como evento: no se reenvía si se descarta."""
+    return topic.endswith("/lecturas")
+
+
+@dataclass
+class _ColaEquipo:
+    """Cola de un equipo (o la compartida). Sin `maxsize`: el tope se lleva por
+    tipo, para que las lecturas en espera no le quiten sitio a un evento. En
+    total caben CAPACIDAD_COLA_DISPOSITIVO + CAPACIDAD_EVENTOS_DISPOSITIVO."""
+
+    cola: asyncio.Queue
+    # En espera; el que se está atendiendo ya no cuenta.
+    lecturas: int = 0
+    eventos: int = 0
+    descartes: int = 0
+
+    def admite(self, es_lectura: bool) -> bool:
+        if es_lectura:
+            return self.lecturas < CAPACIDAD_COLA_DISPOSITIVO
+        return self.eventos < CAPACIDAD_EVENTOS_DISPOSITIVO
+
+    def encolar(self, message: aiomqtt.Message, es_lectura: bool) -> None:
+        if es_lectura:
+            self.lecturas += 1
+        else:
+            self.eventos += 1
+        self.cola.put_nowait((message, es_lectura))
+
+    async def sacar(self) -> aiomqtt.Message:
+        message, es_lectura = await self.cola.get()
+        if es_lectura:
+            self.lecturas -= 1
+        else:
+            self.eventos -= 1
+        return message
+
+
 async def consumir_mensajes(client: aiomqtt.Client, manejador: MensajeHandler) -> None:
     """HU-12 esc. 2: una cola por equipo. Los mensajes de un mismo nodo conservan
     su orden (FIFO, HU-07) y un equipo lento no retrasa a los demás.
 
-    Cada cola es acotada y el reparto NUNCA espera: si la cola de un equipo está
-    llena, ese mensaje se descarta y se registra, sin acuse lógico. Antes el
-    despachador esperaba en `put()` y, con una sola cola llena, dejaba de
-    repartir los mensajes de TODOS los equipos (bloqueo de cabeza de línea).
-    Esperar tampoco acotaba la memoria: aiomqtt ya envió el PUBACK al broker y
-    sigue acumulando lo entrante en su propia cola, que no tiene tope.
+    Cada cola es acotada y el reparto NUNCA espera. Antes el despachador
+    esperaba en `put()` y, con una sola cola llena, dejaba de repartir los
+    mensajes de TODOS los equipos (bloqueo de cabeza de línea). Esperar
+    tampoco acotaba la memoria: aiomqtt ya envió el PUBACK al broker y sigue
+    acumulando lo entrante en su propia cola, que no tiene tope.
 
-    Descartar no pierde lecturas: el nodo solo libera un registro de LittleFS
-    con el ACK lógico `committed`/`duplicate` (HU-07/HU-11), así que lo
-    reenvía. Lo aceptado de un equipo se procesa en orden de llegada; el
-    reenvío de un descartado llega después, como cualquier reintento.
+    El tope es por tipo de mensaje, porque solo uno tiene reenvío:
+
+    - Lecturas: pasadas CAPACIDAD_COLA_DISPOSITIVO en espera, la nueva se
+      descarta sin acuse. No se pierde: el nodo solo libera un registro de
+      LittleFS con el ACK lógico `committed`/`duplicate` (HU-07/HU-11), así que
+      la reenvía; llega después, como cualquier reintento. Pasa, por ejemplo,
+      con la ráfaga de la sesión persistente al reconectar: aiomqtt la reparte
+      más rápido de lo que un manejador sano la persiste.
+    - Eventos (LWT, puerta, conmutación de respaldo…): tienen su propia
+      reserva, CAPACIDAD_EVENTOS_DISPOSITIVO, que las lecturas no ocupan. Solo
+      si esa reserva se agota (un nodo que inunda su tópico de eventos) se
+      descarta un evento, y eso SÍ es una pérdida: se cuenta aparte.
+
+    Lecturas y eventos de un equipo comparten la cola, así que lo aceptado se
+    procesa en su orden de llegada (FIFO, HU-07).
 
     Pasados MAX_COLAS_DISPOSITIVO equipos en la sesión, los nuevos comparten
     una única cola: se atienden en serie entre ellos (uno lento retrasa al
     resto de ese grupo, no a los equipos con cola propia) y comparten también
-    su capacidad y su descarte.
+    sus topes y su descarte.
     """
-    colas: dict[str, asyncio.Queue] = {}
+    colas: dict[str, _ColaEquipo] = {}
     trabajadores: list[asyncio.Task] = []
-    descartes_por_equipo: dict[str, int] = {}
 
-    async def trabajar(cola: asyncio.Queue) -> None:
+    async def trabajar(cola: _ColaEquipo) -> None:
         while True:
-            message = await cola.get()
+            message = await cola.sacar()
             try:
                 await _atender_mensaje(client, message, manejador)
             finally:
-                cola.task_done()
+                cola.cola.task_done()
 
     try:
         # En aiomqtt 2.x `messages` es una propiedad, no un método.
         async for message in client.messages:
-            equipo = _clave_dispositivo(str(message.topic))
+            topic = str(message.topic)
+            equipo = _clave_dispositivo(topic)
             clave = equipo
             if clave not in colas and len(colas) >= MAX_COLAS_DISPOSITIVO:
                 clave = ""  # topología inesperada: comparten una cola, no crecen sin tope
             if clave not in colas:
-                colas[clave] = asyncio.Queue(maxsize=CAPACIDAD_COLA_DISPOSITIVO)
+                colas[clave] = _ColaEquipo(asyncio.Queue())
                 trabajadores.append(asyncio.create_task(trabajar(colas[clave])))
-            try:
-                colas[clave].put_nowait(message)
-            except asyncio.QueueFull:
-                _registrar_descarte(equipo, clave, message, descartes_por_equipo)
+            es_lectura = _es_lectura(topic)
+            if colas[clave].admite(es_lectura):
+                colas[clave].encolar(message, es_lectura)
+            else:
+                _registrar_descarte(equipo, clave, message, es_lectura, colas[clave])
         await _vaciar(colas)
     except aiomqtt.MqttError:
         # La sesión cayó: lo ya recibido se termina de persistir antes de reconectar.
@@ -198,27 +258,38 @@ async def consumir_mensajes(client: aiomqtt.Client, manejador: MensajeHandler) -
         await asyncio.gather(*trabajadores, return_exceptions=True)
 
 
-def _registrar_descarte(equipo: str, clave: str, message: aiomqtt.Message, descartes: dict[str, int]) -> None:
+def _registrar_descarte(
+    equipo: str, clave: str, message: aiomqtt.Message, es_lectura: bool, cola: _ColaEquipo
+) -> None:
     """HU-12 esc. 2: deja constancia de cada mensaje descartado por cola llena.
-    El contador por cola es de la sesión y usa las mismas claves que las colas
-    (la compartida es ""), así que no crece sin tope; el total desde el
-    arranque queda en ESTADO_CONEXION."""
-    descartes[clave] = descartes.get(clave, 0) + 1
+    El contador por cola es de la sesión; el total desde el arranque queda en
+    ESTADO_CONEXION, con los eventos (pérdidas reales) aparte."""
+    cola.descartes += 1
     ESTADO_CONEXION.descartados_cola_llena += 1
+    if es_lectura:
+        consecuencia = "lectura descartada sin acuse; el nodo la reenviará desde LittleFS"
+        tope = CAPACIDAD_COLA_DISPOSITIVO
+    else:
+        ESTADO_CONEXION.eventos_perdidos_cola_llena += 1
+        consecuencia = "evento PERDIDO: no tiene acuse lógico y el nodo no lo reenvía"
+        tope = CAPACIDAD_EVENTOS_DISPOSITIVO
     logger.warning(
-        "Cola MQTT %s llena (%d); mensaje de %s en topic %s descartado sin acuse, el nodo lo reenviará "
-        "(descartes de esa cola en la sesión: %d; total desde el arranque: %d).",
+        "Cola MQTT %s llena (%d %s en espera); mensaje de %s en topic %s: %s "
+        "(descartes de esa cola en la sesión: %d; total desde el arranque: %d, eventos perdidos: %d).",
         "propia" if clave else "compartida",
-        CAPACIDAD_COLA_DISPOSITIVO,
+        tope,
+        "lecturas" if es_lectura else "eventos",
         equipo or "<sin device_id>",
         message.topic,
-        descartes[clave],
+        consecuencia,
+        cola.descartes,
         ESTADO_CONEXION.descartados_cola_llena,
+        ESTADO_CONEXION.eventos_perdidos_cola_llena,
     )
 
 
-async def _vaciar(colas: dict[str, asyncio.Queue]) -> None:
-    pendientes = [cola.join() for cola in colas.values()]
+async def _vaciar(colas: dict[str, _ColaEquipo]) -> None:
+    pendientes = [cola.cola.join() for cola in colas.values()]
     if not pendientes:
         return
     try:

@@ -75,11 +75,14 @@ def test_health_detalle_informa_el_comando_de_arranque(client, token_admin, monk
 
 def test_hu12_esc2_health_detalle_informa_los_mensajes_descartados_por_cola_llena(client, token_admin, monkeypatch):
     """HU-12 esc. 2 / HU-55: el descarte por cola llena de un equipo no frena la
-    ingesta, pero el operador debe verlo sin revisar logs."""
+    ingesta, pero el operador debe verlo sin revisar logs, y distinguir las
+    lecturas (el nodo las reenvía) de los eventos perdidos (no se reenvían)."""
     from src.infrastructure.mqtt import mqtt_client
 
     monkeypatch.setattr(mqtt_client.ESTADO_CONEXION, "descartados_cola_llena", 7)
+    monkeypatch.setattr(mqtt_client.ESTADO_CONEXION, "eventos_perdidos_cola_llena", 2)
 
     cuerpo = client.get("/health/detalle", headers=auth_header(token_admin)).json()
 
     assert cuerpo["mqtt"]["descartados_cola_llena"] == 7
+    assert cuerpo["mqtt"]["eventos_perdidos_cola_llena"] == 2
