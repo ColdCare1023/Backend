@@ -473,6 +473,9 @@ class RegistrarLecturaTermicaUseCase:
                 "boot_id": lectura_guardada.boot_id,
                 "seq_no": lectura_guardada.seq_no,
                 "time_quality": lectura_guardada.time_quality,
+                # HU-37 esc. 2: con él se juzga la hora reanclada
+                # (`timestamp_estimado`), que no se encadena.
+                "uptime_ms": lectura_guardada.uptime_ms,
                 # HU-18/21/34: model_class (arriba) vs. los dos conceptos
                 # distintos que exige el backlog — nunca se colapsan en uno.
                 "excursion_confirmada": lectura_guardada.excursion_confirmada,

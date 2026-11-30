@@ -374,6 +374,59 @@ async def test_timestamp_estimado_alterado_es_corrupto(client, token_farmaceutic
     assert por_lectura[str(filas[2].id)]["estado"] == "integro"
 
 
+async def _reanclaje_de_prueba(fabrica) -> dict:
+    await _ingestar_telemetria(fabrica, 1, 0, time_quality="unsynced", uptime_ms=5_000)
+    await _ingestar_telemetria(fabrica, 2, 10, uptime_ms=900_000)
+    await _ingestar_telemetria(fabrica, 3, 20, uptime_ms=1_500_000)
+    await _ingestar_telemetria(fabrica, 4, 100, uptime_ms=6_300_000)
+    await _reanclar(fabrica)
+    return {f.seq_no: f for f in await _filas(fabrica)}
+
+
+async def test_hora_estimada_movida_junto_con_su_uptime_es_corrupta(client, token_farmaceutico, db_session_factory):
+    """HU-37 esc. 2: la hora estimada se juzga con `uptime_ms`. Si este no se
+    encadena, mover ambos a la vez (uptime_ms = T - base de una `synced`)
+    reproduce un reanclaje «legítimo» y el segmento salía íntegro."""
+    filas = await _reanclaje_de_prueba(db_session_factory)
+    await _alterar_fila(
+        db_session_factory, filas[1].id,
+        timestamp_estimado=filas[1].timestamp_estimado + timedelta(minutes=12),
+        uptime_ms=filas[1].uptime_ms + 720_000,
+    )
+
+    cuerpo = _segmento(client, token_farmaceutico, BASE - timedelta(minutes=1), BASE + timedelta(minutes=31))
+
+    assert cuerpo["estado"] == "corrupta", cuerpo["registros_del_dispositivo"]
+    [corrupta] = [r for r in cuerpo["registros_del_dispositivo"] if r["lectura_id"] == str(filas[1].id)]
+    assert corrupta["tipo_discrepancia"] == "lectura_difiere_de_cadena"
+    assert "uptime_ms" in corrupta["campos_discrepantes"]
+
+
+async def test_ancla_alterada_fuera_del_periodo_no_legitima_una_hora_estimada(
+    client, token_farmaceutico, db_session_factory
+):
+    """HU-37 esc. 2: la base del reanclaje sale de la lectura `synced` del
+    mismo arranque, que puede estar fuera del periodo y no se contrasta con
+    su eslabón. Alterar su uptime_ms fabricaba una base a medida para mover
+    la hora estimada de una `unsynced` a cualquier instante."""
+    filas = await _reanclaje_de_prueba(db_session_factory)
+    destino = BASE + timedelta(minutes=30)
+    # Base fabricada: destino - 5 s (uptime de la `unsynced`), con el ancla
+    # de la seq 4 (minuto 100, fuera del periodo verificado).
+    await _alterar_fila(
+        db_session_factory, filas[4].id,
+        uptime_ms=int((filas[4].timestamp.replace(tzinfo=timezone.utc) - (destino - timedelta(seconds=5)))
+                      .total_seconds() * 1000),
+    )
+    await _alterar_fila(db_session_factory, filas[1].id, timestamp_estimado=destino)
+
+    cuerpo = _segmento(client, token_farmaceutico, BASE + timedelta(minutes=25), BASE + timedelta(minutes=35))
+
+    assert cuerpo["estado"] == "corrupta", cuerpo["registros_del_dispositivo"]
+    [corrupta] = [r for r in cuerpo["registros_del_dispositivo"] if r["lectura_id"] == str(filas[1].id)]
+    assert corrupta["campos_discrepantes"] == ["timestamp_estimado"]
+
+
 async def test_lectura_ingerida_durante_la_verificacion_no_es_lectura_sin_eslabon(db_session_factory):
     """HU-37 esc. 2: la cadena y las filas se leen en dos consultas. Una
     ingesta (fila y eslabón en el mismo commit) confirmada entre ambas deja

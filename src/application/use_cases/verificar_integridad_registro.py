@@ -478,6 +478,7 @@ _CAMPOS_ENCADENADOS: dict[str, Callable[[LecturaTermica], object]] = {
     "boot_id": lambda lectura: lectura.boot_id,
     "seq_no": lambda lectura: lectura.seq_no,
     "time_quality": lambda lectura: lectura.time_quality,
+    "uptime_ms": lambda lectura: lectura.uptime_ms,
     "excursion_confirmada": lambda lectura: lectura.excursion_confirmada,
     "riesgo_efectivo": lambda lectura: lectura.riesgo_efectivo,
     "confianza_ia": lambda lectura: lectura.confianza_ia,
@@ -665,7 +666,7 @@ class VerificarIntegridadPorDispositivoYPeriodoUseCase:
         filas_por_clave: dict[tuple, list[LecturaTermica]] = defaultdict(list)
         for lectura in lecturas:
             filas_por_clave[_clave_lectura(lectura)].append(lectura)
-        bases = await self._bases_de_arranque(device_id, lecturas)
+        bases = await self._bases_de_arranque(device_id, lecturas, cadena)
 
         # Ancla: el hash del registro INMEDIATAMENTE ANTERIOR al segmento
         # dentro de esta misma cadena (o génesis si el segmento empieza en el
@@ -826,10 +827,18 @@ class VerificarIntegridadPorDispositivoYPeriodoUseCase:
             primer_lectura_sin_eslabon=primera_sin_eslabon,
         )
 
-    async def _bases_de_arranque(self, device_id: str, lecturas: list[LecturaTermica]) -> dict[int, set[datetime]]:
+    async def _bases_de_arranque(
+        self, device_id: str, lecturas: list[LecturaTermica], cadena: list[RegistroTrazabilidad]
+    ) -> dict[int, set[datetime]]:
         """Bases (timestamp - uptime_ms) de las lecturas `synced` de cada
         arranque con alguna fila reanclada en el periodo. El ancla puede tener
-        su hora fuera del periodo, por eso se consulta aparte."""
+        su hora fuera del periodo, por eso se consulta aparte.
+
+        La fila del ancla fuera del periodo no se contrasta con su eslabón:
+        alterar su uptime_ms fabricaba una base a medida. La base sale por eso
+        del eslabón (hora y uptime_ms encadenados). Solo los eslabones
+        anteriores a encadenar uptime_ms, y los confirmados después de leer
+        la cadena, dejan la base a la fila."""
         arranques = {
             lectura.boot_id
             for lectura in lecturas
@@ -837,10 +846,27 @@ class VerificarIntegridadPorDispositivoYPeriodoUseCase:
         }
         if not arranques or self._lectura_repository is None:
             return {}
+        eslabones = {_clave_eslabon(r): r for r in cadena if r.tipo_evento == EVENTO_LECTURA_TERMICA}
         bases: dict[int, set[datetime]] = defaultdict(set)
+        sin_eslabon: list[LecturaTermica] = []
         for sincronizada in await self._lectura_repository.listar_sincronizadas_con_uptime(device_id, arranques):
-            if sincronizada.boot_id is not None and sincronizada.uptime_ms is not None:
+            if sincronizada.boot_id is None or sincronizada.uptime_ms is None:
+                continue
+            eslabon = eslabones.get(_clave_lectura(sincronizada))
+            payload = (eslabon.payload or {}) if eslabon is not None else {}
+            if eslabon is None:
+                sin_eslabon.append(sincronizada)
+            elif "uptime_ms" not in payload:
                 bases[sincronizada.boot_id].add(_base_de_arranque(sincronizada.timestamp, sincronizada.uptime_ms))
+            elif payload["uptime_ms"] is not None and payload.get("time_quality") == "synced":
+                bases[sincronizada.boot_id].add(_base_de_arranque(eslabon.timestamp, int(payload["uptime_ms"])))
+        if sin_eslabon:
+            posteriores = await self._claves_posteriores_al_corte(device_id, cadena)
+            for sincronizada in sin_eslabon:
+                if _clave_lectura(sincronizada) in posteriores:
+                    bases[sincronizada.boot_id].add(
+                        _base_de_arranque(sincronizada.timestamp, sincronizada.uptime_ms)
+                    )
         return bases
 
     async def _claves_posteriores_al_corte(
